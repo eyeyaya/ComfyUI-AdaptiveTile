@@ -1,0 +1,223 @@
+"""adaptive_tile.py 的纯逻辑回归测试（不依赖 torch / ComfyUI 运行时）。
+
+运行：python test_adaptive_tile.py
+"""
+import importlib.util
+import os
+import sys
+import types
+import unittest
+from unittest import mock
+
+
+def _load_module():
+    torch_stub = types.ModuleType("torch")
+    torch_stub.Tensor = type("Tensor", (), {})
+    comfy_stub = types.ModuleType("comfy")
+    utils_stub = types.ModuleType("comfy.utils")
+    utils_stub.common_upscale = lambda *args, **kwargs: None
+
+    sys.modules["torch"] = torch_stub
+    sys.modules["comfy"] = comfy_stub
+    sys.modules["comfy.utils"] = utils_stub
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adaptive_tile.py")
+    spec = importlib.util.spec_from_file_location("adaptive_tile_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+at = _load_module()
+
+
+class TestAdaptiveTile(unittest.TestCase):
+
+    def test_default_formula(self):
+        p = at.compute_tile_params(2048, 2048)
+        self.assertEqual(
+            (p["cols"], p["rows"], p["overlap"], p["tile_width"], p["tile_height"]),
+            (3, 3, 85, 740, 740),
+        )
+
+    def test_edge_cases_have_full_tiles_and_no_duplicates(self):
+        cases = [
+            (1, 1, 1024, 128, 3, 8, 8),
+            (1, 2048, 1024, 128, 3, 8, 8),
+            (512, 768, 64, 512, 16, 2, 2),
+            (7000, 5000, 1024, 128, 3, 8, 8),
+            (12000, 300, 64, 0, 2, 2, 2),
+            (8192, 8192, 1024, 128, 3, 8, 8),
+        ]
+        for W, H, bt, bo, mt, dx, dy in cases:
+            with self.subTest(case=(W, H, bt, bo, mt, dx, dy)):
+                p = at.compute_tile_params(W, H, bt, bo, mt, dx, dy)
+                coords = at.get_grid_coords(
+                    W, H, p["tile_width"], p["tile_height"], p["overlap"]
+                )
+                self.assertTrue(coords)
+                self.assertEqual(len(set(coords)), len(coords), "出现重复坐标")
+                self.assertTrue(
+                    all(x1 - x0 == p["tile_width"] and y1 - y0 == p["tile_height"]
+                        for x0, y0, x1, y1 in coords),
+                    "存在不足一块的边缘切片",
+                )
+                self.assertGreaterEqual(max(x1 for _, _, x1, _ in coords), W)
+                self.assertGreaterEqual(max(y1 for _, _, _, y1 in coords), H)
+                actual_cols = len(set(x0 for x0, _, _, _ in coords))
+                actual_rows = len(set(y0 for _, y0, _, _ in coords))
+                self.assertEqual(actual_cols * actual_rows, len(coords))
+
+    def test_overlap_clamp_prevents_oversized_tile(self):
+        p = at.compute_tile_params(12000, 300, 64, 0, 2, 2, 2)
+        self.assertLessEqual(p["overlap"], 299)
+        self.assertLessEqual(p["tile_width"], 12000)
+        self.assertLessEqual(p["tile_height"], 300)
+
+    def test_min_tile_size_only_affects_proc_size(self):
+        p = at.compute_tile_params(32, 32, 1024, 128, 3, 8, 8, 16, 64)
+        self.assertEqual((p["tile_width"], p["tile_height"]), (32, 32))
+        self.assertGreaterEqual(p["proc_width"], 64)
+        self.assertGreaterEqual(p["proc_height"], 64)
+
+    def test_params_node_reports_actual_grid(self):
+        node = at.AdaptiveTileParams()
+        result = node.calculate(512, 768, 64, 512, 16, 2, 2)
+        tile_w, tile_h, overlap, proc_w, proc_h, cols, rows, count, planned, info = result
+        self.assertEqual((tile_w, tile_h), (512, 288))
+        self.assertEqual((cols, rows, count, planned), (1, 8, 8, 16))
+        self.assertIn("宽高比极端", info)
+
+    def test_describe_reflects_align(self):
+        """align 必须体现在 info 里：对齐倍数与缩放误差说明都要动态。"""
+        def desc_for(align):
+            p = at.compute_tile_params(2504, 3351, 1048, 160, 3, 8, 29, align, 64)
+            coords = at.get_grid_coords(
+                p["final_width"], p["final_height"],
+                p["tile_width"], p["tile_height"], p["overlap"],
+            )
+            return at._describe(p, coords, 1)
+
+        d16, d54 = desc_for(16), desc_for(54)
+        self.assertIn("对齐 16", d16)
+        self.assertIn("对齐 54", d54)
+        self.assertIn("align=16", d16)
+        self.assertIn("align=54", d54)
+        self.assertNotIn("round(a/16)*16", d54)
+
+    def test_overlap_zero_note(self):
+        p = at.compute_tile_params(1, 2048)
+        coords = at.get_grid_coords(
+            p["final_width"], p["final_height"],
+            p["tile_width"], p["tile_height"], p["overlap"],
+        )
+        self.assertIn("overlap=0，羽化已禁用", at._describe(p, coords, 1))
+
+    def test_split_list_node_shape_and_registration(self):
+        self.assertEqual(at.AdaptiveTileSplitList.OUTPUT_IS_LIST, (True, False, False, False))
+        self.assertEqual(at.AdaptiveTileSplitList.FUNCTION, "split_list")
+
+        class FakeTensor:
+            shape = (1, 1024, 1024, 3)
+
+            def __getitem__(self, key):
+                return self
+
+        node = at.AdaptiveTileSplitList()
+        with mock.patch.object(at, "_as_image_tensor", lambda image: FakeTensor()):
+            tiles, tile_info, info, scaled_image = node.split_list(image=None)
+        self.assertIsInstance(tiles, list)
+        self.assertEqual(len(tiles), 1)
+        self.assertEqual(tile_info["actual_tile_count"], 1)
+        self.assertIsInstance(scaled_image, FakeTensor)
+
+    def test_native_merge_coords_mismatch_motivates_merge_list(self):
+        """原生节点从 proc 尺寸反推坐标，与 split 的真实网格不一致。"""
+        W = H = 2048
+        p = at.compute_tile_params(W, H)
+        split_coords = at.get_grid_coords(
+            W, H, p["tile_width"], p["tile_height"], p["overlap"]
+        )
+        native_coords = at.get_grid_coords(
+            W, H, p["proc_width"], p["proc_height"], p["overlap"]
+        )
+        self.assertEqual(len(split_coords), 9)
+        self.assertNotEqual(len(split_coords), len(native_coords))
+        self.assertNotEqual(split_coords[1], native_coords[1])
+
+    def test_merge_list_unwraps_inputs_and_reuses_merge(self):
+        node = at.AdaptiveTileMergeList()
+        self.assertEqual(node.INPUT_IS_LIST, True)
+        self.assertEqual(node.FUNCTION, "merge_list")
+        sentinel = object()
+        with mock.patch.object(at, "_merge_impl", return_value=sentinel) as merge_mock:
+            result = node.merge_list(
+                tiles=["tile1", "tile2"],
+                tile_info=[{"final_width": 1}],
+                blend_mode=["none"],
+                feather_strength=[0.5],
+            )
+        self.assertIs(result, sentinel)
+        merge_mock.assert_called_once_with(
+            ["tile1", "tile2"], {"final_width": 1}, "none", 0.5
+        )
+
+    def test_merge_list_accepts_unwrapped_scalars(self):
+        """模拟 widget 直传原值（未被包成 list）时也能兼容。"""
+        node = at.AdaptiveTileMergeList()
+        sentinel = object()
+        with mock.patch.object(at, "_merge_impl", return_value=sentinel) as merge_mock:
+            result = node.merge_list(
+                tiles=[],
+                tile_info={"final_width": 1},
+                blend_mode="sine",
+                feather_strength=1.0,
+            )
+        self.assertIs(result, sentinel)
+        merge_mock.assert_called_once_with([], {"final_width": 1}, "sine", 1.0)
+
+    def test_batch_and_list_merge_share_one_impl(self):
+        """batch 版与 list 版委托同一实现，保证数值等价。"""
+        batch_node = at.AdaptiveTileMerge()
+        list_node = at.AdaptiveTileMergeList()
+        sentinel = object()
+        with mock.patch.object(at, "_merge_impl", return_value=sentinel) as merge_mock:
+            batch_result = batch_node.merge("TILES", {"k": 1}, "sine", 1.0)
+            list_result = list_node.merge_list(
+                ["TILES"], [{"k": 1}], ["sine"], [1.0]
+            )
+        self.assertIs(batch_result, sentinel)
+        self.assertIs(list_result, sentinel)
+        self.assertEqual(merge_mock.call_count, 2)
+        call_batch = merge_mock.call_args_list[0]
+        call_list = merge_mock.call_args_list[1]
+        # 除 tiles 外的参数一致（tile_info / blend_mode / feather_strength）。
+        self.assertEqual(call_batch.args[1:], call_list.args[1:])
+        # tiles 形态不同是预期的：batch 版传 batch 张量，list 版传 list，
+        # 二者在 _merge_impl 内经 _as_image_tensor 归一为同样的 batch，
+        # 因此从同一实现出发，数值结果等价。
+        self.assertEqual(call_batch.args[0], "TILES")
+        self.assertEqual(call_list.args[0], ["TILES"])
+
+    def test_registration_includes_merge_list(self):
+        spec = importlib.util.spec_from_file_location(
+            "adaptive_tile_pkg_init",
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "__init__.py"),
+        )
+        # 直接读源码文本断言，避免包内相对导入在无 ComfyUI 环境失败。
+        with open(spec.origin, encoding="utf-8") as f:
+            source = f.read()
+        self.assertIn('"AdaptiveTileMergeList": AdaptiveTileMergeList', source)
+        self.assertIn('"AdaptiveTileMergeList": "自适应分块拼图-逐块版', source)
+
+    def test_proc_much_larger_than_tile_note(self):
+        p = at.compute_tile_params(1, 2048, min_tile_size=64)
+        coords = at.get_grid_coords(
+            p["final_width"], p["final_height"],
+            p["tile_width"], p["tile_height"], p["overlap"],
+        )
+        self.assertIn("处理块远大于真实块", at._describe(p, coords, 1))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

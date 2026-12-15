@@ -1,0 +1,6 @@
+# Development-only files, not shipped in the Registry archive
+test_*.py
+__pycache__/
+*.py[cod]
+.github/
+.gitignore

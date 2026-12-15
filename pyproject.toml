@@ -1,0 +1,24 @@
+[project]
+name = "eyeya-adaptive-tile"
+version = "1.0.0"
+description = "Adaptive image tiling for ComfyUI: auto grid/overlap calculation, aligned tiles, sine-feathered merge, batch and low-VRAM list modes."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [
+    { name = "eyeya" },
+]
+requires-python = ">=3.9"
+dependencies = []
+classifiers = [
+    "Operating System :: OS Independent",
+]
+
+[project.urls]
+Repository = "https://github.com/eyeyaya/ComfyUI-AdaptiveTile"
+"Bug Tracker" = "https://github.com/eyeyaya/ComfyUI-AdaptiveTile/issues"
+
+[tool.comfy]
+PublisherId = "eyeya"
+DisplayName = "Adaptive Tile"
+# Icon = "https://raw.githubusercontent.com/eyeyaya/ComfyUI-AdaptiveTile/main/icon.png"
+# requires-comfyui = ">=0.3.0"

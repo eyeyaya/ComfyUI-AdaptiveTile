@@ -1,0 +1,602 @@
+"""
+从工作流中提取出来的自适应分块逻辑。
+
+核心公式（与四份参考工作流一致）：
+    cols        = min(最大分块数, ceil((W - 标准重叠) / max(1, 标准块边长 - 标准重叠)))
+    rows        = min(最大分块数, ceil((H - 标准重叠) / max(1, 标准块边长 - 标准重叠)))
+    overlap     = max((W // cols) // 横向重叠除数, (H // rows) // 纵向重叠除数)
+    tile_width  = ceil((W + overlap * (cols - 1)) / cols)
+    tile_height = ceil((H + overlap * (rows - 1)) / rows)
+    proc_w/h    = round(tile_width / align) * align   # 送模型的块尺寸对齐到 16 的倍数
+
+切块坐标和正弦羽化融合与 ComfyUI 内置节点
+SplitImageToTileList / ImageMergeTileList 保持一致。
+"""
+
+import math
+
+import torch
+from comfy.utils import common_upscale
+
+MAX_RESOLUTION = 32768
+
+UPSCALE_METHODS = ["nearest-exact", "bilinear", "area", "bicubic", "lanczos"]
+BLEND_MODES = ["sine", "none"]
+
+
+def ceil_div(a, b):
+    """整数向上取整除法。"""
+    b = max(1, int(b))
+    return (int(a) + b - 1) // b
+
+
+def compute_tile_params(
+    width,
+    height,
+    base_tile=1024,
+    base_overlap=128,
+    max_tiles=3,
+    overlap_div_x=8,
+    overlap_div_y=8,
+    align=16,
+    min_tile_size=64,
+):
+    """根据目标图像尺寸计算分块网格参数。纯 Python，可单独复用。"""
+    width = max(1, int(width))
+    height = max(1, int(height))
+    base_tile = max(1, int(base_tile))
+    base_overlap = max(0, int(base_overlap))
+    max_tiles = max(1, int(max_tiles))
+    overlap_div_x = max(2, int(overlap_div_x))
+    overlap_div_y = max(2, int(overlap_div_y))
+    align = max(1, int(align))
+    min_tile_size = max(0, int(min_tile_size))
+
+    # 标准步长只用于估算网格数量；真正输出块大小会按图像尺寸反推。
+    step = max(1, base_tile - base_overlap)
+    cols = min(max_tiles, max(1, ceil_div(width - base_overlap, step)))
+    rows = min(max_tiles, max(1, ceil_div(height - base_overlap, step)))
+
+    overlap = max((width // cols) // overlap_div_x, (height // rows) // overlap_div_y)
+    # overlap 是横纵共用的。极端宽高比下它可能大于较短边，导致 tile_height > height，
+    # 切出不足一块的区域并在 merge 端被错误放大。这里把它限制在较短边以内。
+    overlap = min(overlap, min(width, height) - 1)
+    overlap = max(0, overlap)
+
+    tile_width = max(1, ceil_div(width + overlap * (cols - 1), cols))
+    tile_height = max(1, ceil_div(height + overlap * (rows - 1), rows))
+
+    # 保持与原工作流一致：round(a/16)*16 可能会把块轻微缩小（如 740 -> 736），
+    # 随后在 merge 端再放大回真实块尺寸。这是忠实复刻，不是向上取整。
+    # min_tile_size 只作用于送模型的 proc 尺寸，防止极小块触发 VAE 最小边长限制；
+    # 真实切片 tile_width/tile_height 不变，merge 端仍会还原回去。
+    proc_width = max(align, min_tile_size, int(round(tile_width / align)) * align)
+    proc_height = max(align, min_tile_size, int(round(tile_height / align)) * align)
+
+    return {
+        "final_width": width,
+        "final_height": height,
+        "base_tile": base_tile,
+        "base_overlap": base_overlap,
+        "max_tiles": max_tiles,
+        "overlap_div_x": overlap_div_x,
+        "overlap_div_y": overlap_div_y,
+        "align": align,
+        "min_tile_size": min_tile_size,
+        "cols": cols,
+        "rows": rows,
+        "overlap": overlap,
+        "tile_width": tile_width,
+        "tile_height": tile_height,
+        "proc_width": proc_width,
+        "proc_height": proc_height,
+        # 仅用于信息展示；真正切块时 stride 由 get_grid_coords 用同一公式重算，
+        # 且实际网格可能因边缘贴边回退而少于 cols*rows。
+        # 0.25*tile 下限并非永不生效：overlap 横纵共用，当 cols != rows 时，
+        # 它相对另一轴的 tile 可能超过 75%（例：512x768 时 overlap=256, tile_h=288）。
+        "stride_x": round(max(tile_width * 0.25, tile_width - overlap)),
+        "stride_y": round(max(tile_height * 0.25, tile_height - overlap)),
+    }
+
+
+def get_grid_coords(width, height, tile_width, tile_height, overlap):
+    """与 ComfyUI SplitImageToTileList.get_grid_coords 完全相同的坐标生成逻辑。
+
+    merge 端能复用整块 sine mask 的前提是「每块都是完整 tile」。
+    该前提由 compute_tile_params 保证：
+      - overlap 已钳制为 < min(width, height)，因此 overlap < width 且 < height；
+      - cols=1 时 tile_width = ceil((W + overlap*0)/1) = W；
+      - cols>=2 时 tile_width = ceil((W + overlap*(cols-1))/cols) <= W
+        （分子 W + overlap*(cols-1) < W + W*(cols-1) = W*cols）。
+      同理 tile_height <= height。
+    因此贴边回退 x_start = max(0, x_end - tile_width) 永远能给出恰好
+    tile_width 的宽度：x=0 时 x_end = min(tile_width, W) = tile_width；
+    x>0 且撞到图像右边界时 x_start = W - tile_width，块宽仍为 tile_width。
+    不存在不足一块的边缘块，mask 裁剪不会截断羽化梯度。
+    """
+    coords = []
+    stride_x = round(max(tile_width * 0.25, tile_width - overlap))
+    stride_y = round(max(tile_height * 0.25, tile_height - overlap))
+
+    y = 0
+    while y < height:
+        x = 0
+        y_end = min(y + tile_height, height)
+        y_start = max(0, y_end - tile_height)
+
+        while x < width:
+            x_end = min(x + tile_width, width)
+            x_start = max(0, x_end - tile_width)
+            coords.append((x_start, y_start, x_end, y_end))
+            if x_end >= width:
+                break
+            x += stride_x
+
+        if y_end >= height:
+            break
+        y += stride_y
+
+    return coords
+
+
+def _as_image_tensor(image):
+    if isinstance(image, torch.Tensor):
+        tensor = image
+    elif isinstance(image, (list, tuple)):
+        if len(image) == 0:
+            raise ValueError("输入图像列表为空。")
+        tensor = torch.cat(
+            [t if isinstance(t, torch.Tensor) else torch.as_tensor(t) for t in image],
+            dim=0,
+        )
+    else:
+        raise TypeError("IMAGE 输入必须是 torch.Tensor 或张量列表。")
+
+    if tensor.ndim != 4:
+        raise ValueError("IMAGE 必须是 [B, H, W, C] 四维张量。")
+    return tensor
+
+
+def _scale_image(image, width, height, method):
+    samples = image.movedim(-1, 1)
+    scaled = common_upscale(samples, int(width), int(height), method, "disabled")
+    return scaled.movedim(1, -1)
+
+
+def _describe(params, coords, batch_size):
+    actual_cols = len(set(x0 for x0, _, _, _ in coords))
+    actual_rows = len(set(y0 for _, y0, _, _ in coords))
+    notes = []
+    if params["overlap"] == 0:
+        notes.append("overlap=0，羽化已禁用")
+    align = params["align"]
+    if (params["proc_width"] != params["tile_width"]
+            or params["proc_height"] != params["tile_height"]):
+        notes.append(
+            f"处理块/真实块存在缩放误差，按 align={align} 计算 "
+            f"round(a/{align})*{align}（原工作流默认 16）"
+        )
+    if (params["proc_width"] > params["tile_width"] * 2
+            or params["proc_height"] > params["tile_height"] * 2):
+        notes.append("处理块远大于真实块，内容可能插值失真")
+    if max(actual_cols, actual_rows) > 2 * max(1, min(actual_cols, actual_rows)):
+        notes.append(
+            f"宽高比极端，实际网格 {actual_cols}x{actual_rows} 偏离规划，"
+            "建议检查 max_tiles/base_tile"
+        )
+    note_text = (" | " + "；".join(notes)) if notes else ""
+    return (
+        f"目标 {params['final_width']}x{params['final_height']} | "
+        f"规划网格 {params['cols']}x{params['rows']} / 实际网格 {actual_cols}x{actual_rows} | "
+        f"实际块 {params['tile_width']}x{params['tile_height']} | "
+        f"处理块 {params['proc_width']}x{params['proc_height']} (对齐 {params['align']}) | "
+        f"重叠 {params['overlap']}px | "
+        f"规划步长 {params['stride_x']}x{params['stride_y']} | "
+        f"共 {len(coords) * batch_size} 块{note_text}"
+    )
+
+
+class AdaptiveTileParams:
+    """只计算分块参数，便于接回原生 SplitImageToTileList / ImageMergeTileList。"""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "width": ("INT", {"default": 2048, "min": 1, "max": MAX_RESOLUTION, "step": 1}),
+                "height": ("INT", {"default": 2048, "min": 1, "max": MAX_RESOLUTION, "step": 1}),
+                "base_tile": ("INT", {"default": 1024, "min": 64, "max": 8192, "step": 1,
+                                      "tooltip": "估算网格用的标准块边长，默认 1024"}),
+                "base_overlap": ("INT", {"default": 128, "min": 0, "max": 4096, "step": 1,
+                                         "tooltip": "估算网格用的标准重叠像素，默认 128"}),
+                "max_tiles": ("INT", {"default": 3, "min": 1, "max": 16, "step": 1,
+                                      "tooltip": "单边最大分块数，默认 3；显存吃紧可提高到 4"}),
+                "overlap_div_x": ("INT", {"default": 8, "min": 2, "max": 64, "step": 1,
+                                          "tooltip": "默认 8（约 12.5% 重叠），超大分辨率显存吃紧时可调至 12"}),
+                "overlap_div_y": ("INT", {"default": 8, "min": 2, "max": 64, "step": 1,
+                                          "tooltip": "默认 8（约 12.5% 重叠），超大分辨率显存吃紧时可调至 12"}),
+                "align": ("INT", {"default": 16, "min": 1, "max": 128, "step": 1,
+                                  "tooltip": "处理块边长对齐倍数，默认 16"}),
+                "min_tile_size": ("INT", {"default": 64, "min": 0, "max": 8192, "step": 1,
+                                          "tooltip": "送模型的最小处理块边长，0 表示只按 align 对齐"}),
+            }
+        }
+
+    RETURN_TYPES = (
+        "INT", "INT", "INT", "INT", "INT",
+        "INT", "INT", "INT", "INT", "STRING",
+    )
+    RETURN_NAMES = (
+        "tile_width", "tile_height", "overlap",
+        "proc_width", "proc_height",
+        "cols", "rows", "tile_count", "planned_grid_cells", "info",
+    )
+    FUNCTION = "calculate"
+    CATEGORY = "Adaptive Tile"
+
+    def calculate(
+        self, width, height, base_tile=1024, base_overlap=128,
+        max_tiles=3, overlap_div_x=8, overlap_div_y=8, align=16,
+        min_tile_size=64,
+    ):
+        params = compute_tile_params(
+            width, height, base_tile, base_overlap,
+            max_tiles, overlap_div_x, overlap_div_y, align, min_tile_size,
+        )
+        coords = get_grid_coords(
+            params["final_width"], params["final_height"],
+            params["tile_width"], params["tile_height"], params["overlap"],
+        )
+        actual_cols = len(set(x0 for x0, _, _, _ in coords))
+        actual_rows = len(set(y0 for _, y0, _, _ in coords))
+        return (
+            params["tile_width"],
+            params["tile_height"],
+            params["overlap"],
+            params["proc_width"],
+            params["proc_height"],
+            actual_cols,
+            actual_rows,
+            len(coords),
+            params["cols"] * params["rows"],
+            _describe(params, coords, 1),
+        )
+
+
+class AdaptiveTileSplit:
+    """自动算网格 -> 切块 -> 对齐到 16 倍数，输出可直接送采样器的 IMAGE batch。"""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "base_tile": ("INT", {"default": 1024, "min": 64, "max": 8192, "step": 1,
+                                      "tooltip": "估算网格用的标准块边长，默认 1024"}),
+                "base_overlap": ("INT", {"default": 128, "min": 0, "max": 4096, "step": 1,
+                                         "tooltip": "估算网格用的标准重叠像素，默认 128"}),
+                "max_tiles": ("INT", {"default": 3, "min": 1, "max": 16, "step": 1,
+                                      "tooltip": "单边最大分块数，默认 3；显存吃紧可提高到 4"}),
+                "overlap_div_x": ("INT", {"default": 8, "min": 2, "max": 64, "step": 1,
+                                          "tooltip": "默认 8（约 12.5% 重叠），超大分辨率显存吃紧时可调至 12"}),
+                "overlap_div_y": ("INT", {"default": 8, "min": 2, "max": 64, "step": 1,
+                                          "tooltip": "默认 8（约 12.5% 重叠），超大分辨率显存吃紧时可调至 12"}),
+                "align": ("INT", {"default": 16, "min": 1, "max": 128, "step": 1,
+                                  "tooltip": "处理块边长对齐倍数，默认 16"}),
+                "min_tile_size": ("INT", {"default": 64, "min": 0, "max": 8192, "step": 1,
+                                          "tooltip": "送模型的最小处理块边长，0 表示只按 align 对齐"}),
+                "target_megapixels": (
+                    "FLOAT",
+                    {"default": 0.0, "min": 0.0, "max": 256.0, "step": 0.1,
+                     "tooltip": "0=不缩放；>0 时按 ComfyUI 惯例 megapixels*1024*1024 缩放，并输出缩放后底图"},
+                ),
+                "upscale_method": (UPSCALE_METHODS, {"default": "lanczos"}),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE", "TILE_INFO", "STRING", "IMAGE")
+    RETURN_NAMES = ("tiles", "tile_info", "info", "scaled_image")
+    FUNCTION = "split"
+    CATEGORY = "Adaptive Tile"
+
+    def _split_core(
+        self, image, base_tile=1024, base_overlap=128, max_tiles=3,
+        overlap_div_x=8, overlap_div_y=8, align=16, min_tile_size=64,
+        target_megapixels=0.0, upscale_method="lanczos", as_list=False,
+    ):
+        img = _as_image_tensor(image)
+        batch, h, w, channels = img.shape
+        original_w, original_h = w, h
+
+        # 可选：先把控制图缩放到目标百万像素，对应工作流里的 ResizeImageMaskNode。
+        # 注意 ComfyUI 原生 scale_total_pixels 用 megapixels * 1024 * 1024（不是 1e6），
+        # 这里保持一致；缩放后的整图会作为第 4 个输出 scaled_image 透传，便于后续 ImageBlend。
+        if target_megapixels > 0:
+            total = int(float(target_megapixels) * 1024 * 1024)
+            scale = math.sqrt(total / float(w * h))
+            new_w = max(1, round(w * scale))
+            new_h = max(1, round(h * scale))
+            img = _scale_image(img, new_w, new_h, upscale_method)
+            batch, h, w, channels = img.shape
+
+        params = compute_tile_params(
+            w, h, base_tile, base_overlap,
+            max_tiles, overlap_div_x, overlap_div_y, align, min_tile_size,
+        )
+        coords = get_grid_coords(
+            w, h, params["tile_width"], params["tile_height"], params["overlap"],
+        )
+        if not coords:
+            raise ValueError("未能生成任何分块坐标，请检查图像尺寸和分块参数。")
+
+        tile_tensors = []
+        for batch_index in range(batch):
+            source = img[batch_index:batch_index + 1]
+            for x0, y0, x1, y1 in coords:
+                tile_tensors.append(source[:, y0:y1, x0:x1, :])
+
+        need_scale = (params["proc_width"] != params["tile_width"]
+                      or params["proc_height"] != params["tile_height"])
+        if as_list:
+            # List 模式：每个元素是一块 [1,H,W,C]，ComfyUI 会对下游节点逐项迭代，
+            # 显存峰值只取决于单块大小（与原工作流 SplitImageToTileList 一致）。
+            tiles = [
+                _scale_image(t, params["proc_width"], params["proc_height"], upscale_method)
+                if need_scale else t
+                for t in tile_tensors
+            ]
+        else:
+            # Batch 模式：一次性送入采样器，速度更快但显存峰值更高。
+            tiles = torch.cat(tile_tensors, dim=0)
+            if need_scale:
+                tiles = _scale_image(tiles, params["proc_width"], params["proc_height"], upscale_method)
+
+        tile_info = dict(params)
+        tile_info.update({
+            "coords": coords,
+            "batch_size": batch,
+            "upscale_method": upscale_method,
+            "original_final_size": [original_w, original_h],
+            "target_megapixels": float(target_megapixels),
+            "actual_cols": len(set(x0 for x0, _, _, _ in coords)),
+            "actual_rows": len(set(y0 for _, y0, _, _ in coords)),
+            "actual_tile_count": len(coords),
+        })
+
+        return tiles, tile_info, _describe(params, coords, batch), img
+
+    def split(
+        self, image, base_tile=1024, base_overlap=128, max_tiles=3,
+        overlap_div_x=8, overlap_div_y=8, align=16, min_tile_size=64,
+        target_megapixels=0.0, upscale_method="lanczos",
+    ):
+        return self._split_core(
+            image, base_tile, base_overlap, max_tiles,
+            overlap_div_x, overlap_div_y, align, min_tile_size,
+            target_megapixels, upscale_method, as_list=False,
+        )
+
+
+class AdaptiveTileSplitList(AdaptiveTileSplit):
+    """与 AdaptiveTileSplit 参数相同，但 tiles 以 Image List 输出。
+
+    下游 VAE Encode / Sampler / VAE Decode 会被 ComfyUI 逐块执行一次，
+    显存峰值只取决于单块大小；适合超大分辨率、显存紧张的场景。
+
+    拼图必须接本插件的 AdaptiveTileMergeList：
+      原生 ImageMergeTileList 只从「采样后第一块的尺寸」反推坐标，
+      而本节点的块被缩放到 proc 尺寸（如 740 -> 736），overlap 却按
+      真实块尺寸计算，两者反推出的网格会不一致（2048x2048 时 9 块 vs 16 块），
+      导致拼图错位。AdaptiveTileMergeList 直接使用 tile_info 里的真实 coords，
+      不受块尺寸缩放影响。
+
+    OUTPUT_IS_LIST 只有 tiles 为 True；tile_info / info / scaled_image 为 False，
+    ComfyUI 会把单元素输出切片后传给下游，因此 scaled_image 对下游仍是单个
+    [B,H,W,C] 张量，可直接接 ImageBlend / ColorMatch。
+
+    注意：RETURN_TYPES 与父类相同（list 与 batch 在类型系统里都是 IMAGE），
+    区别仅在 OUTPUT_IS_LIST。请调用 split_list()，不要直接调用父类 split()
+    （那会返回 batch 张量而不是 list）。
+    """
+
+    OUTPUT_IS_LIST = (True, False, False, False)
+    FUNCTION = "split_list"
+
+    def split_list(
+        self, image, base_tile=1024, base_overlap=128, max_tiles=3,
+        overlap_div_x=8, overlap_div_y=8, align=16, min_tile_size=64,
+        target_megapixels=0.0, upscale_method="lanczos",
+    ):
+        return self._split_core(
+            image, base_tile, base_overlap, max_tiles,
+            overlap_div_x, overlap_div_y, align, min_tile_size,
+            target_megapixels, upscale_method, as_list=True,
+        )
+
+
+def _merge_impl(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
+    """合并的核心实现，AdaptiveTileMerge 与 AdaptiveTileMergeList 共用。
+
+    两个节点无论 batch 还是 list 输入，最终都走到这里，因此数值结果等价。
+    tiles 可以是 [N,H,W,C] batch 张量，也可以是 N 个 [1,H,W,C] 的 list
+    （_as_image_tensor 会统一 cat 成 batch）。
+    模型链可能改变块分辨率（如 Qwen Image 2.1 会把参考图缩到 resolution 附近），
+    此时这里会把块缩放回 tile_width x tile_height 再按真实 coords 拼接。
+    """
+    processed = _as_image_tensor(tiles)
+
+    if not isinstance(tile_info, dict):
+        raise TypeError("tile_info 必须从 AdaptiveTileSplit 的 tile_info 输出接入。")
+
+    final_w = int(tile_info["final_width"])
+    final_h = int(tile_info["final_height"])
+    tile_w = int(tile_info["tile_width"])
+    tile_h = int(tile_info["tile_height"])
+    overlap = int(tile_info["overlap"])
+    batch_size = int(tile_info.get("batch_size", 1))
+    coords = tile_info["coords"]
+    method = tile_info.get("upscale_method", "lanczos")
+    proc_h = int(tile_info.get("proc_height", tile_h))
+    proc_w = int(tile_info.get("proc_width", tile_w))
+
+    # 模型链可能改变块的实际分辨率，例如 Qwen Image 2.1 的 TextEncodeQwenImage21 会把参考图
+    # 缩到 resolution≈1024 的尺寸（1728x1312 -> 1184x896），解码回来的块既不是真实块也不是
+    # 处理块。这里不再因尺寸不同而拒绝，统一缩放回真实块尺寸再拼接；只有块数量不符才视为
+    # 接线 / tile_info 错误（例如把 SplitList 的 list 接给了本节点）。
+    resized_from = None
+    if processed.shape[1] != tile_h or processed.shape[2] != tile_w:
+        resized_from = f"{processed.shape[1]}x{processed.shape[2]}"
+        processed = _scale_image(processed, tile_w, tile_h, method)
+
+    expected = batch_size * len(coords)
+    if processed.shape[0] != expected:
+        raise ValueError(
+            f"块数量不匹配：收到 {processed.shape[0]} 块，但 split 时记录了 "
+            f"{expected} 块（原 batch {batch_size} × 位置数 {len(coords)}）。"
+            "请确认采样没有改变 batch 大小，且 tile_info 来自同一次 split。"
+            "如果你用的是 AdaptiveTileSplitList 的 List 输出，请改接 "
+            "AdaptiveTileMergeList（本节点会把 list 逐项调用，导致块数不符）。"
+        )
+
+    device = processed.device
+    dtype = processed.dtype
+    channels = processed.shape[3]
+
+    canvas = torch.zeros((batch_size, final_h, final_w, channels), device=device, dtype=dtype)
+    weights = torch.zeros((batch_size, final_h, final_w, 1), device=device, dtype=dtype)
+
+    # 与内置 ImageMergeTileList 一致：先按完整 tile 尺寸生成一个 sine mask，
+    # 累加时再按区域裁剪。由于切块坐标是贴边回退的，每个区域都是完整 tile 尺寸，
+    # 因此不会出现「只取到 mask 左上角、边缘无羽化」的问题。
+    if overlap > 0 and blend_mode == "sine":
+        y_w = torch.sin(math.pi * torch.linspace(0, 1, tile_h, device=device, dtype=dtype))
+        x_w = torch.sin(math.pi * torch.linspace(0, 1, tile_w, device=device, dtype=dtype))
+        y_w = torch.clamp(y_w, min=1e-5)
+        x_w = torch.clamp(x_w, min=1e-5)
+        sine_mask = (y_w.unsqueeze(1) * x_w.unsqueeze(0)).unsqueeze(0).unsqueeze(-1)
+        weight_mask = torch.lerp(
+            torch.ones_like(sine_mask), sine_mask, float(feather_strength)
+        )
+    else:
+        weight_mask = torch.ones((1, tile_h, tile_w, 1), device=device, dtype=dtype)
+
+    index = 0
+    for batch_index in range(batch_size):
+        for x0, y0, x1, y1 in coords:
+            tile = processed[index:index + 1]
+            index += 1
+
+            # 由 get_grid_coords 的证明，y1-y0/tile.shape[1] 与 x1-x0/tile.shape[2]
+            # 恒等于 tile_h/tile_w，这里的 min 仅为防御性写法。
+            region_h = min(y1 - y0, tile.shape[1])
+            region_w = min(x1 - x0, tile.shape[2])
+            tile_crop = tile[:, :region_h, :region_w, :]
+            mask_crop = weight_mask[:, :region_h, :region_w, :]
+
+            canvas[:, y0:y0 + region_h, x0:x0 + region_w, :] += tile_crop * mask_crop
+            weights[:, y0:y0 + region_h, x0:x0 + region_w, :] += mask_crop
+
+    weights[weights == 0] = 1.0
+    merged = canvas / weights
+
+    extra = []
+    if resized_from:
+        origin_h, origin_w = (int(v) for v in resized_from.split("x"))
+        if (origin_h, origin_w) not in ((proc_h, proc_w), (tile_h, tile_w)):
+            extra.append(
+                f"输入块 {resized_from} 已缩放回 {tile_h}x{tile_w}（模型链改变了块分辨率）"
+            )
+        else:
+            extra.append(f"输入块 {resized_from} 已缩放回 {tile_h}x{tile_w}")
+    original = tile_info.get("original_final_size")
+    if original and (int(original[0]), int(original[1])) != (final_w, final_h):
+        extra.append(f"如需还原缩放前尺寸，请在后续缩放到 {original[0]}x{original[1]}")
+    if overlap == 0:
+        extra.append("overlap=0，无羽化")
+    if (proc_w > tile_w * 2 or proc_h > tile_h * 2):
+        extra.append("处理块远大于真实块，内容可能插值失真")
+    suffix = (" | " + "；".join(extra)) if extra else ""
+    info = (
+        f"合并 {final_w}x{final_h} | 模式 {blend_mode} | "
+        f"羽化强度 {feather_strength:.2f} | 输入块 {expected}{suffix}"
+    )
+    return merged, info
+
+
+class AdaptiveTileMerge:
+    """按 tile_info 还原图像，融合方式与原版 ImageMergeTileList 一致。
+
+    接收 AdaptiveTileSplit 输出的 batch 张量。输出单张拼合图（非 list），
+    可直接接 PreviewImage / SaveImage。
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "tiles": ("IMAGE",),
+                "tile_info": ("TILE_INFO",),
+                "blend_mode": (BLEND_MODES, {"default": "sine"}),
+                "feather_strength": (
+                    "FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01},
+                ),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("image", "info")
+    FUNCTION = "merge"
+    CATEGORY = "Adaptive Tile"
+
+    def merge(self, tiles, tile_info, blend_mode="sine", feather_strength=1.0):
+        return _merge_impl(tiles, tile_info, blend_mode, feather_strength)
+
+
+class AdaptiveTileMergeList:
+    """AdaptiveTileSplitList 的配套拼图节点。
+
+    与 AdaptiveTileMerge 的关键区别：本节点声明 INPUT_IS_LIST = True，
+    因此 ComfyUI 会把整批 tiles 一次性传入，而不是逐项调用；合并时直接
+    使用 tile_info 里记录的真实 coords 和 tile_width/height，不受采样后
+    块尺寸缩放（proc 尺寸）影响。
+
+    不要接原生 ImageMergeTileList：它从采样后第一块的实际尺寸反推坐标。
+    以 2048x2048、real tile 740、proc tile 736、overlap 85 为例：原生节点
+    用 736 反推得到 stride=651，整张图会被切成 4x4=16 个坐标位，而 split
+    实际只切了 3x3=9 块 —— 数量与位置都会错位。本节点用 tile_info 里的
+    真实 coords，不受影响。
+
+    本节点输出单张拼合图（非 list），可直接接 PreviewImage / SaveImage。
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "tiles": ("IMAGE",),
+                "tile_info": ("TILE_INFO",),
+                "blend_mode": (BLEND_MODES, {"default": "sine"}),
+                "feather_strength": (
+                    "FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01},
+                ),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("image", "info")
+    FUNCTION = "merge_list"
+    CATEGORY = "Adaptive Tile"
+    INPUT_IS_LIST = True
+    # tiles 输入是整批 list；scalar 输入在 INPUT_IS_LIST 下可能被 ComfyUI
+    # 包成单元素 list（取决于版本与输入来源：widget 直填或上游连线），
+    # 因此下面统一做兼容解包。输出是单值，无需 OUTPUT_IS_LIST。
+
+    def merge_list(self, tiles, tile_info, blend_mode="sine", feather_strength=1.0):
+        # 兼容 scalar 输入被包成单元素 list 或原值直传两种不同的 ComfyUI 行为。
+        if isinstance(tile_info, (list, tuple)):
+            tile_info = tile_info[0] if tile_info else None
+        if isinstance(blend_mode, (list, tuple)):
+            blend_mode = blend_mode[0] if blend_mode else "sine"
+        if isinstance(feather_strength, (list, tuple)):
+            feather_strength = feather_strength[0] if feather_strength else 1.0
+        return _merge_impl(tiles, tile_info, blend_mode, feather_strength)
