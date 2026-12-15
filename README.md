@@ -60,6 +60,22 @@ git clone https://github.com/eyeyaya/ComfyUI-AdaptiveTile
 
 **低显存链路**只换两个节点：`AdaptiveTileSplit` → `AdaptiveTileSplitList`，`AdaptiveTileMerge` → `AdaptiveTileMergeList`，参数完全相同。请成对连接，不要跨链路混接。
 
+## 示例工作流
+
+`examples/` 目录提供 3 个可直接拖入 ComfyUI 的工作流：
+
+| 文件 | 链路 | 说明 |
+|---|---|---|
+| `01_split_merge_roundtrip.json` | LoadImage → AdaptiveTileSplit → AdaptiveTileMerge → SaveImage | 不加载模型，直接验证切块/拼接几何，输出与输入同尺寸 |
+| `02_tiling_img2img.json` | LoadImage → AdaptiveTileSplit → VAEEncode → KSampler → VAEDecode → AdaptiveTileMerge → SaveImage | 图生图分块放大（batch 链路） |
+| `03_tiling_img2img_lowvram.json` | 同上，换成 AdaptiveTileSplitList / AdaptiveTileMergeList | 逐块推理省显存链路 |
+
+使用前只需：
+
+1. 把 `Load Image` 里的 `example.png` 换成自己的图片；
+2. 把 `CheckpointLoaderSimple` 里的模型名换成你机器上任意带 VAE 的 SD / SDXL 模型；
+3. 图生图建议 `denoise` 保持 0.25–0.45：太低细节不变，太高会改变画面内容；提示词按需要修改。
+
 ## 核心概念：真实块 vs 处理块
 
 这是理解所有参数的钥匙：
