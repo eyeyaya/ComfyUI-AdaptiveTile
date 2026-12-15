@@ -2,17 +2,25 @@
 
 从分块放大工作流中提取出来的自适应分块插件。输入一张图，自动推算分块网格、重叠与块尺寸，把图切成适合送模型的块，采样后再羽化拼回整图。
 
+> Adaptive image tiling for ComfyUI: automatic grid/overlap calculation, aligned tiles, sine-feathered merge, batch and low-VRAM list modes.
+
+[![ComfyUI Registry](https://img.shields.io/badge/Registry-eyeya--adaptive--tile-2f6fed)](https://registry.comfy.org/nodes/eyeya-adaptive-tile)
+[![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
+
 ## 安装
 
-**通过 ComfyUI-Manager 或 comfy-cli 安装（已发布到 Registry 后）**：
+已发布到 ComfyUI Registry，节点 ID：`eyeya-adaptive-tile`。
+
+**方式一：ComfyUI-Manager**
+打开 ComfyUI-Manager → Custom Nodes Manager，搜索 `eyeya-adaptive-tile` 或 `Adaptive Tile`，点击安装后重启 ComfyUI；也可在 Manager 中通过节点包 ID 安装。
+
+**方式二：comfy-cli**
 
 ```bash
 comfy node install eyeya-adaptive-tile
 ```
 
-也可在 ComfyUI-Manager 的 Custom Nodes Manager 中搜索 `eyeya-adaptive-tile` / `Adaptive Tile` 安装。
-
-**手动安装**：把整个 `ComfyUI-AdaptiveTile` 目录放进 `ComfyUI/custom_nodes/`，或：
+**方式三：手动安装**：把整个 `ComfyUI-AdaptiveTile` 目录放进 `ComfyUI/custom_nodes/`，或：
 
 ```bash
 cd ComfyUI/custom_nodes
@@ -21,7 +29,7 @@ git clone https://github.com/eyeyaya/ComfyUI-AdaptiveTile
 
 重启 ComfyUI。无需额外依赖（只用 torch 和 ComfyUI 自带的 `common_upscale`）。
 
-**关于 ComfyUI-Manager 识别**：目录内已有 `__init__.py`（含 `NODE_CLASS_MAPPINGS`）和 `pyproject.toml`（包名/版本/描述/发布者），重启后 Manager 的已安装节点列表即可看到本插件。要让其他用户能在 Manager 里搜索、一键安装或由工作流自动补装缺失节点，需要发布到 ComfyUI Registry（本仓库已配置好 `PublisherId`、`Repository` 与 GitHub Actions 自动发布流程）。
+**关于 ComfyUI-Manager 识别**：本插件已发布到 ComfyUI Registry（`https://registry.comfy.org/nodes/eyeya-adaptive-tile`），Manager 可直接搜索安装并支持工作流缺失节点自动补装。仓库已配置 `PublisherId`、`Repository` 与 GitHub Actions 自动发布流程：更新代码后把 `pyproject.toml` 的 `version` 升级再推送，即会自动发布新版本。
 
 节点位于 `Adaptive Tile` 分类下，共 5 个：
 
@@ -238,6 +246,7 @@ python test_adaptive_tile.py
 
 - **作者**：eyeya（GitHub: [@eyeyaya](https://github.com/eyeyaya)）
 - **仓库**：https://github.com/eyeyaya/ComfyUI-AdaptiveTile
+- **Registry**：https://registry.comfy.org/nodes/eyeya-adaptive-tile
 - **许可**：[GNU General Public License v3.0](LICENSE)
 
 本插件的分块公式、切块坐标与正弦羽化融合逻辑提取并复刻自 ComfyUI 原生 `SplitImageToTileList` / `ImageMergeTileList` 的行为，因此采用与 ComfyUI 一致的 GPL-3.0 许可证。感谢原工作流作者与 ComfyUI 社区的分享。
