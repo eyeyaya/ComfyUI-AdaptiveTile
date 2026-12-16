@@ -1,6 +1,6 @@
 [project]
 name = "eyeya-adaptive-tile"
-version = "1.0.0"
+version = "1.0.1"
 description = "Adaptive image tiling for ComfyUI: auto grid/overlap calculation, aligned tiles, sine-feathered merge, batch and low-VRAM list modes."
 readme = "README.md"
 license = { file = "LICENSE" }
