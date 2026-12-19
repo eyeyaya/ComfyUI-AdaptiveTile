@@ -1,7 +1,7 @@
 [project]
 name = "eyeya-adaptive-tile"
-version = "1.0.1"
-description = "Adaptive image tiling for ComfyUI: auto grid/overlap calculation, aligned tiles, sine-feathered merge, batch and low-VRAM list modes."
+version = "1.1.0"
+description = "Adaptive image tiling plus an image compare viewer for ComfyUI: auto grid/overlap calculation, aligned tiles, sine-feathered merge, batch/low-VRAM list modes, and in-node A/B comparison with PNG download."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [

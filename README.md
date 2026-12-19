@@ -27,11 +27,11 @@ cd ComfyUI/custom_nodes
 git clone https://github.com/eyeyaya/ComfyUI-AdaptiveTile
 ```
 
-重启 ComfyUI。无需额外依赖（只用 torch 和 ComfyUI 自带的 `common_upscale`）。
+重启 ComfyUI。无需额外安装依赖（使用 ComfyUI 自带的 torch / numpy / Pillow 与 `common_upscale`）。
 
 **关于 ComfyUI-Manager 识别**：本插件已发布到 ComfyUI Registry（`https://registry.comfy.org/nodes/eyeya-adaptive-tile`），Manager 可直接搜索安装并支持工作流缺失节点自动补装。仓库已配置 `PublisherId`、`Repository` 与 GitHub Actions 自动发布流程：更新代码后把 `pyproject.toml` 的 `version` 升级再推送，即会自动发布新版本。
 
-节点位于 `Adaptive Tile` 分类下，共 5 个：
+节点位于 `Adaptive Tile` 分类下，共 6 个：
 
 | 节点 | 显示名 | 作用 |
 |---|---|---|
@@ -40,6 +40,7 @@ git clone https://github.com/eyeyaya/ComfyUI-AdaptiveTile
 | `AdaptiveTileSplitList` | 自适应分块切图-逐块省显存 | list 切图，下游逐块推理 |
 | `AdaptiveTileMerge` | 自适应分块拼图 | 拼回 batch 链路的结果 |
 | `AdaptiveTileMergeList` | 自适应分块拼图-逐块版 | 拼回 list 链路的结果 |
+| `AdaptiveTileCompare` | 图像对比查看 | 在节点内对比 image-a / image-b，支持下载当前帧，并原样透传输出 |
 
 ## 快速上手（Batch 链路，5 步）
 
@@ -60,19 +61,61 @@ git clone https://github.com/eyeyaya/ComfyUI-AdaptiveTile
 
 **低显存链路**只换两个节点：`AdaptiveTileSplit` → `AdaptiveTileSplitList`，`AdaptiveTileMerge` → `AdaptiveTileMergeList`，参数完全相同。请成对连接，不要跨链路混接。
 
+## 图像对比查看（AdaptiveTileCompare）
+
+`AdaptiveTileCompare` 是插件附带的查看器节点：把补边前后的图、采样前后的图或任意两张图放进同一个节点里对比，并可直接下载当前显示的帧。
+
+**输入 / 输出**
+
+- 输入（均可选，类型只接受 `IMAGE`）：API 名为 `image_a`、`image_b`，节点 socket 上显示为 **`image-a`** / **`image-b`**。
+- 输出：API 名为 `image_a`、`image_b`，socket 显示名同样统一为 **`image-a`** / **`image-b`**；内容就是两个输入的原始张量，**不做缩放、裁剪或复制**，可以继续接 `Save Image`、`ImageBlend` 等下游节点。
+- 节点同时是 `OUTPUT_NODE`：即使两个输出都不接线，运行工作流也会执行并刷新节点内预览（与原生 `Save Image` 同时带输出槽的行为一致）。
+- 只接了单侧时，未连接一侧的输出为 `None`；请不要把该侧输出接到下游节点。
+
+**界面与交互**
+
+| 功能 | 说明 |
+|---|---|
+| 对比模式 | **滑动**（rgthree 风格：移动鼠标即跟随分割，细白差值混合线）、**左右**（固定双拼）、**上下**（固定双拼）三段式分段控件；**复位**是分段控件右侧独立的 24×24 图标按钮（`↺`），与模式按钮等高，只有存在缩放 / 平移或滑动分割线偏离中点时才点亮，点击恢复当前模式初始状态 |
+| 图像标识 | 在每张图下方显示 `image-a 1238 × 1664` 形式的单行说明（标识 + 当前帧尺寸），不重复放置状态条或角标；尚未运行但已接线时显示 `已连接` |
+| 界面配色 | 工具栏与预览区背景透明，直接透出节点底色，设置节点颜色后与光海节点一样自然融合；按钮使用中性半透明高光，不使用蓝色主色 |
+| 画布滚轮 | 鼠标悬停在节点上时普通滚轮转发给画布，正常缩放 / 平移画布 |
+| 图像缩放 / 平移 | **Alt + 滚轮**以指针为锚点只缩放图像显示窗口（1×–16×），画布不缩放；放大后**按住左键拖动**同步平移两侧图像，不移动画布；滑动、左右、上下模式均支持 |
+| 当前帧下载 | 两个独立按钮分别下载 `image-a` / `image-b` 当前选中的帧，格式固定为 PNG；单帧命名 `image-a.png`，多帧带序号如 `image-a_02.png` |
+| 批次选择 | 某一侧是 batch 时出现 `‹ 2/4 ›` 选择器，两侧独立切换；最多预览并下载前 10 帧，超出时在批次计数上悬停可查看总帧数 |
+| 自动中英文 | 优先读取 ComfyUI 设置 `Comfy.Locale`，否则回退到浏览器语言；`zh*` 显示中文，其余显示英文，切换语言设置后实时更新 |
+| 状态恢复 | 模式、分割线位置和上次运行预览保存在节点 properties 中，重新打开工作流即可恢复 |
+
+**数据与临时文件**
+
+- 预览帧写入 ComfyUI `temp` 目录（与原生 `Preview Image` 相同位置），不会写入 `output`。
+- 每次运行使用带随机后缀的临时 PNG，不写入 prompt 等工作流元数据；上游重新执行时预览自动刷新。
+- 滑动模式下 `image-a` 在左半、`image-b` 在右半，分割线随鼠标移动；左右 / 上下模式各自完整显示一张图，均按 `object-fit: contain` 不拉伸。缩放与平移对两侧图像同步生效，滑动模式下分割线始终固定在视口内。
+- 键盘：焦点在预览区时，`←` / `→` 微调分割线 2%，按住 `Shift` 调整 10%，`Home` / `End` 跳到两端。
+
+**推荐接法**
+
+```text
+LoadImage A ─┬─→ AdaptiveTileCompare.image_a ──→ image_a（可继续接下游）
+LoadImage B ─┴─→ AdaptiveTileCompare.image_b ──→ image_b（可继续接下游）
+```
+
+典型场景：把补边前后、缩放前后、采样前后或原图与拼图结果接到两侧；运行后直接在节点内对比，不需要额外的 `Preview Image`。也可以把输出继续接给 `Save Image`，对比器作为一个带预览的透传节点使用。
+
 ## 示例工作流
 
-`examples/` 目录提供 3 个可直接拖入 ComfyUI 的工作流：
+`examples/` 目录提供 4 个可直接拖入 ComfyUI 的工作流：
 
 | 文件 | 链路 | 说明 |
 |---|---|---|
 | `01_split_merge_roundtrip.json` | LoadImage → AdaptiveTileSplit → AdaptiveTileMerge → SaveImage | 不加载模型，直接验证切块/拼接几何，输出与输入同尺寸 |
 | `02_tiling_img2img.json` | LoadImage → AdaptiveTileSplit → VAEEncode → KSampler → VAEDecode → AdaptiveTileMerge → SaveImage | 图生图分块放大（batch 链路） |
 | `03_tiling_img2img_lowvram.json` | 同上，换成 AdaptiveTileSplitList / AdaptiveTileMergeList | 逐块推理省显存链路 |
+| `04_image_compare.json` | 两张 LoadImage → AdaptiveTileCompare | 直接体验图像对比查看、三种对比模式、图像缩放/平移与当前帧下载（把两张图换成自己的即可） |
 
 使用前只需：
 
-1. 把 `Load Image` 里的 `example.png` 换成自己的图片；
+1. 把 `Load Image` 里的 `example.png`（`04_image_compare.json` 里是 `example_a.png` / `example_b.png`）换成自己的图片；
 2. 把 `CheckpointLoaderSimple` 里的模型名换成你机器上任意带 VAE 的 SD / SDXL 模型；
 3. 图生图建议 `denoise` 保持 0.25–0.45：太低细节不变，太高会改变画面内容；提示词按需要修改。
 
@@ -254,9 +297,11 @@ proc        = max(align, min_tile_size, round(tile / align) * align)
 
 ```bash
 python test_adaptive_tile.py
+python test_compare_viewer.py
 ```
 
-用 stub 模拟 torch / ComfyUI，验证公式、坐标、参数节点、List 节点解包等 14 项逻辑，无需安装 ComfyUI。
+- `test_adaptive_tile.py`：用 stub 模拟 torch / ComfyUI，验证公式、坐标、参数节点、List 节点解包等 14 项逻辑，无需安装 ComfyUI。
+- `test_compare_viewer.py`：验证对比节点输入输出定义、双侧透传、临时 PNG 保存、批次截断、单通道 / RGBA 及注册信息；用 ComfyUI 环境的 Python 运行可执行全部 7 项，缺少 numpy / Pillow 时自动跳过。
 
 ## 作者与许可
 
