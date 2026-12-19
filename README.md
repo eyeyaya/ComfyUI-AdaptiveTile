@@ -2,7 +2,9 @@
 
 从分块放大工作流中提取出来的自适应分块插件。输入一张图，自动推算分块网格、重叠与块尺寸，把图切成适合送模型的块，采样后再羽化拼回整图。
 
-> Adaptive image tiling for ComfyUI: automatic grid/overlap calculation, aligned tiles, sine-feathered merge, batch and low-VRAM list modes.
+> Adaptive image tiling for ComfyUI: automatic grid/overlap calculation, aligned tiles, sine-feathered merge, tile / single-image color matching, batch and low-VRAM list modes, and an in-node A/B image compare viewer.
+
+> 详细操作说明（Alt+滚轮缩放、左键平移、复位判定、颜色匹配选型与 FAQ）见 **[docs/USAGE.md](docs/USAGE.md)**。
 
 [![ComfyUI Registry](https://img.shields.io/badge/Registry-eyeya--adaptive--tile-2f6fed)](https://registry.comfy.org/nodes/eyeya-adaptive-tile)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
@@ -31,7 +33,7 @@ git clone https://github.com/eyeyaya/ComfyUI-AdaptiveTile
 
 **关于 ComfyUI-Manager 识别**：本插件已发布到 ComfyUI Registry（`https://registry.comfy.org/nodes/eyeya-adaptive-tile`），Manager 可直接搜索安装并支持工作流缺失节点自动补装。仓库已配置 `PublisherId`、`Repository` 与 GitHub Actions 自动发布流程：更新代码后把 `pyproject.toml` 的 `version` 升级再推送，即会自动发布新版本。
 
-节点位于 `Adaptive Tile` 分类下，共 6 个：
+节点位于 `Adaptive Tile` 分类下，共 9 个：
 
 | 节点 | 显示名 | 作用 |
 |---|---|---|
@@ -40,6 +42,9 @@ git clone https://github.com/eyeyaya/ComfyUI-AdaptiveTile
 | `AdaptiveTileSplitList` | 自适应分块切图-逐块省显存 | list 切图，下游逐块推理 |
 | `AdaptiveTileMerge` | 自适应分块拼图 | 拼回 batch 链路的结果 |
 | `AdaptiveTileMergeList` | 自适应分块拼图-逐块版 | 拼回 list 链路的结果 |
+| `AdaptiveTileColorMatch` | 分块颜色匹配 | 拼图前逐块校正色差（参考图对齐 / 重叠区自洽），batch 链路 |
+| `AdaptiveTileColorMatchList` | 分块颜色匹配-逐块版 | 分块颜色匹配的 list 版本，配合 `AdaptiveTileMergeList` |
+| `AdaptiveTileImageColorMatch` | 图像颜色匹配 | 单张 / 批量整图向参考图调色（不经过分块），支持均值/标准差与直方图匹配 |
 | `AdaptiveTileCompare` | 图像对比查看 | 在节点内对比 image-a / image-b，支持下载当前帧，并原样透传输出 |
 
 ## 快速上手（Batch 链路，5 步）
@@ -61,9 +66,77 @@ git clone https://github.com/eyeyaya/ComfyUI-AdaptiveTile
 
 **低显存链路**只换两个节点：`AdaptiveTileSplit` → `AdaptiveTileSplitList`，`AdaptiveTileMerge` → `AdaptiveTileMergeList`，参数完全相同。请成对连接，不要跨链路混接。
 
+## 分块颜色匹配（AdaptiveTileColorMatch）
+
+分块采样 + 拼图时每块由模型独立处理，块与块之间可能出现轻微的亮度 / 偏色 / 对比度差异，即使有 sine 羽化也会在接缝处留下色带。`AdaptiveTileColorMatch` 放在**采样之后、拼图之前**，对每块做逐通道仿射校正（`y = gain·x + bias`），把色差消除在拼合之前（拼完后再调只能改整体色调，救不回接缝）。
+
+> 选型建议、参数调法、保护机制与 `info` 提示解读见 [docs/USAGE.md §2](docs/USAGE.md#2-分块颜色匹配adaptivetilecolormatch)。
+
+**接入位置**
+
+```text
+AdaptiveTileSplit ─ tiles ─→ 采样链 ─→ AdaptiveTileColorMatch ─ tiles ─→ AdaptiveTileMerge
+        └─ tile_info ──────────────────────────→ tile_info ────────────────↗
+        └─ scaled_image ────────→ reference（可选，img2img 时推荐接上）
+```
+
+List 链路同理：`AdaptiveTileSplitList → 采样链 → AdaptiveTileColorMatchList → AdaptiveTileMergeList`。
+
+**输入 / 输出**
+
+- 输入：`tiles`（来自采样链的 IMAGE）、`tile_info`（来自同一次 split）、`reference`（可选 IMAGE，可直接接 split 的 `scaled_image` 或原图）。
+- 参数：`method`（`auto` / `reference` / `overlap`，默认 `auto`）、`strength`（0–1，默认 1.0，0 即关闭）。
+- 输出：`tiles`（与输入同结构、同数量的块）与 `info`（方法、增益 / 偏置范围、是否跳过等摘要）。
+- 不改变块的数量、尺寸与顺序；模型链改变了块分辨率也会按实际尺寸处理，再交给拼图节点还原。
+
+**两种校正方式**
+
+| 方法 | 原理 | 适用场景 |
+|---|---|---|
+| `reference` 参考图对齐 | 每块按 `tile_info` 的 `coords` 在参考图上裁出对应区域（自动缩放到块尺寸），逐通道做均值 / 标准差匹配（Reinhard 式仿射） | 有原图 / 低降噪 img2img 放大时最稳，不受邻块影响、无累积误差 |
+| `overlap` 重叠区自洽 | 用已知 `coords` / `overlap` 找相邻块重叠区，约束「校正后重叠区均值与标准差一致」，再以「整体均值 / 对比度不漂移」定标，全局最小二乘一次解出每块的 gain / bias | 没有参考图（纯 txt2img 或只有采样结果）时使用；与块顺序无关，3×3 及以上网格稳定 |
+
+- `auto`：接入 `reference` 时用参考图对齐，否则用重叠区自洽。`method=reference` 但未接参考图时会自动回退到 `overlap` 并在 `info` 说明。
+- 保护范围：增益限制在 `1/1.6–1.6`；纯色块只调偏置不加增益；`overlap` 单块或无有效重叠时原样输出并在 `info` 说明；校正后数值截断到 `[0,1]`（发生截断时 `info` 会提示）。
+- `strength` 线性混合：`0` 原样输出，`0.5` 取一半校正量，可通过 `info` 里的增益 / 偏置范围判断是否需要调低。
+- 参考图 batch 为 1 时自动广播到所有 batch；batch 不一致（既不是 1 也不等于分块 batch）时按序号循环取参考帧并在 `info` 说明。
+
+## 图像颜色匹配（AdaptiveTileImageColorMatch）
+
+适用于**普通单图 / 单帧链路**（不经过 Split / Merge、没有 `tile_info`）的整体调色：输入一张源图和一张参考图，把源图的整体色调、亮度与对比度向参考图对齐。分块链路的块间色差校正请继续用上面的 `AdaptiveTileColorMatch`。
+
+> 两种方法（`mean_std` / `histogram`）的效果差异、耗时与选型建议见 [docs/USAGE.md §3](docs/USAGE.md#3-图像颜色匹配adaptivetileimagecolormatch)。
+
+**接入位置**
+
+```text
+Load Image（源图）────────→ image    ┐
+Load Image（参考图）──────→ reference ├─→ AdaptiveTileImageColorMatch ─ image ─→ Save Image
+```
+
+**输入 / 输出**
+
+- 输入：`image`（源图，支持 batch）、`reference`（参考图，必填）。
+- 参数：`method`（`mean_std` / `histogram`，默认 `mean_std`）、`strength`（0–1，默认 1.0，0 即关闭）。
+- 输出：`image`（与源图同形状）与 `info`（方法、参考图尺寸、增益/偏置范围或缩放/回退提示）。
+- 不依赖 `tile_info`，输出尺寸、通道数与输入完全一致；可串在任意单图工作流中间，也可 bypass 对比效果。
+
+**两种匹配方式**
+
+| 方法 | 原理 | 适用场景 |
+|---|---|---|
+| `mean_std` 均值/标准差（默认） | 逐通道匹配均值与标准差（Reinhard 式仿射 `y = gain·x + bias`），增益限幅 `1/1.6–1.6`，纯色图只调偏置 | 整体偏色、偏亮 / 偏暗、对比度漂移；保结构，最稳 |
+| `histogram` 直方图匹配 | 逐通道按分位（CDF）把源图像素映射到参考图同分位处的亮度值 | 希望结果色彩分布更贴近参考图（如风格 / 色调迁移）；局部反差可能改变，耗时高于 `mean_std` |
+
+- 参考图尺寸与源图不同会自动缩放到源图尺寸，缩放后在 `info` 提示；参考图单帧自动广播到整个 batch，多帧按序号匹配，数量不一致时循环取帧并提示。
+- 参考图与源图通道数不一致时只匹配公共通道，多余通道（如 RGBA 的 alpha）保持原值。
+- `strength` 线性混合：`0` 原样输出，`0.5` 取一半校正量；结果超出 `[0,1]` 时截断并在 `info` 提示。
+
 ## 图像对比查看（AdaptiveTileCompare）
 
 `AdaptiveTileCompare` 是插件附带的查看器节点：把补边前后的图、采样前后的图或任意两张图放进同一个节点里对比，并可直接下载当前显示的帧。
+
+> 缩放（Alt+滚轮）、左键平移、复位按钮点亮条件、键盘快捷键、批次与状态恢复等完整说明见 [docs/USAGE.md §1](docs/USAGE.md#1-图像对比查看adaptivetilecompare交互说明)。
 
 **输入 / 输出**
 
@@ -104,7 +177,7 @@ LoadImage B ─┴─→ AdaptiveTileCompare.image_b ──→ image_b（可继�
 
 ## 示例工作流
 
-`examples/` 目录提供 4 个可直接拖入 ComfyUI 的工作流：
+`examples/` 目录提供 6 个可直接拖入 ComfyUI 的工作流：
 
 | 文件 | 链路 | 说明 |
 |---|---|---|
@@ -112,12 +185,16 @@ LoadImage B ─┴─→ AdaptiveTileCompare.image_b ──→ image_b（可继�
 | `02_tiling_img2img.json` | LoadImage → AdaptiveTileSplit → VAEEncode → KSampler → VAEDecode → AdaptiveTileMerge → SaveImage | 图生图分块放大（batch 链路） |
 | `03_tiling_img2img_lowvram.json` | 同上，换成 AdaptiveTileSplitList / AdaptiveTileMergeList | 逐块推理省显存链路 |
 | `04_image_compare.json` | 两张 LoadImage → AdaptiveTileCompare | 直接体验图像对比查看、三种对比模式、图像缩放/平移与当前帧下载（把两张图换成自己的即可） |
+| `05_tile_color_match.json` | LoadImage → AdaptiveTileSplit → VAEEncode → KSampler → VAEDecode → **AdaptiveTileColorMatch**（`reference` 接 split 的 `scaled_image`）→ AdaptiveTileMerge → SaveImage | 分块图生图 + 拼前色差校正；默认 `method=auto` 走参考图对齐，断开 `reference` 并改 `overlap` 可体验无参考图自洽校正 |
+| `06_image_color_match.json` | 两张 LoadImage → **AdaptiveTileImageColorMatch** → SaveImage，结果与参考图同时接 AdaptiveTileCompare | 单图整体调色；默认 `mean_std`，改 `histogram` 可对比直方图匹配效果 |
 
 使用前只需：
 
-1. 把 `Load Image` 里的 `example.png`（`04_image_compare.json` 里是 `example_a.png` / `example_b.png`）换成自己的图片；
-2. 把 `CheckpointLoaderSimple` 里的模型名换成你机器上任意带 VAE 的 SD / SDXL 模型；
+1. 把 `Load Image` 里的占位文件名（`example.png`、`example_a.png` / `example_b.png`、`source.png` / `reference.png`）换成自己的图片；
+2. 把 `CheckpointLoaderSimple` 里的模型名换成你机器上任意带 VAE 的 SD / SDXL 模型（示例 01 / 04 / 06 不需要模型）；
 3. 图生图建议 `denoise` 保持 0.25–0.45：太低细节不变，太高会改变画面内容；提示词按需要修改。
+
+示例的详细说明与颜色匹配参数调法见 [docs/USAGE.md §4](docs/USAGE.md#4-示例工作流说明)。
 
 ## 核心概念：真实块 vs 处理块
 
@@ -289,6 +366,7 @@ proc        = max(align, min_tile_size, round(tile / align) * align)
 ## 易踩的坑
 
 - **split 与 merge 必须成对**：`tile_info` 必须来自产生 `tiles` 的那次 split，采样不能改变 batch 大小，否则报错。
+- **颜色匹配要接在采样链与拼图之间**：`tile_info` 同样要来自同一次 split；接在拼图之后再调色只能改变整体色调，无法消除接缝色差。List 链路请用 `AdaptiveTileColorMatchList`。
 - **两条链路不能混接**：`Split → MergeList` 或 `SplitList → Merge` 都会因块形态不符报错。
 - **`overlap_div` 调太大**（如 64）重叠接近 0，接缝可能可见。
 - **改 `align` 后 `info` 的处理块尺寸不变**：可能是数值巧合。例如真实块 604×1020 在 align=16 和 32 下都算出 608×1024。现在 `info` 会显式标出 `(对齐 N)` 方便确认。
@@ -298,10 +376,14 @@ proc        = max(align, min_tile_size, round(tile / align) * align)
 ```bash
 python test_adaptive_tile.py
 python test_compare_viewer.py
+python test_color_match.py
+python test_image_color_match.py
 ```
 
 - `test_adaptive_tile.py`：用 stub 模拟 torch / ComfyUI，验证公式、坐标、参数节点、List 节点解包等 14 项逻辑，无需安装 ComfyUI。
 - `test_compare_viewer.py`：验证对比节点输入输出定义、双侧透传、临时 PNG 保存、批次截断、单通道 / RGBA 及注册信息；用 ComfyUI 环境的 Python 运行可执行全部 7 项，缺少 numpy / Pillow 时自动跳过。
+- `test_color_match.py`：用真实 torch 验证参考图对齐、重叠区自洽、强度混合、增益限幅、单块 / 无重叠跳过、多 batch 与参考图广播、模型改分辨率后的块尺寸保持、List / batch 数值等价及注册信息，共 20 项；缺少 torch 时自动跳过。
+- `test_image_color_match.py`：用真实 torch 验证单图均值/标准差匹配、直方图分布匹配、参考图缩放、batch 广播与循环取帧、通道保持、强度线性混合、缺少参考图报错及注册信息，共 12 项；缺少 torch 时自动跳过。
 
 ## 作者与许可
 

@@ -1,0 +1,370 @@
+"""tile_color_match.py 的回归测试（需要真实 torch；缺少时自动跳过）。
+
+运行：python test_color_match.py
+"""
+import os
+import sys
+import types
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+try:
+    import torch
+    import torch.nn.functional as F
+except ModuleNotFoundError:  # 无 torch 的环境（如仅装了纯 Python 的 CI）跳过
+    torch = None
+    F = None
+
+
+def _common_upscale(samples, width, height, upscale_method, crop):
+    """测试用 common_upscale 替身：按 upscale_method 做 4D 插值。"""
+    mode = {
+        "nearest": "nearest",
+        "nearest-exact": "nearest",
+        "bilinear": "bilinear",
+        "bicubic": "bicubic",
+        "area": "area",
+        "lanczos": "bicubic",
+    }.get(upscale_method, "bilinear")
+    kwargs = {} if mode in ("nearest", "area") else {"align_corners": False}
+    return F.interpolate(samples, size=(int(height), int(width)), mode=mode, **kwargs)
+
+
+if torch is not None:
+    comfy_stub = types.ModuleType("comfy")
+    utils_stub = types.ModuleType("comfy.utils")
+    utils_stub.common_upscale = _common_upscale
+    sys.modules["comfy"] = comfy_stub
+    sys.modules["comfy.utils"] = utils_stub
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import adaptive_tile as at
+    import tile_color_match as cm
+else:
+    at = None
+    cm = None
+
+
+def _make_base(width=192, height=192):
+    """平滑渐变底图，数值保持在 0.12–0.80，便于色差扰动后仍不截断。"""
+    yy, xx = torch.meshgrid(
+        torch.linspace(0.0, 1.0, height),
+        torch.linspace(0.0, 1.0, width),
+        indexing="ij",
+    )
+    red = 0.12 + 0.66 * xx
+    green = 0.12 + 0.66 * yy
+    blue = 0.12 + 0.34 * (xx + yy)
+    return torch.stack([red, green, blue], dim=-1).unsqueeze(0).float()
+
+
+def _split(image, **overrides):
+    kwargs = dict(
+        base_tile=96, base_overlap=16, max_tiles=2,
+        overlap_div_x=8, overlap_div_y=8, align=1, min_tile_size=0,
+        target_megapixels=0.0, upscale_method="lanczos",
+    )
+    kwargs.update(overrides)
+    node = at.AdaptiveTileSplit()
+    tiles, tile_info, _, _ = node.split(image, **kwargs)
+    return tiles, tile_info
+
+
+def _corrupt(tiles):
+    """给每块叠加不同的增益 / 偏置，模拟模型链导致的块间色差。"""
+    gains = [0.84, 1.10, 0.92, 1.06]
+    biases = [0.03, -0.025, 0.015, -0.02]
+    frames = []
+    for index in range(tiles.shape[0]):
+        gain = gains[index % len(gains)]
+        bias = biases[index % len(biases)]
+        frames.append(tiles[index:index + 1] * gain + bias)
+    return torch.cat(frames, dim=0)
+
+
+def _merge(tiles, tile_info, feather=1.0):
+    merged, _ = at._merge_impl(tiles, tile_info, "sine", feather)
+    return merged
+
+
+@unittest.skipIf(torch is None, "需要 torch（ComfyUI 自带依赖）")
+class TestTileColorMatch(unittest.TestCase):
+
+    def setUp(self):
+        torch.manual_seed(0)
+        self.base = _make_base()
+        self.tiles, self.tile_info = _split(self.base)
+        self.corrupt = _corrupt(self.tiles)
+        self.baseline_mae = (_merge(self.corrupt, self.tile_info) - self.base).abs().mean().item()
+        self.assertTrue(self.baseline_mae > 0.01, self.baseline_mae)
+
+    # ---------- 参考图对齐 ----------
+
+    def test_reference_restores_corrupted_tiles(self):
+        node = cm.AdaptiveTileColorMatch()
+        corrected, info = node.match(
+            self.corrupt, self.tile_info, "reference", 1.0, self.base,
+        )
+        self.assertEqual(tuple(corrected.shape), tuple(self.corrupt.shape))
+        self.assertIn("参考图对齐", info)
+        self.assertIn("参考图 192x192", info)
+        # 校正结果应几乎还原为原始块（允许浮点误差）。
+        mae_tiles = (corrected - self.tiles).abs().mean().item()
+        self.assertLess(mae_tiles, 1e-3, mae_tiles)
+        merged = _merge(corrected, self.tile_info)
+        mae = (merged - self.base).abs().mean().item()
+        self.assertLess(mae, self.baseline_mae * 0.2, (mae, self.baseline_mae))
+
+    def test_auto_uses_reference_when_provided(self):
+        node = cm.AdaptiveTileColorMatch()
+        corrected, info = node.match(self.corrupt, self.tile_info, "auto", 1.0, self.base)
+        self.assertIn("参考图对齐", info)
+        self.assertNotIn("回退", info)
+        manual, _ = node.match(self.corrupt, self.tile_info, "reference", 1.0, self.base)
+        self.assertTrue(torch.allclose(corrected, manual))
+
+    def test_reference_falls_back_to_overlap_without_reference(self):
+        node = cm.AdaptiveTileColorMatch()
+        corrected, info = node.match(self.corrupt, self.tile_info, "reference", 1.0, None)
+        self.assertIn("重叠区自洽", info)
+        self.assertIn("未接入 reference", info)
+        self.assertEqual(tuple(corrected.shape), tuple(self.corrupt.shape))
+
+    def test_reference_is_resized_when_smaller(self):
+        small_ref = F.interpolate(
+            self.base.movedim(-1, 1), size=(96, 96), mode="bilinear", align_corners=False,
+        ).movedim(1, -1)
+        node = cm.AdaptiveTileColorMatch()
+        corrected, info = node.match(self.corrupt, self.tile_info, "reference", 1.0, small_ref)
+        self.assertIn("参考图 96x96", info)
+        mae = (_merge(corrected, self.tile_info) - self.base).abs().mean().item()
+        self.assertLess(mae, self.baseline_mae * 0.3, (mae, self.baseline_mae))
+
+    def test_reference_channel_mismatch_keeps_extra_channels(self):
+        tiles_rgba = torch.cat([self.corrupt, torch.ones_like(self.corrupt[..., :1])], dim=-1)
+        info_tiles = dict(self.tile_info)
+        node = cm.AdaptiveTileColorMatch()
+        corrected, _ = node.match(tiles_rgba, info_tiles, "reference", 1.0, self.base)
+        self.assertEqual(corrected.shape[-1], 4)
+        self.assertTrue(torch.allclose(corrected[..., 3], torch.ones_like(corrected[..., 3])))
+        mae = (corrected[..., :3] - self.tiles).abs().mean().item()
+        self.assertLess(mae, 1e-3, mae)
+
+    def test_constant_tile_only_adjusts_bias(self):
+        tile = torch.full((1, 8, 8, 3), 0.5)
+        target = torch.full((1, 8, 8, 3), 0.25)
+        out, gain, bias = cm._match_frame(tile, target, 1.0)
+        self.assertTrue(torch.allclose(gain, torch.ones(3)), gain)
+        self.assertTrue(torch.allclose(bias, torch.full((3,), -0.25)), bias)
+        self.assertTrue(torch.allclose(out, target))
+
+    def test_gain_is_clamped(self):
+        tile = torch.full((1, 8, 8, 3), 0.1)
+        tile[:, :, :4, :] = 0.2
+        target = torch.full((1, 8, 8, 3), 0.1)
+        target[:, :, :4, :] = 0.9  # 目标方差远超输入，要求增益 > 1，需被限幅
+        _, gain, _ = cm._match_frame(tile, target, 1.0)
+        self.assertTrue(torch.all(gain <= cm.GAIN_LIMIT + 1e-6), gain)
+        self.assertTrue(torch.all(gain >= 1.0 / cm.GAIN_LIMIT - 1e-6), gain)
+
+    # ---------- 重叠区自洽 ----------
+
+    def test_overlap_reduces_seams_without_reference(self):
+        node = cm.AdaptiveTileColorMatch()
+        corrected, info = node.match(self.corrupt, self.tile_info, "overlap", 1.0)
+        self.assertIn("重叠区自洽", info)
+        self.assertIn("重叠对", info)
+        self.assertNotIn("回退", info)
+        merged = _merge(corrected, self.tile_info)
+        mae = (merged - self.base).abs().mean().item()
+        self.assertLess(mae, self.baseline_mae * 0.45, (mae, self.baseline_mae))
+        # 整体亮度不应明显漂移（正则项生效）。
+        shift = (merged.mean(dim=(1, 2)) - self.base.mean(dim=(1, 2))).abs().max().item()
+        self.assertLess(shift, 0.03, shift)
+
+    def test_overlap_makes_neighbour_overlap_statistics_match(self):
+        node = cm.AdaptiveTileColorMatch()
+        corrected, _ = node.match(self.corrupt, self.tile_info, "overlap", 1.0)
+        coords = self.tile_info["coords"]
+        overlap = self.tile_info["overlap"]
+        # 任意两个横向相邻块的重叠区域，校正后均值应基本一致。
+        for i in range(len(coords)):
+            ax0, ay0, ax1, ay1 = coords[i]
+            for j in range(i + 1, len(coords)):
+                bx0, by0, bx1, by1 = coords[j]
+                ox0, oy0 = max(ax0, bx0), max(ay0, by0)
+                ox1, oy1 = min(ax1, bx1), min(ay1, by1)
+                if ox1 <= ox0 or oy1 <= oy0:
+                    continue
+                ix0, iy0, ix1, iy1 = cm._local_rect(
+                    coords[i], (ox0, oy0, ox1, oy1), corrected.shape[1], corrected.shape[2],
+                )
+                jx0, jy0, jx1, jy1 = cm._local_rect(
+                    coords[j], (ox0, oy0, ox1, oy1), corrected.shape[1], corrected.shape[2],
+                )
+                mu_i = corrected[i, iy0:iy1, ix0:ix1, :].mean(dim=(0, 1))
+                mu_j = corrected[j, jy0:jy1, jx0:jx1, :].mean(dim=(0, 1))
+                # 校正前差值明显，校正后应显著缩小。
+                raw_i = self.corrupt[i, iy0:iy1, ix0:ix1, :].mean(dim=(0, 1))
+                raw_j = self.corrupt[j, jy0:jy1, jx0:jx1, :].mean(dim=(0, 1))
+                self.assertLess(
+                    (mu_i - mu_j).abs().max().item(),
+                    (raw_i - raw_j).abs().max().item() * 0.3 + 1e-3,
+                )
+        self.assertGreater(overlap, 0)
+
+    def test_single_tile_skips_gracefully(self):
+        base = _make_base(64, 64)
+        tiles, tile_info = _split(base, base_tile=1024, max_tiles=1)
+        self.assertEqual(tiles.shape[0], 1)
+        corrupt = tiles * 1.2 + 0.03
+        node = cm.AdaptiveTileColorMatch()
+        corrected, info = node.match(corrupt, tile_info, "overlap", 1.0)
+        self.assertTrue(torch.allclose(corrected, corrupt, atol=1e-6))
+        self.assertIn("没有可用的重叠区域", info)
+
+    def test_no_overlap_tiles_are_not_changed(self):
+        base = _make_base(64, 64)
+        tiles, tile_info = _split(
+            base, base_tile=32, base_overlap=0, max_tiles=2,
+            overlap_div_x=64, overlap_div_y=64,
+        )
+        self.assertEqual(tile_info["overlap"], 0)
+        self.assertEqual(tiles.shape[0], 4)
+        corrupt = tiles * 0.9 + 0.02
+        node = cm.AdaptiveTileColorMatch()
+        corrected, info = node.match(corrupt, tile_info, "overlap", 1.0)
+        self.assertTrue(torch.allclose(corrected, corrupt, atol=1e-6))
+        self.assertIn("没有可用的重叠区域", info)
+
+    # ---------- 强度与通用边界 ----------
+
+    def test_strength_zero_returns_input_unchanged(self):
+        node = cm.AdaptiveTileColorMatch()
+        unchanged, info = node.match(self.corrupt, self.tile_info, "overlap", 0.0)
+        self.assertTrue(torch.equal(unchanged, self.corrupt))
+        self.assertIn("关闭", info)
+        self.assertIn("未做校正", info)
+
+    def test_strength_is_linear_blend(self):
+        node = cm.AdaptiveTileColorMatch()
+        full, _ = node.match(self.corrupt, self.tile_info, "reference", 1.0, self.base)
+        half, _ = node.match(self.corrupt, self.tile_info, "reference", 0.5, self.base)
+        expected = self.corrupt + 0.5 * (full - self.corrupt)
+        self.assertTrue(torch.allclose(half, expected, atol=1e-4))
+
+    def test_tile_count_mismatch_raises(self):
+        node = cm.AdaptiveTileColorMatch()
+        with self.assertRaises(ValueError):
+            node.match(self.corrupt[:3], self.tile_info, "overlap", 1.0)
+
+    def test_batch_size_greater_than_one(self):
+        base = torch.cat([self.base, self.base.flip(-1)], dim=0)
+        tiles, tile_info = _split(base)
+        self.assertEqual(tile_info["batch_size"], 2)
+        self.assertEqual(tiles.shape[0], 8)
+        corrupt = _corrupt(tiles)
+        node = cm.AdaptiveTileColorMatch()
+        corrected, info = node.match(corrupt, tile_info, "reference", 1.0, base)
+        self.assertEqual(tuple(corrected.shape), tuple(corrupt.shape))
+        self.assertLess((corrected - tiles).abs().mean().item(), 1e-3)
+        # 单帧参考图可广播到多 batch，不视为异常。
+        corrected_b1, info_b1 = node.match(corrupt, tile_info, "reference", 1.0, self.base[0:1])
+        self.assertEqual(tuple(corrected_b1.shape), tuple(corrupt.shape))
+        self.assertNotIn("不一致", info_b1)
+        self.assertTrue(torch.isfinite(corrected_b1).all())
+        # 参考图 batch 既不是 1 也不等于分块 batch 时，按序号循环取帧并在 info 里说明。
+        ref_three = torch.cat([self.base, self.base.flip(-1), self.base], dim=0)
+        _, info_b3 = node.match(corrupt, tile_info, "reference", 1.0, ref_three)
+        self.assertIn("不一致", info_b3)
+        positions = len(tile_info["coords"])
+        merged0 = _merge(corrected_b1[:positions], dict(tile_info, batch_size=1))
+        base0 = self.base[0:1]
+        self.assertLess((merged0 - base0).abs().mean().item(), self.baseline_mae * 0.35)
+
+    def test_model_resized_tiles_keep_their_own_size(self):
+        """模型链改变块分辨率后仍能校正，且输出保持输入块的实际尺寸。"""
+        resized = F.interpolate(
+            self.corrupt.movedim(-1, 1), size=(64, 64), mode="bilinear", align_corners=False,
+        ).movedim(1, -1)
+        node = cm.AdaptiveTileColorMatch()
+        baseline = (_merge(resized, self.tile_info) - self.base).abs().mean().item()
+        for method in ("reference", "overlap"):
+            corrected, info = node.match(
+                resized, self.tile_info, method, 1.0,
+                self.base if method == "reference" else None,
+            )
+            self.assertEqual(tuple(corrected.shape), tuple(resized.shape), method)
+            merged = _merge(corrected, self.tile_info)
+            mae = (merged - self.base).abs().mean().item()
+            self.assertLess(mae, baseline * 0.6, (method, mae, baseline, info))
+
+    # ---------- List 版与 batch 版等价 ----------
+
+    def test_list_node_matches_batch_node_and_feeds_merge_list(self):
+        batch_node = cm.AdaptiveTileColorMatch()
+        list_node = cm.AdaptiveTileColorMatchList()
+        self.assertTrue(list_node.INPUT_IS_LIST)
+        self.assertEqual(list_node.OUTPUT_IS_LIST, (True, False))
+        self.assertEqual(list_node.FUNCTION, "match_list")
+
+        batch_out, batch_info = batch_node.match(self.corrupt, self.tile_info, "auto", 1.0, self.base)
+        list_tiles = [self.corrupt[i:i + 1] for i in range(self.corrupt.shape[0])]
+        list_out, list_info = list_node.match_list(
+            list_tiles, [self.tile_info], ["auto"], [1.0], [self.base],
+        )
+        self.assertIsInstance(list_out, list)
+        self.assertEqual(len(list_out), len(list_tiles))
+        self.assertTrue(all(t.shape[0] == 1 for t in list_out))
+        self.assertEqual(batch_info, list_info)
+        self.assertTrue(torch.allclose(torch.cat(list_out, dim=0), batch_out))
+
+        batch_merged = _merge(batch_out, self.tile_info)
+        list_merged, _ = at.AdaptiveTileMergeList().merge_list(
+            list_out, [self.tile_info], ["sine"], [1.0],
+        )
+        self.assertTrue(torch.allclose(batch_merged, list_merged, atol=1e-6))
+
+    def test_list_node_accepts_batch_tensor_wrapped_in_list(self):
+        node = cm.AdaptiveTileColorMatchList()
+        wrapped_out, info = node.match_list(
+            [self.corrupt], self.tile_info, "overlap", 1.0, None,
+        )
+        self.assertEqual(len(wrapped_out), self.corrupt.shape[0])
+        batch_out, _ = cm.AdaptiveTileColorMatch().match(
+            self.corrupt, self.tile_info, "overlap", 1.0, None,
+        )
+        self.assertTrue(torch.allclose(torch.cat(wrapped_out, dim=0), batch_out))
+        self.assertIn("重叠区自洽", info)
+
+    def test_auto_without_reference_uses_overlap(self):
+        node = cm.AdaptiveTileColorMatch()
+        corrected, info = node.match(self.corrupt, self.tile_info, "auto", 1.0, None)
+        self.assertIn("重叠区自洽", info)
+        mae = (_merge(corrected, self.tile_info) - self.base).abs().mean().item()
+        self.assertLess(mae, self.baseline_mae * 0.45)
+
+    # ---------- 注册信息 ----------
+
+    def test_node_definitions_and_registration(self):
+        batch = cm.AdaptiveTileColorMatch
+        self.assertEqual(batch.RETURN_TYPES, ("IMAGE", "STRING"))
+        self.assertEqual(batch.RETURN_NAMES, ("tiles", "info"))
+        self.assertEqual(batch.FUNCTION, "match")
+        inputs = batch.INPUT_TYPES()
+        self.assertEqual(set(inputs["required"]), {"tiles", "tile_info", "method", "strength"})
+        self.assertEqual(inputs["required"]["method"][0], ["auto", "reference", "overlap"])
+        self.assertEqual(inputs["optional"]["reference"][0], "IMAGE")
+        self.assertNotIn("INPUT_IS_LIST", vars(batch))
+
+        with open(os.path.join(HERE, "__init__.py"), encoding="utf-8") as f:
+            source = f.read()
+        self.assertIn('"AdaptiveTileColorMatch": AdaptiveTileColorMatch', source)
+        self.assertIn('"AdaptiveTileColorMatchList": AdaptiveTileColorMatchList', source)
+        self.assertIn('"AdaptiveTileColorMatch": "分块颜色匹配', source)
+        self.assertIn('"AdaptiveTileColorMatchList": "分块颜色匹配-逐块版', source)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

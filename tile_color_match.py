@@ -1,0 +1,433 @@
+"""分块颜色匹配节点：在拼图前逐块校正模型链带来的偏色 / 亮度 / 对比度漂移。
+
+分块采样 + 拼图时，每块由模型独立处理，块与块之间常出现轻微色差，
+即使有 sine 羽化也会在接缝处留下色带。颜色匹配放在「采样之后、拼图之前」，
+按块做仿射校正 y = gain * x + bias（逐通道增益 + 偏置），选择两种方式之一：
+
+  - reference：向参考图对齐。每块按 tile_info 里的真实 coords 在参考图上裁出
+    对应区域，逐通道做均值 / 标准差匹配（Reinhard 式）。有原图（如 img2img
+    低降噪放大时的 scaled_image）时最稳，不受邻块影响、无累积误差。
+  - overlap：重叠区自洽。利用已知 coords / overlap 找出相邻块的重叠区域，
+    以「变换后两块在重叠区的均值与标准差一致」为约束，加正则项把增益拉回 1、
+    偏置拉回 0（防止整图整体漂移），全局最小二乘一次解出每块的 gain / bias。
+    不依赖块顺序，3x3 及以上网格也稳定；overlap=0 或单块时自动跳过。
+
+输出张量的数量、尺寸与输入完全一致（模型链改变了块分辨率也照常输出原尺寸），
+直接接 AdaptiveTileMerge / AdaptiveTileMergeList 即可。颜色匹配必须在拼图之前，
+拼合后再调整只能改变整体色调，无法消除接缝。
+"""
+
+import torch
+
+try:  # 作为包模块（ComfyUI 加载）时
+    from .adaptive_tile import _as_image_tensor, _scale_image
+except ImportError:  # 独立脚本 / 单文件测试时
+    from adaptive_tile import _as_image_tensor, _scale_image
+
+COLOR_MATCH_METHODS = ["auto", "reference", "overlap"]
+
+GAIN_LIMIT = 1.6      # 允许的最大增益（范围 1/1.6 .. 1.6），防止极端色块过曝 / 过暗
+MIN_STD = 1e-4        # 低于该标准差的区域视为纯色，不计算增益
+RIDGE_WEIGHT = 1e-3   # 数值稳定性用的极小岭正则（避免孤立块 / 奇异矩阵）
+STD_WEIGHT = 0.5      # 标准差约束相对均值约束的权重
+
+_METHOD_LABELS = {
+    "reference": "参考图对齐",
+    "overlap": "重叠区自洽",
+    "off": "关闭",
+}
+
+
+def _region_stats(region):
+    """返回区域 [..., C] 的逐通道均值与总体标准差（float32）。"""
+    flat = region.reshape(-1, region.shape[-1]).float()
+    return flat.mean(dim=0), flat.std(dim=0, unbiased=False)
+
+
+def _local_rect(coord, overlap_rect, tile_h, tile_w):
+    """把最终图坐标下的重叠区域换算成某一真实块内的像素范围。"""
+    ax0, ay0, ax1, ay1 = coord
+    ox0, oy0, ox1, oy1 = overlap_rect
+    sx = tile_w / float(max(1, ax1 - ax0))
+    sy = tile_h / float(max(1, ay1 - ay0))
+    x0 = max(0, min(tile_w - 1, int(round((ox0 - ax0) * sx))))
+    x1 = max(x0 + 1, min(tile_w, int(round((ox1 - ax0) * sx))))
+    y0 = max(0, min(tile_h - 1, int(round((oy0 - ay0) * sy))))
+    y1 = max(y0 + 1, min(tile_h, int(round((oy1 - ay0) * sy))))
+    return x0, y0, x1, y1
+
+
+def _overlap_transform(tiles_b, coords):
+    """对同一 batch 的全部块求解重叠区自洽的 gain / bias。
+
+    返回 (gain [N, C], bias [N, C], 重叠对数, 参与校正的块数)。
+    没有重叠约束的块保持恒等变换（gain=1, bias=0）。
+    """
+    n = len(coords)
+    channels = tiles_b[0].shape[-1]
+    device = tiles_b[0].device
+    dtype = tiles_b[0].dtype
+    identity_gain = torch.ones((n, channels), device=device, dtype=dtype)
+    zero_bias = torch.zeros((n, channels), device=device, dtype=dtype)
+    if n <= 1:
+        return identity_gain, zero_bias, 0, 0
+
+    tile_h = int(tiles_b[0].shape[1])
+    tile_w = int(tiles_b[0].shape[2])
+
+    pair_stats = []
+    used = set()
+    for i in range(n):
+        ax0, ay0, ax1, ay1 = coords[i]
+        for j in range(i + 1, n):
+            bx0, by0, bx1, by1 = coords[j]
+            ox0, oy0 = max(ax0, bx0), max(ay0, by0)
+            ox1, oy1 = min(ax1, bx1), min(ay1, by1)
+            if ox1 <= ox0 or oy1 <= oy0:
+                continue
+            ix0, iy0, ix1, iy1 = _local_rect(coords[i], (ox0, oy0, ox1, oy1), tile_h, tile_w)
+            jx0, jy0, jx1, jy1 = _local_rect(coords[j], (ox0, oy0, ox1, oy1), tile_h, tile_w)
+            mu_i, sd_i = _region_stats(tiles_b[i][0, iy0:iy1, ix0:ix1, :])
+            mu_j, sd_j = _region_stats(tiles_b[j][0, jy0:jy1, jx0:jx1, :])
+            pair_stats.append((
+                i, j,
+                mu_i.double().cpu(), sd_i.double().cpu(),
+                mu_j.double().cpu(), sd_j.double().cpu(),
+            ))
+            used.add(i)
+            used.add(j)
+
+    if not pair_stats:
+        return identity_gain, zero_bias, 0, 0
+
+    used_list = sorted(used)
+    tile_mu = []
+    tile_sd = []
+    for index in used_list:
+        mu, sd = _region_stats(tiles_b[index][0])
+        tile_mu.append(mu.double().cpu())
+        tile_sd.append(sd.double().cpu())
+
+    rows = len(pair_stats) * 2 + 2 + 2 * n
+    cols = 2 * n
+    mat = torch.zeros((channels, rows, cols), dtype=torch.float64)
+    rhs = torch.zeros((channels, rows), dtype=torch.float64)
+    weights = torch.zeros((rows,), dtype=torch.float64)
+
+    row = 0
+    for i, j, mu_i, sd_i, mu_j, sd_j in pair_stats:
+        # 均值约束：s_i * mu_i + b_i = s_j * mu_j + b_j
+        mat[:, row, i] = mu_i
+        mat[:, row, j] = -mu_j
+        mat[:, row, n + i] = 1.0
+        mat[:, row, n + j] = -1.0
+        weights[row] = 1.0
+        row += 1
+        # 标准差约束：s_i * sd_i = s_j * sd_j。按两块的较大标准差归一化，
+        # 让约束衡量的是相对误差，避免窄重叠区因方差很小而被增益正则淹没。
+        std_scale = torch.clamp(torch.maximum(sd_i, sd_j), min=0.01)
+        mat[:, row, i] = sd_i / std_scale
+        mat[:, row, j] = -sd_j / std_scale
+        weights[row] = STD_WEIGHT
+        row += 1
+
+    # 基准约束：参与校正的块在校正后，按块平均的均值与标准差仍等于校正前，
+    # 即只消除块间色差、不让整图整体变亮 / 变暗 / 反差漂移。
+    share = 1.0 / len(used_list)
+    mean_row = row
+    std_row = row + 1
+    mean_before = torch.zeros((channels,), dtype=torch.float64)
+    std_before = torch.zeros((channels,), dtype=torch.float64)
+    for index, mu, sd in zip(used_list, tile_mu, tile_sd):
+        mat[:, mean_row, index] = share * mu
+        mat[:, mean_row, n + index] = share
+        mat[:, std_row, index] = share * sd
+        mean_before += share * mu
+        std_before += share * sd
+    rhs[:, mean_row] = mean_before
+    weights[mean_row] = 1.0
+    rhs[:, std_row] = std_before
+    weights[std_row] = STD_WEIGHT
+    row += 2
+
+    # 极小岭正则：孤立块（无重叠约束）保持恒等变换，并保证矩阵可解。
+    for i in range(n):
+        mat[:, row, i] = 1.0
+        rhs[:, row] = 1.0
+        weights[row] = RIDGE_WEIGHT
+        row += 1
+        mat[:, row, n + i] = 1.0
+        weights[row] = RIDGE_WEIGHT
+        row += 1
+
+    weighted = mat * weights.view(1, rows, 1)
+    normal = torch.einsum("cmi,cmj->cij", weighted, mat)
+    target = torch.einsum("cmi,cm->ci", weighted, rhs)
+    normal = normal + torch.eye(cols, dtype=torch.float64).unsqueeze(0) * 1e-8
+    solution = torch.linalg.solve(normal, target.unsqueeze(-1)).squeeze(-1)  # [C, 2N]
+    gain = solution[:, :n].T.to(device=device, dtype=dtype)
+    bias = solution[:, n:].T.to(device=device, dtype=dtype)
+    return gain, bias, len(pair_stats), len(used)
+
+
+def _match_frame(tile, target, strength):
+    """把单帧 tile [1,H,W,C] 向同尺寸的 target 做逐通道均值 / 标准差匹配。
+
+    返回 (校正后的帧，gain [C]，bias [C])；gain 已限幅并按 strength 混合。
+    """
+    channels = int(tile.shape[-1])
+    common = min(channels, int(target.shape[-1]))
+    t = tile[0, ..., :common]
+    r = target[0, ..., :common].to(device=tile.device, dtype=tile.dtype)
+    mu_t, sd_t = _region_stats(t)
+    mu_r, sd_r = _region_stats(r)
+
+    raw_gain = torch.where(
+        sd_t > MIN_STD,
+        sd_r / torch.clamp(sd_t, min=MIN_STD),
+        torch.ones_like(sd_t),
+    )
+    raw_gain = torch.clamp(raw_gain, 1.0 / GAIN_LIMIT, GAIN_LIMIT)
+    raw_bias = mu_r - raw_gain * mu_t
+
+    gain = 1.0 + (raw_gain - 1.0) * strength
+    bias = raw_bias * strength
+
+    if common < channels:
+        pad = channels - common
+        gain = torch.cat([gain, torch.ones(pad, device=gain.device, dtype=gain.dtype)])
+        bias = torch.cat([bias, torch.zeros(pad, device=bias.device, dtype=bias.dtype)])
+
+    out = tile * gain.view(1, 1, 1, channels) + bias.view(1, 1, 1, channels)
+    return out, gain, bias
+
+
+def _format_ranges(gains, biases):
+    if not gains:
+        return ""
+    all_gain = torch.cat([g.reshape(-1).float() for g in gains])
+    all_bias = torch.cat([b.reshape(-1).float() for b in biases])
+    return (
+        f" | 增益 {all_gain.min().item():.3f}–{all_gain.max().item():.3f}"
+        f" | 偏置 {all_bias.min().item():+.3f}–{all_bias.max().item():+.3f}"
+    )
+
+
+def _color_match_core(tiles, tile_info, method="auto", strength=1.0, reference=None, as_list=False):
+    """颜色匹配核心实现，batch 与 list 两个节点共用。"""
+    processed = _as_image_tensor(tiles)
+
+    if not isinstance(tile_info, dict):
+        raise TypeError("tile_info 必须从 AdaptiveTileSplit 的 tile_info 输出接入。")
+
+    final_w = int(tile_info["final_width"])
+    final_h = int(tile_info["final_height"])
+    batch_size = int(tile_info.get("batch_size", 1))
+    coords = list(tile_info["coords"])
+    scale_method = tile_info.get("upscale_method", "lanczos")
+
+    count, tile_h, tile_w, channels = (int(v) for v in processed.shape)
+    expected = batch_size * len(coords)
+    if count != expected:
+        raise ValueError(
+            f"块数量不匹配：收到 {count} 块，但 split 时记录了 {expected} 块"
+            f"（原 batch {batch_size} × 位置数 {len(coords)}）。"
+            "请确认输入来自同一次 split，且模型链没有改变 batch 大小；"
+            "List 链路请使用 AdaptiveTileColorMatchList。"
+        )
+
+    strength = max(0.0, min(1.0, float(strength)))
+    resolved = method if method in COLOR_MATCH_METHODS else "auto"
+    notes = []
+    if resolved == "auto":
+        resolved = "reference" if reference is not None else "overlap"
+    if resolved == "reference" and reference is None:
+        resolved = "overlap"
+        notes.append("未接入 reference，已回退到 overlap")
+    if strength <= 0.0:
+        resolved = "off"
+        notes.append("强度为 0，未做校正")
+
+    if resolved == "off":
+        info = "颜色匹配：关闭 | 强度 0.00 | 未做校正"
+        if as_list:
+            return [processed[i:i + 1] for i in range(count)], info
+        return processed, info
+
+    out_tiles = processed.clone()
+    gains = []
+    biases = []
+    skipped = 0
+    pair_count = 0
+    ref_text = ""
+
+    with torch.no_grad():
+        if resolved == "reference":
+            ref_tensor = _as_image_tensor(reference)
+            ref_text = f" | 参考图 {int(ref_tensor.shape[2])}x{int(ref_tensor.shape[1])}"
+            if ref_tensor.shape[1] != final_h or ref_tensor.shape[2] != final_w:
+                ref_tensor = _scale_image(ref_tensor, final_w, final_h, scale_method)
+            ref_batch = int(ref_tensor.shape[0])
+            if ref_batch != 1 and ref_batch != batch_size:
+                notes.append(
+                    f"参考图 batch {ref_batch} 与分块 batch {batch_size} 不一致，按序号循环取参考帧"
+                )
+            positions = len(coords)
+            for b in range(batch_size):
+                if ref_batch == 1:
+                    ref_index = 0
+                elif b < ref_batch:
+                    ref_index = b
+                else:
+                    ref_index = b % ref_batch
+                for p, (x0, y0, x1, y1) in enumerate(coords):
+                    index = b * positions + p
+                    tile = processed[index:index + 1]
+                    target = ref_tensor[ref_index:ref_index + 1, y0:y1, x0:x1, :]
+                    if target.shape[1] != tile_h or target.shape[2] != tile_w:
+                        target = _scale_image(target, tile_w, tile_h, scale_method)
+                    corrected, gain, bias = _match_frame(tile, target, strength)
+                    out_tiles[index:index + 1] = corrected
+                    gains.append(gain)
+                    biases.append(bias)
+
+        elif resolved == "overlap":
+            positions = len(coords)
+            grouped = processed.reshape(batch_size, positions, tile_h, tile_w, channels)
+            for b in range(batch_size):
+                tiles_b = [grouped[b, p].unsqueeze(0) for p in range(positions)]
+                gain, bias, pairs, used = _overlap_transform(tiles_b, coords)
+                pair_count += pairs
+                if pairs == 0:
+                    skipped += positions
+                    continue
+                skipped += positions - used
+                gain = 1.0 + (gain.clamp(1.0 / GAIN_LIMIT, GAIN_LIMIT) - 1.0) * strength
+                bias = bias * strength
+                for p in range(positions):
+                    index = b * positions + p
+                    frame = processed[index:index + 1]
+                    out_tiles[index:index + 1] = (
+                        frame * gain[p].view(1, 1, 1, channels)
+                        + bias[p].view(1, 1, 1, channels)
+                    )
+                gains.append(gain)
+                biases.append(bias)
+
+        needs_clip = bool(gains) and bool(
+            torch.any(out_tiles < 0.0).item() or torch.any(out_tiles > 1.0).item()
+        )
+        if needs_clip:
+            out_tiles = torch.clamp(out_tiles, 0.0, 1.0)
+            notes.append("超出 [0,1] 的数值已截断")
+
+    if skipped:
+        if resolved == "overlap" and pair_count == 0:
+            notes.append("没有可用的重叠区域（overlap=0 或单块），未做校正；可接入 reference 使用参考图对齐")
+        else:
+            notes.append(f"跳过 {skipped} 块（无重叠约束）")
+
+    info = (
+        f"颜色匹配：{_METHOD_LABELS.get(resolved, resolved)} | 强度 {strength:.2f} | 块 {count}"
+        + (f" | 重叠对 {pair_count}" if resolved == "overlap" else "")
+        + ref_text
+        + _format_ranges(gains, biases)
+    )
+    if notes:
+        info += " | " + "；".join(notes)
+
+    if as_list:
+        return [out_tiles[i:i + 1] for i in range(count)], info
+    return out_tiles, info
+
+
+def _unwrap(value, default):
+    """兼容 INPUT_IS_LIST 下 scalar 输入被包成单元素 list 的情况。"""
+    if isinstance(value, (list, tuple)):
+        return value[0] if value else default
+    return value
+
+
+class AdaptiveTileColorMatch:
+    """分块颜色匹配（batch 链路）：采样之后、拼图之前逐块校正色差。"""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "tiles": ("IMAGE",),
+                "tile_info": ("TILE_INFO",),
+                "method": (
+                    COLOR_MATCH_METHODS,
+                    {
+                        "default": "auto",
+                        "tooltip": (
+                            "auto：接了 reference 用参考图对齐，否则用重叠区自洽；"
+                            "reference：向参考图对齐（有原图 / 低降噪时最稳）；"
+                            "overlap：只用块间重叠区域自洽校正"
+                        ),
+                    },
+                ),
+                "strength": (
+                    "FLOAT",
+                    {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01,
+                     "tooltip": "校正强度：0=关闭，1=完全校正，中间值线性混合"},
+                ),
+            },
+            "optional": {
+                "reference": (
+                    "IMAGE",
+                    {"tooltip": "参考图，可直接接 AdaptiveTileSplit 的 scaled_image 或原图"},
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("tiles", "info")
+    FUNCTION = "match"
+    CATEGORY = "Adaptive Tile"
+    DESCRIPTION = (
+        "在拼图前逐块校正模型链带来的色差（参考图对齐 / 重叠区自洽），"
+        "输出结构与尺寸同输入，直接接 AdaptiveTileMerge。"
+    )
+    SEARCH_ALIASES = ["color match", "tile color", "颜色匹配", "分块色差", "接缝色差"]
+
+    def match(self, tiles, tile_info, method="auto", strength=1.0, reference=None):
+        return _color_match_core(
+            tiles, tile_info, method, strength, reference, as_list=False
+        )
+
+
+class AdaptiveTileColorMatchList:
+    """分块颜色匹配（List / 逐块省显存链路），与 AdaptiveTileMergeList 配套。
+
+    声明 INPUT_IS_LIST / OUTPUT_IS_LIST：一次拿到整批块用于统计，
+    返回逐块 list；tiles / tile_info 等 scalar 输入兼容单元素 list 包装。
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        base = AdaptiveTileColorMatch.INPUT_TYPES()
+        return base
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("tiles", "info")
+    FUNCTION = "match_list"
+    CATEGORY = "Adaptive Tile"
+    INPUT_IS_LIST = True
+    OUTPUT_IS_LIST = (True, False)
+    DESCRIPTION = (
+        "分块颜色匹配的 List 版本，与 AdaptiveTileColorMatch 参数相同，"
+        "输出逐块 list 供 AdaptiveTileMergeList 拼接。"
+    )
+    SEARCH_ALIASES = ["color match list", "颜色匹配-逐块", "分块色差"]
+
+    def match_list(self, tiles, tile_info, method="auto", strength=1.0, reference=None):
+        tile_info = _unwrap(tile_info, None)
+        method = _unwrap(method, "auto")
+        strength = _unwrap(strength, 1.0)
+        if isinstance(reference, (list, tuple)):
+            reference = reference[0] if reference else None
+        return _color_match_core(
+            tiles, tile_info, method, strength, reference, as_list=True
+        )

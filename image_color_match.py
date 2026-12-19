@@ -1,0 +1,212 @@
+"""图像颜色匹配节点：不经过分块，把整张（或整批）图像向参考图做调色。
+
+与分块颜色匹配（AdaptiveTileColorMatch）互补：普通单图 / 单帧链路不需要
+Split / Merge，也不需要 tile_info，直接输入源图与参考图即可。逐通道支持：
+
+  - mean_std：均值 / 标准差匹配（Reinhard 式仿射 y = gain * x + bias），
+    只校正整体色调、亮度与对比度，尽量保持画面结构，最稳。
+  - histogram：逐通道直方图（分位 / CDF）匹配，输出分布更贴近参考图，
+    适合源图与参考图内容不同、只追求色彩分布一致的场景；局部反差可能变化。
+
+参考图尺寸与源图不同时会自动缩放到源图尺寸；参考图为单帧时广播到整个
+batch，多帧时按序号匹配（数量不一致时循环取帧并在 info 说明）。strength 在
+[0, 1] 线性混合；结果截断到 [0, 1] 并在 info 说明。
+"""
+
+import torch
+
+try:  # 作为包模块（ComfyUI 加载）时
+    from .adaptive_tile import _as_image_tensor, _scale_image
+    from .tile_color_match import _format_ranges, _match_frame
+except ImportError:  # 独立脚本 / 单文件测试时
+    from adaptive_tile import _as_image_tensor, _scale_image
+    from tile_color_match import _format_ranges, _match_frame
+
+IMAGE_COLOR_MATCH_METHODS = ["mean_std", "histogram"]
+REF_SCALE_METHOD = "lanczos"
+
+_METHOD_LABELS = {
+    "mean_std": "均值/标准差",
+    "histogram": "直方图匹配",
+}
+
+
+def _histogram_match_frame(frame, target, strength, sorted_target=None):
+    """把单帧 [1,H,W,C] 向 target 做逐通道分位（直方图）匹配。
+
+    sorted_target 可传入预先排序好的参考图各通道一维张量列表，批量复用。
+    通道数不一致时只处理公共通道，多余通道保持原值；超出 [0,1] 的部分
+    由调用方统一截断。
+    """
+    channels = int(frame.shape[-1])
+    common = min(channels, int(target.shape[-1]))
+    out = frame.clone()
+    for c in range(common):
+        src_vals = frame[0, ..., c].reshape(-1)
+        n = int(src_vals.numel())
+        if n == 0:
+            continue
+        if sorted_target is not None and c < len(sorted_target):
+            ref_sorted = sorted_target[c]
+        else:
+            ref_sorted = target[0, ..., c].reshape(-1).sort().values
+        m = int(ref_sorted.numel())
+        if m == 0:
+            continue
+
+        if n <= 1:
+            idx = torch.full(
+                (1,), m // 2, device=src_vals.device, dtype=torch.long
+            )
+        else:
+            # 源图第 k 个分位位置映射到参考图同分位处的排序索引。
+            pos = torch.arange(n, device=src_vals.device, dtype=torch.float64)
+            pos = pos * ((m - 1) / float(n - 1))
+            idx = torch.round(pos).long().clamp_(0, m - 1)
+
+        mapped_sorted = ref_sorted[idx]
+        order = torch.argsort(src_vals)
+        mapped = torch.empty_like(src_vals)
+        mapped[order] = mapped_sorted
+        if strength < 1.0:
+            mapped = src_vals + (mapped - src_vals) * strength
+        out[0, ..., c] = mapped.reshape(out[0, ..., c].shape)
+    return out
+
+
+def _image_color_match_core(image, reference, method="mean_std", strength=1.0):
+    """整图颜色匹配核心实现。"""
+    source = _as_image_tensor(image)
+    if reference is None:
+        raise ValueError("单图颜色匹配需要接入 reference 参考图。")
+    ref = _as_image_tensor(reference)
+
+    batch_size, height, width, channels = (int(v) for v in source.shape)
+    ref_h, ref_w = int(ref.shape[1]), int(ref.shape[2])
+
+    strength = max(0.0, min(1.0, float(strength)))
+    resolved = method if method in IMAGE_COLOR_MATCH_METHODS else "mean_std"
+    notes = []
+    if resolved != method:
+        notes.append(f"未知方法 {method}，已回退到 mean_std")
+
+    if strength <= 0.0:
+        info = "颜色匹配：关闭 | 强度 0.00 | 未做校正"
+        return source, info
+
+    ref_text = f"参考图 {ref_w}x{ref_h}"
+    if ref_h != height or ref_w != width:
+        ref = _scale_image(ref, width, height, REF_SCALE_METHOD)
+        notes.append(f"参考图已缩放到 {width}x{height}")
+    ref = ref.to(device=source.device, dtype=source.dtype)
+
+    ref_batch = int(ref.shape[0])
+    if ref_batch != 1 and ref_batch != batch_size:
+        notes.append(
+            f"参考图 batch {ref_batch} 与图像 batch {batch_size} 不一致，按序号循环取参考帧"
+        )
+
+    out = source.clone()
+    gains = []
+    biases = []
+    hist_cache = {}
+
+    with torch.no_grad():
+        for b in range(batch_size):
+            if ref_batch == 1:
+                ref_index = 0
+            elif b < ref_batch:
+                ref_index = b
+            else:
+                ref_index = b % ref_batch
+
+            frame = source[b:b + 1]
+            target = ref[ref_index:ref_index + 1]
+            if resolved == "histogram":
+                if ref_index not in hist_cache:
+                    common = min(channels, int(ref.shape[-1]))
+                    hist_cache[ref_index] = [
+                        ref[ref_index, ..., c].reshape(-1).sort().values
+                        for c in range(common)
+                    ]
+                out[b:b + 1] = _histogram_match_frame(
+                    frame, target, strength, hist_cache[ref_index]
+                )
+            else:
+                corrected, gain, bias = _match_frame(frame, target, strength)
+                out[b:b + 1] = corrected
+                gains.append(gain)
+                biases.append(bias)
+
+        needs_clip = bool(
+            torch.any(out < 0.0).item() or torch.any(out > 1.0).item()
+        )
+        if needs_clip:
+            out = torch.clamp(out, 0.0, 1.0)
+            notes.append("超出 [0,1] 的数值已截断")
+
+    range_text = _format_ranges(gains, biases)
+    info = (
+        f"颜色匹配：{_METHOD_LABELS.get(resolved, resolved)}"
+        f" | 强度 {strength:.2f} | 图像 {batch_size} 张 | {ref_text}"
+        + range_text
+    )
+    if notes:
+        info += " | " + "；".join(notes)
+    return out, info
+
+
+class AdaptiveTileImageColorMatch:
+    """图像颜色匹配：单张 / 批量整图向参考图调色，不依赖分块与 tile_info。"""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "image": ("IMAGE",),
+                "reference": (
+                    "IMAGE",
+                    {"tooltip": "参考图：提供目标色调 / 亮度 / 对比度"},
+                ),
+                "method": (
+                    IMAGE_COLOR_MATCH_METHODS,
+                    {
+                        "default": "mean_std",
+                        "tooltip": (
+                            "mean_std：逐通道均值 / 标准差匹配，稳、保结构；"
+                            "histogram：逐通道直方图（分位）匹配，更贴近参考图的色彩分布"
+                        ),
+                    },
+                ),
+                "strength": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.01,
+                        "tooltip": "校正强度：0=关闭，1=完全匹配，中间值线性混合",
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("image", "info")
+    FUNCTION = "match"
+    CATEGORY = "Adaptive Tile"
+    DESCRIPTION = (
+        "单张 / 批量整图向参考图做颜色匹配（不经过分块），支持均值/标准差与"
+        "直方图两种方式；参考图尺寸不同会自动缩放，输出尺寸与输入一致。"
+    )
+    SEARCH_ALIASES = [
+        "color match",
+        "image color match",
+        "颜色匹配",
+        "图像调色",
+        "色调匹配",
+        "直方图匹配",
+    ]
+
+    def match(self, image, reference, method="mean_std", strength=1.0):
+        return _image_color_match_core(image, reference, method, strength)
