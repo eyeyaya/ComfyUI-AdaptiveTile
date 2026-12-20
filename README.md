@@ -398,6 +398,22 @@ python -m unittest discover -s . -p "test_*.py" -v
 - `test_image_color_match.py`：用真实 torch 验证单图均值/标准差匹配、直方图分布匹配、参考图缩放、batch 广播与循环取帧、通道保持、强度线性混合、缺少参考图报错及注册信息，共 12 项；缺少 torch 时自动跳过。
 - `test_pixel_regression.py`：用真实 torch 验证 Split → Merge 的像素级往返（无缩放精确还原、proc 缩放误差上界）、多 batch、极端宽高比、overlap=0 与混合模式、Split / Merge / ColorMatch 的 Batch 与 List 两条链路逐元素一致、模型链改变块分辨率后的尺寸还原、错误块数 / 非法参数 / 非浮点输入报错、fp32 / fp16 / bf16 精度行为，以及 List 链路不做整批 `cat`、跳过块复用输入视图、无缩放分块为原图视图等内存特性，共 21 项；缺少 torch 时自动跳过。
 - `test_comfy_integration.py`：用模拟 ComfyUI `map_node_over_list` / `merge_result_data` 规则的轻量执行器导入插件真实 `__init__.py`，验证 9 个节点注册与 List 声明、Batch / List 完整工作流（List 链路逐块调用采样器且输出与 Batch 逐像素一致）、`SplitList` 标量输出的包装/解包，以及 6 个示例工作流的节点、端口与控件数量一致性，共 6 项；缺少 torch / numpy / Pillow 时自动跳过。
+- `test_benchmark.py`：验证基准脚本 `scripts/benchmark.py` 的用例表 Batch / List 成对、12 个用例都能在真实张量上跑通并产出指标、独立子进程 worker 返回合法 JSON、`main()` 输出 Markdown 表格与 List vs Batch 对比并可写 JSON、非法参数报错及内存读取 / 格式化辅助函数，共 9 项；缺少 torch 时自动跳过（含子进程用例，约耗时 10 秒）。
+
+### 基准测试脚本（`scripts/benchmark.py`）
+
+量化不同分辨率、精度下各阶段的显存峰值与耗时。每个用例在独立子进程中运行（避免进程常驻集高水位被前一个用例垫高）；CUDA 用 `torch.cuda.max_memory_allocated()` 取峰值，CPU 用进程常驻集高水位（Windows `PeakWorkingSetSize` / Linux `ru_maxrss`），输出 Markdown 表格、Batch → List 对比以及可选 JSON。脚本不随 Registry 包发布（`.comfyignore` 排除 `scripts/`）。
+
+```bash
+python scripts/benchmark.py                                     # 默认 2048x2048，fp32 + fp16，全部 12 个用例
+python scripts/benchmark.py --resolutions 1024x1024,2048x2048,4096x4096
+python scripts/benchmark.py --dtypes fp32,fp16,bf16 --repeats 3 --device cuda
+python scripts/benchmark.py --cases infer_batch,infer_list --json bench.json
+```
+
+- 用例：`split_*`（只切块）、`infer_*`（切块 + 用 2× 块大小的临时工作区模拟模型前向，Batch 整批持有、List 逐块持有）、`merge_*`（切块 + 拼图）、`color_reference_*` / `color_overlap_*`（切块 + 偏色 + 颜色匹配）、`pipeline_*`（完整链路）。`*_batch` 与 `*_list` 成对，脚本会自动输出 List 相对 Batch 的峰值与耗时变化。
+- 没有 ComfyUI 环境时，缩放用 `F.interpolate` 替身（`lanczos` 映射为 `bicubic`），输出会注明，数值仅作近似参考；在 ComfyUI 的 Python 环境中运行则使用真实的 `comfy.utils.common_upscale`。
+- 本机 CUDA 环境 2048×2048、`repeats=1` 的示例量级（`stand-in` 缩放）：`infer_batch → infer_list` 峰值 fp32 271.8 → 172.0 MB（−36.7%）、fp16 135.9 → 87.0 MB（−36.0%）；`split_batch → split_list` 峰值 fp32 160.4 → 103.8 MB；`color_reference_batch → color_reference_list` 约 −5%。`merge_*` 与 `pipeline_*` 两者接近——拼图阶段仍然需要整批块 + 整图画布，`pipeline_*` 的模拟"采样"没有真实模型激活，List 的收益主要体现在 `infer_*` 所代表的推理阶段。
 
 可选的真实 ComfyUI 冒烟测试（不参与 CI）：启动 ComfyUI 后运行 `python scripts/comfyui_smoke_test.py --url http://127.0.0.1:8188`，脚本会自动生成并上传测试图，验证节点注册、Batch / List 链路的 auto（参考图）与 overlap 模式逐像素一致，以及无缩放 Split → Merge 往返还原。
 

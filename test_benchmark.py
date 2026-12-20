@@ -1,0 +1,206 @@
+"""scripts/benchmark.py 的基准测试（真实 torch；缺少 torch 时自动跳过）。
+
+验证点：
+  - 用例表完整，Batch / List 成对出现
+  - 每个用例都能在真实张量上跑通并产出指标（小尺寸）
+  - 独立子进程 worker 输出可解析的 JSON 指标
+  - main() 输出 Markdown 表格与 List vs Batch 对比，并可写 JSON
+  - 非法用例 / dtype / 分辨率给出明确报错
+  - 内存读取与表格格式化等辅助函数行为正确
+
+运行：python test_benchmark.py
+"""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(HERE, "scripts", "benchmark.py")
+
+try:
+    import torch
+except ModuleNotFoundError:  # 无 torch 的环境跳过
+    torch = None
+
+
+def _load_benchmark():
+    """隔离加载 benchmark.py：加载后恢复 sys.modules，避免 comfy 替身泄漏给其它测试。"""
+    keys = ("comfy", "comfy.utils", "adaptive_tile", "tile_color_match")
+    missing = object()
+    previous = {key: sys.modules.get(key, missing) for key in keys}
+    try:
+        spec = importlib.util.spec_from_file_location("adaptive_tile_benchmark", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        for key, old in previous.items():
+            if old is missing:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = old
+
+
+@unittest.skipIf(torch is None, "需要 torch（ComfyUI 自带依赖）")
+class TestBenchmarkScript(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.bench = _load_benchmark()
+
+    def test_cases_and_comparisons_are_paired(self):
+        b = self.bench
+        self.assertEqual(len(b.CASES), 12)
+        for batch_case, list_case in b.COMPARISONS:
+            with self.subTest(pair=(batch_case, list_case)):
+                self.assertIn(batch_case, b.CASES)
+                self.assertIn(list_case, b.CASES)
+                self.assertTrue(batch_case.endswith("_batch"))
+                self.assertTrue(list_case.endswith("_list"))
+        self.assertEqual(set(b._DTYPES), {"fp32", "fp16", "bf16"})
+        self.assertIn(b.UPSCALER, ("comfy", "stand-in"))
+
+    def test_all_cases_run_with_real_tensors(self):
+        b = self.bench
+        for case in b.CASES:
+            with self.subTest(case=case):
+                result = b.run_case(
+                    case, 192, 192, "fp32", device="cpu", repeats=1,
+                    base_tile=128, base_overlap=16, max_tiles=2,
+                )
+                self.assertEqual(result["case"], case)
+                self.assertEqual(result["resolution"], "192x192")
+                self.assertEqual(result["dtype"], "fp32")
+                self.assertEqual(result["device"], "cpu")
+                self.assertIn(result["peak_source"], ("rss", "unavailable"))
+                self.assertGreater(result["elapsed_s"], 0.0)
+                if result["peak_bytes"] is not None:
+                    self.assertGreater(result["peak_bytes"], 0)
+                    self.assertIsNotNone(result["delta_bytes"])
+                    self.assertGreaterEqual(result["delta_bytes"], 0)
+
+    def test_fp16_case_runs(self):
+        result = self.bench.run_case(
+            "pipeline_list", 192, 192, "fp16", device="cpu", repeats=1,
+            base_tile=128, base_overlap=16, max_tiles=2,
+        )
+        self.assertEqual(result["dtype"], "fp16")
+        self.assertGreater(result["elapsed_s"], 0.0)
+
+    def test_unknown_case_dtype_and_size_rejected(self):
+        b = self.bench
+        with self.assertRaisesRegex(ValueError, "未知用例"):
+            b.run_case("nope", 64, 64, "fp32", device="cpu")
+        with self.assertRaisesRegex(ValueError, "未知 dtype"):
+            b.run_case("merge_list", 64, 64, "fp64", device="cpu")
+        with self.assertRaisesRegex(ValueError, "分辨率"):
+            b.run_case("merge_list", 0, 64, "fp32", device="cpu")
+
+    def test_rss_snapshot_returns_positive_numbers(self):
+        current, peak = self.bench._rss_snapshot()
+        if peak is None:
+            self.skipTest("当前平台无法读取进程常驻集")
+        self.assertGreater(peak, 0)
+        if current is not None:
+            self.assertGreater(current, 0)
+            self.assertGreaterEqual(peak, current)
+
+    def test_format_helpers(self):
+        b = self.bench
+        self.assertEqual(b._fmt_mb(None), "—")
+        self.assertEqual(b._fmt_mb(1048576), "1.0")
+        fake = [
+            {"case": "pipeline_batch", "resolution": "64x64", "dtype": "fp32",
+             "device": "cpu", "peak_bytes": 10 * 1048576,
+             "delta_bytes": 8 * 1048576, "elapsed_s": 1.0, "peak_source": "rss"},
+            {"case": "pipeline_list", "resolution": "64x64", "dtype": "fp32",
+             "device": "cpu", "peak_bytes": 6 * 1048576,
+             "delta_bytes": 4 * 1048576, "elapsed_s": 1.5, "peak_source": "rss"},
+        ]
+        lines = b.format_comparisons(fake)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("峰值降低 4.0 MB (40.0%)", lines[0])
+        self.assertIn("+0.500 s", lines[0])
+        table = b.format_table(fake)
+        self.assertIn("| pipeline_batch | 64x64 | fp32 | cpu | 10.0 | 8.0 | 1.000 | rss |", table)
+        self.assertIn("| pipeline_list | 64x64 | fp32 | cpu | 6.0 | 4.0 | 1.500 | rss |", table)
+
+    def test_worker_subprocess_returns_json(self):
+        cmd = [
+            sys.executable, SCRIPT, "--worker",
+            "--case", "merge_list", "--width", "192", "--height", "192",
+            "--dtype", "fp32", "--device", "cpu", "--repeats", "1",
+            "--base-tile", "128", "--base-overlap", "16", "--max-tiles", "2",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        result = json.loads(lines[-1])
+        self.assertEqual(result["case"], "merge_list")
+        self.assertEqual(result["resolution"], "192x192")
+        self.assertEqual(result["device"], "cpu")
+        self.assertGreater(result["elapsed_s"], 0.0)
+        self.assertIn(result["peak_source"], ("rss", "unavailable"))
+
+    def test_main_outputs_table_json_and_comparisons(self):
+        b = self.bench
+        with tempfile.TemporaryDirectory() as tmp:
+            json_path = os.path.join(tmp, "bench.json")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = b.main([
+                    "--resolutions", "192x192",
+                    "--dtypes", "fp32",
+                    "--cases", "merge_batch,merge_list",
+                    "--device", "cpu",
+                    "--repeats", "1",
+                    "--base-tile", "128", "--base-overlap", "16", "--max-tiles", "2",
+                    "--json", json_path,
+                ])
+            self.assertEqual(code, 0)
+            text = out.getvalue()
+            self.assertIn("| 用例 | 分辨率 | dtype | 设备 | 峰值 (MB) | 相对基线 (MB) | 耗时 (s) | 来源 |", text)
+            self.assertIn("merge_batch", text)
+            self.assertIn("merge_list", text)
+            self.assertIn("## List vs Batch", text)
+            self.assertIn("merge_batch → merge_list", text)
+            with open(json_path, encoding="utf-8") as f:
+                payload = json.load(f)
+            self.assertEqual(payload["meta"]["resolutions"], ["192x192"])
+            self.assertEqual(payload["meta"]["device"], "cpu")
+            self.assertEqual(payload["meta"]["cases"], ["merge_batch", "merge_list"])
+            self.assertEqual(
+                [r["case"] for r in payload["results"]], ["merge_batch", "merge_list"]
+            )
+            for result in payload["results"]:
+                self.assertIn("peak_bytes", result)
+                self.assertIn("elapsed_s", result)
+
+    def test_cli_rejects_bad_arguments(self):
+        b = self.bench
+        self.assertEqual(b._parse_resolutions("1024x1024, 192x192"), [(1024, 1024), (192, 192)])
+        with self.assertRaises(ValueError):
+            b._parse_resolutions("1024")
+        with self.assertRaises(ValueError):
+            b._parse_resolutions("0x100")
+        for argv in (
+            ["--dtypes", "fp64", "--cases", "merge_batch"],
+            ["--cases", "nope"],
+            ["--repeats", "0"],
+        ):
+            with self.subTest(argv=argv):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit):
+                        b.main(argv)
+                self.assertTrue(stderr.getvalue().strip())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
