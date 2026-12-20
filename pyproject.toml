@@ -1,6 +1,6 @@
 [project]
 name = "eyeya-adaptive-tile"
-version = "1.2.0"
+version = "1.2.1"
 description = "Adaptive image tiling, tile/single-image color matching and an image compare viewer for ComfyUI: auto grid/overlap calculation, aligned tiles, sine-feathered merge, Reinhard / histogram color matching, batch and low-VRAM list modes, and in-node A/B comparison with PNG download."
 readme = "README.md"
 license = { file = "LICENSE" }

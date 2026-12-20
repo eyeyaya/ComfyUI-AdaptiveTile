@@ -1,6 +1,6 @@
 # Adaptive Tile 使用说明与交互细节
 
-本文档补充 [README](../README.md) 里没有展开的操作细节，重点说明**图像对比查看器的手势 / 快捷键**、**两种颜色匹配节点的适用场景与参数含义**，以及常见问题的排查方式。适用于插件 1.2.0 及以上版本。
+本文档补充 [README](../README.md) 里没有展开的操作细节，重点说明**图像对比查看器的手势 / 快捷键**、**两种颜色匹配节点的适用场景与参数含义**，以及常见问题的排查方式。适用于插件 1.2.0 及以上版本（当前 1.2.1，各版本变更见 [README 更新日志](../README.md#更新日志)）。
 
 ## 目录
 
@@ -127,8 +127,8 @@ AdaptiveTileSplit ─ tiles ─→ 采样链 ─→ AdaptiveTileColorMatch ─ t
 
 ### 2.2 参数与输出
 
-- `method`：`auto` / `reference` / `overlap`，默认 `auto`。
-- `strength`：0–1，默认 1.0；线性混合校正量。觉得校正过头（画面变灰、反差被抹平）可以降到 0.3–0.7 再看效果。
+- `method`：`auto` / `reference` / `overlap`，默认 `auto`；传入其他值会直接报错（不再静默回退）。
+- `strength`：0–1，默认 1.0；线性混合校正量。超出 `[0,1]` 或不是数字会报错。觉得校正过头（画面变灰、反差被抹平）可以降到 0.3–0.7 再看效果。
 - `reference`（可选）：参考图，可直接接 `AdaptiveTileSplit` 的 `scaled_image` 输出；单帧参考图自动广播到整个 batch，batch 不一致时按序号循环取帧并在 `info` 提示。
 - 输出：`tiles`（与输入同数量、同尺寸，直接接 `AdaptiveTileMerge`）与 `info` 摘要。
 
@@ -219,6 +219,12 @@ A：`histogram` 需对每个通道排序，耗时高于 `mean_std`，且逐通�
 
 **Q：图像颜色匹配和分块颜色匹配可以互相替代吗？**
 A：不能。分块链路的接缝色差必须在拼图前逐块校正，用 `AdaptiveTileColorMatch` / `AdaptiveTileColorMatchList`；普通单图整体调色用 `AdaptiveTileImageColorMatch`。两者都不改变图像分辨率。
+
+**Q：报错 `tile_info` 缺少字段 / 字段不合法 / 版本高于当前插件支持的版本？**
+A：确认 `tile_info` 接的是产生这批 `tiles` 的同一次 split 输出，没有经过会改写它的中间节点。报错信息会指出具体字段名；如果提示版本高于当前插件支持的版本，说明工作流来自更新版本的插件，请先升级插件而不是降级 `tile_info`。没有 `version` 字段的旧字典仍按版本 1 兼容。
+
+**Q：报错 `IMAGE 必须是浮点张量` 或提示块尺寸 / dtype 不一致？**
+A：插件只接受 ComfyUI 常规的 `[B,H,W,C]` 浮点图像张量（FP32 / FP16 / BF16 均可）。请检查中间是否接了输出整型张量（如 uint8）的自定义节点，或 List 链路中混入了不同尺寸 / dtype 的块。
 
 **Q：List（逐块省显存）链路是不是全程只占单块显存？**
 A：不是。它的收益主要在模型推理阶段：VAE Encode / Sampler / VAE Decode 会被 ComfyUI 逐块执行，峰值显存只取决于单块。Split 输出的分块列表、ColorMatch 的统计与 Merge 的整图画布仍占内存；不过 List 版的 ColorMatch / Merge 已改为按块视图处理、逐块累加（FP32），不再 `cat` 或 `clone` 整批块，比 Batch 链路少一份整图大小的峰值副本。

@@ -8,6 +8,39 @@
 
 [![ComfyUI Registry](https://img.shields.io/badge/Registry-eyeya--adaptive--tile-2f6fed)](https://registry.comfy.org/nodes/eyeya-adaptive-tile)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
+[![Version](https://img.shields.io/badge/Version-1.2.1-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
+
+## 更新日志
+
+### v1.2.1（当前版本）
+
+修复、内存优化与校验增强（不改变节点接口与工作流兼容性）：
+
+- **修复**：多 batch 拼图时逐块写入会广播到所有帧（串帧），导致所有帧被同一块内容覆盖；现在每帧独立写入各自的槽位。
+- **修复**：FP16 / BF16 下 sine 羽化四角权重可能下溢为 0 产生黑角；画布与权重累加改用 FP32，完成后再转回输入精度。
+- **内存优化**：List 链路按逐帧 `[1,H,W,C]` 视图处理，不再整批 `cat`；拼图逐块累加；颜色匹配只为实际校正的块分配新张量、跳过的块复用输入视图；模型链改变块分辨率时逐块缩放。
+- **校验增强**：`tile_info` 增加 `version` 字段（当前为 `1`），拼图与颜色匹配共用统一校验（缺字段、类型错误、坐标越界、几何不一致、版本不兼容都会报错并指出字段名）；拒绝非浮点 `IMAGE` 张量；拼图校验 `blend_mode` / `feather_strength` 非法值；分块颜色匹配不再静默回退未知 `method` 或钳制越界 `strength`。
+- **测试与 CI**：新增像素级回归测试、ComfyUI 调用规则集成测试与基准脚本测试，全量 104 项；GitHub Actions 自动运行，任何用例被跳过即判失败。
+- **基准脚本**：新增 `scripts/benchmark.py`（不随 Registry 包发布），在独立子进程中对比 Batch / List 各阶段峰值显存与耗时。
+- **文档**：补充 `docs/USAGE.md`（查看器交互、颜色匹配选型与 FAQ）与基准测试说明。
+
+### v1.2.0
+
+- 新增分块颜色匹配 `AdaptiveTileColorMatch` / `AdaptiveTileColorMatchList`（参考图对齐 `reference` 与重叠区自洽 `overlap`）。
+- 新增单图颜色匹配 `AdaptiveTileImageColorMatch`（`mean_std` 均值/标准差与 `histogram` 直方图匹配）。
+- 新增示例工作流 `05_tile_color_match.json`、`06_image_color_match.json`，新增 `docs/USAGE.md`。
+
+### v1.1.0
+
+- 新增图像对比查看节点 `AdaptiveTileCompare`：滑动 / 左右 / 上下三种模式、Alt+滚轮缩放、左键拖动平移、当前帧 PNG 下载、批次切换、状态持久化与独立复位按钮。
+
+### v1.0.1
+
+- 补充 README 说明与示例工作流。
+
+### v1.0.0
+
+- 初始版本：自适应分块参数计算、切图 / 拼图（Batch 与低显存 List 链路）、正弦羽化融合。
 
 ## 安装
 
