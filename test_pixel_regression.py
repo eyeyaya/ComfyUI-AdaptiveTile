@@ -15,6 +15,7 @@ import os
 import sys
 import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -369,6 +370,107 @@ class TestPixelRegression(unittest.TestCase):
         merged, _ = _merge(tiles, tile_info, "sine", 1.0)
         self.assertEqual(tuple(merged.shape), tuple(image.shape))
         self.assertTrue(torch.isfinite(merged).all())
+
+    # ---------- List 链路内存优化：不整批 cat / clone ----------
+
+    @staticmethod
+    def _forbid_list_concat(original):
+        """只允许对单张参考图张量调用原实现；list 输入一旦被拼接就报错。"""
+        def guarded(image):
+            if isinstance(image, (list, tuple)):
+                raise AssertionError("List 链路不应把整批分块 cat 成一个张量")
+            return original(image)
+        return guarded
+
+    def test_split_list_without_scaling_returns_views(self):
+        """无需缩放时 List 分块是原图的切片视图，不额外分配整图副本。"""
+        image = _gradient(128, 96)
+        tiles_l, tile_info, _, _ = _split_list(image)
+        self.assertEqual(tile_info["proc_width"], tile_info["tile_width"])
+        self.assertEqual(tile_info["proc_height"], tile_info["tile_height"])
+        base_ptr = image.untyped_storage().data_ptr()
+        for tile in tiles_l:
+            self.assertEqual(tile.untyped_storage().data_ptr(), base_ptr)
+
+    def test_list_merge_does_not_concatenate_tiles(self):
+        image = _gradient(160, 128, batch=2)
+        tiles_b, info_b, _, _ = _split(image, align=16)
+        tiles_l, info_l, _, _ = _split_list(image, align=16)
+        self.assertTrue(info_b["proc_width"] != info_b["tile_width"]
+                        or info_b["proc_height"] != info_b["tile_height"])
+
+        with mock.patch.object(
+            at, "_as_image_tensor", side_effect=self._forbid_list_concat(at._as_image_tensor)
+        ):
+            merged_l, merge_info_l = _merge_list(tiles_l, info_l, "sine", 1.0)
+        merged_b, merge_info_b = _merge(tiles_b, info_b, "sine", 1.0)
+        self.assertEqual(merge_info_l, merge_info_b)
+        self.assertTrue(torch.allclose(merged_l, merged_b, atol=1e-6, rtol=0),
+                        f"list vs batch max diff {(merged_l - merged_b).abs().max().item()}")
+
+    def test_list_merge_resizes_per_tile_without_cat(self):
+        image = _gradient(160, 160)
+        tiles_b, tile_info, _, _ = _split(image, align=16)
+        tiles_l = [tiles_b[i:i + 1] for i in range(tiles_b.shape[0])]
+        changed_h = max(1, tile_info["proc_height"] * 3 // 4)
+        changed_w = max(1, tile_info["proc_width"] * 3 // 4)
+        changed_b = at._scale_image(tiles_b, changed_w, changed_h, "bilinear")
+        changed_l = [at._scale_image(t, changed_w, changed_h, "bilinear") for t in tiles_l]
+
+        with mock.patch.object(
+            at, "_as_image_tensor", side_effect=self._forbid_list_concat(at._as_image_tensor)
+        ):
+            merged_l, info_l = _merge_list(changed_l, tile_info, "sine", 1.0)
+        merged_b, info_b = _merge(changed_b, tile_info, "sine", 1.0)
+        self.assertEqual(tuple(merged_l.shape), tuple(image.shape))
+        self.assertEqual(info_l, info_b)
+        self.assertIn("已缩放回", info_l)
+        self.assertTrue(torch.allclose(merged_l, merged_b, atol=1e-6, rtol=0),
+                        f"list vs batch max diff {(merged_l - merged_b).abs().max().item()}")
+
+    def test_list_color_match_does_not_concatenate_tiles(self):
+        image = _gradient(160, 128, batch=2)
+        tiles, tile_info, _, _ = _split(image, align=16)
+        positions = tile_info["actual_tile_count"]
+        corrupt = _corrupt_tiles(tiles, tile_info["batch_size"], positions)
+        corrupt_list = [corrupt[i:i + 1] for i in range(corrupt.shape[0])]
+
+        guard = self._forbid_list_concat(cm._as_image_tensor)
+        for method, reference in (("auto", image), ("overlap", None)):
+            with self.subTest(method=method):
+                with mock.patch.object(cm, "_as_image_tensor", side_effect=guard):
+                    out_l, info_l = cm.AdaptiveTileColorMatchList().match_list(
+                        corrupt_list, [tile_info], [method], [1.0],
+                        [reference] if reference is not None else None,
+                    )
+                out_b, info_b = cm.AdaptiveTileColorMatch().match(
+                    corrupt, tile_info, method, 1.0, reference
+                )
+                self.assertEqual(info_l, info_b)
+                stacked = torch.cat(out_l, dim=0)
+                self.assertTrue(torch.allclose(stacked, out_b, atol=1e-6, rtol=0),
+                                f"{method} list vs batch max diff {(stacked - out_b).abs().max().item()}")
+                merged_l, _ = _merge_list(out_l, tile_info, "sine", 1.0)
+                merged_b, _ = _merge(out_b, tile_info, "sine", 1.0)
+                self.assertTrue(torch.allclose(merged_l, merged_b, atol=1e-6, rtol=0))
+
+        # 强度为 0 时原样复用输入视图，不分配输出副本。
+        still, _ = cm.AdaptiveTileColorMatchList().match_list(
+            corrupt_list, [tile_info], ["overlap"], [0.0]
+        )
+        for index in range(len(corrupt_list)):
+            self.assertEqual(still[index].data_ptr(), corrupt_list[index].data_ptr())
+
+    def test_list_color_match_single_tile_reuses_input_views(self):
+        """单块（overlap 无约束）时 List 颜色匹配原样返回视图，不复制整批。"""
+        image = _gradient(64, 64)
+        tiles_l, tile_info, _, _ = _split_list(image, base_tile=128)
+        self.assertEqual(tile_info["actual_tile_count"], 1)
+        out_l, info = cm.AdaptiveTileColorMatchList().match_list(
+            tiles_l, [tile_info], ["overlap"], [1.0]
+        )
+        self.assertIn("没有可用的重叠区域", info)
+        self.assertEqual(out_l[0].data_ptr(), tiles_l[0].data_ptr())
 
 
 if __name__ == "__main__":

@@ -157,6 +157,57 @@ def _as_image_tensor(image):
     return tensor
 
 
+def _image_frames(image):
+    """把 IMAGE 输入拆成逐帧 [1,H,W,C] 视图，不对整批做 cat 复制。
+
+    返回 (frames, shape, device, dtype)。frames 每项都是输入张量的切片视图，
+    调用方只读、不要原地修改。batch 张量按帧切片；list 输入按元素展开
+    （元素可以是 [1,H,W,C] 或 [B,H,W,C]），让 List 链路在拼接 / 颜色匹配
+    阶段不必先拼出一整份分块 batch 再处理。
+    """
+    if isinstance(image, torch.Tensor):
+        if image.ndim != 4:
+            raise ValueError("IMAGE 必须是 [B, H, W, C] 四维张量。")
+        if image.shape[0] == 0:
+            raise ValueError("IMAGE 输入为空（batch 为 0）。")
+        shape = tuple(int(v) for v in image.shape)
+        frames = [image[i:i + 1] for i in range(shape[0])]
+        return frames, shape, image.device, image.dtype
+
+    if isinstance(image, (list, tuple)):
+        if len(image) == 0:
+            raise ValueError("输入图像列表为空。")
+        frames = []
+        spatial = None
+        device = None
+        dtype = None
+        for item in image:
+            tensor = item if isinstance(item, torch.Tensor) else torch.as_tensor(item)
+            if tensor.ndim != 4:
+                raise ValueError("IMAGE 列表中的元素必须是 [B, H, W, C] 四维张量。")
+            item_spatial = tuple(int(v) for v in tensor.shape[1:])
+            if spatial is None:
+                spatial = item_spatial
+                device = tensor.device
+                dtype = tensor.dtype
+            else:
+                if item_spatial != spatial:
+                    raise ValueError(
+                        f"IMAGE 列表中各块尺寸不一致：{spatial} 与 {item_spatial}。"
+                    )
+                if tensor.device != device:
+                    raise ValueError(
+                        f"IMAGE 列表中各块设备不一致：{device} 与 {tensor.device}。"
+                    )
+            for index in range(int(tensor.shape[0])):
+                frames.append(tensor[index:index + 1])
+        if not frames:
+            raise ValueError("输入图像列表为空。")
+        return frames, (len(frames),) + spatial, device, dtype
+
+    raise TypeError("IMAGE 输入必须是 torch.Tensor 或张量列表。")
+
+
 def _scale_image(image, width, height, method):
     samples = image.movedim(-1, 1)
     scaled = common_upscale(samples, int(width), int(height), method, "disabled")
@@ -329,24 +380,30 @@ class AdaptiveTileSplit:
         if not coords:
             raise ValueError("未能生成任何分块坐标，请检查图像尺寸和分块参数。")
 
-        tile_tensors = []
-        for batch_index in range(batch):
-            source = img[batch_index:batch_index + 1]
-            for x0, y0, x1, y1 in coords:
-                tile_tensors.append(source[:, y0:y1, x0:x1, :])
-
         need_scale = (params["proc_width"] != params["tile_width"]
                       or params["proc_height"] != params["tile_height"])
         if as_list:
             # List 模式：每个元素是一块 [1,H,W,C]，ComfyUI 会对下游节点逐项迭代，
-            # 显存峰值只取决于单块大小（与原工作流 SplitImageToTileList 一致）。
-            tiles = [
-                _scale_image(t, params["proc_width"], params["proc_height"], upscale_method)
-                if need_scale else t
-                for t in tile_tensors
-            ]
+            # 推理阶段显存峰值只取决于单块大小（与原工作流 SplitImageToTileList 一致）。
+            # 边切边缩放，不先攒一份完整的 tile_tensors 再复制成缩放列表；
+            # 不需要缩放时各块仍是原图 img 的切片视图，不额外分配内存。
+            tiles = []
+            for batch_index in range(batch):
+                source = img[batch_index:batch_index + 1]
+                for x0, y0, x1, y1 in coords:
+                    tile = source[:, y0:y1, x0:x1, :]
+                    if need_scale:
+                        tile = _scale_image(
+                            tile, params["proc_width"], params["proc_height"], upscale_method
+                        )
+                    tiles.append(tile)
         else:
             # Batch 模式：一次性送入采样器，速度更快但显存峰值更高。
+            tile_tensors = []
+            for batch_index in range(batch):
+                source = img[batch_index:batch_index + 1]
+                for x0, y0, x1, y1 in coords:
+                    tile_tensors.append(source[:, y0:y1, x0:x1, :])
             tiles = torch.cat(tile_tensors, dim=0)
             if need_scale:
                 tiles = _scale_image(tiles, params["proc_width"], params["proc_height"], upscale_method)
@@ -418,15 +475,17 @@ def _merge_impl(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
     """合并的核心实现，AdaptiveTileMerge 与 AdaptiveTileMergeList 共用。
 
     两个节点无论 batch 还是 list 输入，最终都走到这里，因此数值结果等价。
-    tiles 可以是 [N,H,W,C] batch 张量，也可以是 N 个 [1,H,W,C] 的 list
-    （_as_image_tensor 会统一 cat 成 batch）。
+    tiles 可以是 [N,H,W,C] batch 张量，也可以是 N 个 [1,H,W,C] 的 list。
+    List 输入按块视图直接累加进画布，不再先 torch.cat 成整批，省掉一整份
+    分块 batch 的峰值显存；需要缩放时也逐块进行，画布外只多一块临时张量。
     模型链可能改变块分辨率（如 Qwen Image 2.1 会把参考图缩到 resolution 附近），
     此时这里会把块缩放回 tile_width x tile_height 再按真实 coords 拼接。
     """
-    processed = _as_image_tensor(tiles)
-
     if not isinstance(tile_info, dict):
         raise TypeError("tile_info 必须从 AdaptiveTileSplit 的 tile_info 输出接入。")
+
+    frames, input_shape, device, dtype = _image_frames(tiles)
+    count, in_h, in_w, channels = input_shape
 
     final_w = int(tile_info["final_width"])
     final_h = int(tile_info["final_height"])
@@ -439,28 +498,25 @@ def _merge_impl(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
     proc_h = int(tile_info.get("proc_height", tile_h))
     proc_w = int(tile_info.get("proc_width", tile_w))
 
-    # 模型链可能改变块的实际分辨率，例如 Qwen Image 2.1 的 TextEncodeQwenImage21 会把参考图
-    # 缩到 resolution≈1024 的尺寸（1728x1312 -> 1184x896），解码回来的块既不是真实块也不是
-    # 处理块。这里不再因尺寸不同而拒绝，统一缩放回真实块尺寸再拼接；只有块数量不符才视为
-    # 接线 / tile_info 错误（例如把 SplitList 的 list 接给了本节点）。
-    resized_from = None
-    if processed.shape[1] != tile_h or processed.shape[2] != tile_w:
-        resized_from = f"{processed.shape[1]}x{processed.shape[2]}"
-        processed = _scale_image(processed, tile_w, tile_h, method)
-
     expected = batch_size * len(coords)
-    if processed.shape[0] != expected:
+    if count != expected:
         raise ValueError(
-            f"块数量不匹配：收到 {processed.shape[0]} 块，但 split 时记录了 "
+            f"块数量不匹配：收到 {count} 块，但 split 时记录了 "
             f"{expected} 块（原 batch {batch_size} × 位置数 {len(coords)}）。"
             "请确认采样没有改变 batch 大小，且 tile_info 来自同一次 split。"
             "如果你用的是 AdaptiveTileSplitList 的 List 输出，请改接 "
             "AdaptiveTileMergeList（本节点会把 list 逐项调用，导致块数不符）。"
         )
 
-    device = processed.device
-    dtype = processed.dtype
-    channels = processed.shape[3]
+    # 模型链可能改变块的实际分辨率，例如 Qwen Image 2.1 的 TextEncodeQwenImage21 会把参考图
+    # 缩到 resolution≈1024 的尺寸（1728x1312 -> 1184x896），解码回来的块既不是真实块也不是
+    # 处理块。这里不再因尺寸不同而拒绝，统一缩放回真实块尺寸再拼接；只有块数量不符才视为
+    # 接线 / tile_info 错误（例如把 SplitList 的 list 接给了本节点）。
+    resized_from = None
+    need_resize = in_h != tile_h or in_w != tile_w
+    if need_resize:
+        resized_from = f"{in_h}x{in_w}"
+
     # 至少用 FP32 累加与生成权重：FP16 下角落 sine 权重（约 1e-5 × 1e-5 = 1e-10）
     # 会下溢为 0，被 weights[weights == 0] = 1 兜底后输出 0，图像四角变黑；
     # 多块重叠时低精度累加也会累积误差。最后再转回输入 dtype。
@@ -490,8 +546,10 @@ def _merge_impl(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
         # 会广播到全部 batch，多 batch 拼接时各帧会被混成同一份平均结果。
         slot = slice(batch_index, batch_index + 1)
         for x0, y0, x1, y1 in coords:
-            tile = processed[index:index + 1]
+            tile = frames[index]
             index += 1
+            if need_resize:
+                tile = _scale_image(tile, tile_w, tile_h, method)
 
             # 由 get_grid_coords 的证明，y1-y0/tile.shape[1] 与 x1-x0/tile.shape[2]
             # 恒等于 tile_h/tile_w，这里的 min 仅为防御性写法。

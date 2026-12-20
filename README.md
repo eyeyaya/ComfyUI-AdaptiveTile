@@ -64,7 +64,7 @@ git clone https://github.com/eyeyaya/ComfyUI-AdaptiveTile
 
 **原图细节/颜色融合**：把 `scaled_image` 与拼图结果一起接 `ImageBlend`（或 `ColorMatch`）。`target_megapixels=0` 时 `scaled_image` 就是原图，尺寸与拼图结果天然一致；`>0` 时它是缩放后的控制底图，也正好和拼图结果同尺寸。
 
-**低显存链路**只换两个节点：`AdaptiveTileSplit` → `AdaptiveTileSplitList`，`AdaptiveTileMerge` → `AdaptiveTileMergeList`，参数完全相同。请成对连接，不要跨链路混接。
+**低显存链路**只换两个节点：`AdaptiveTileSplit` → `AdaptiveTileSplitList`，`AdaptiveTileMerge` → `AdaptiveTileMergeList`，参数完全相同。请成对连接，不要跨链路混接。List 模式降低的是**推理阶段**的峰值显存，拼图阶段仍需整图画布，详见下文 List 节点说明。
 
 ## 分块颜色匹配（AdaptiveTileColorMatch）
 
@@ -311,7 +311,9 @@ proc        = max(align, min_tile_size, round(tile / align) * align)
 
 ### AdaptiveTileSplitList
 
-输入参数与 `AdaptiveTileSplit` 完全相同，唯一区别是 `tiles` 输出为 **Image List**（N 个 `[1,H,W,C]`）。下游 VAE Encode / Sampler / VAE Decode 会被 ComfyUI 逐块自动迭代，显存峰值只取决于单块。
+输入参数与 `AdaptiveTileSplit` 完全相同，唯一区别是 `tiles` 输出为 **Image List**（N 个 `[1,H,W,C]`）。下游 VAE Encode / Sampler / VAE Decode 会被 ComfyUI 逐块自动迭代，**推理阶段**的显存峰值只取决于单块大小。
+
+分块列表本身仍要占内存：无需缩放时各块是原图的切片视图，不额外分配；需要对齐缩放时才会为每块生成新张量（合计约一份整图）。
 
 其余三个输出（`tile_info`、`info`、`scaled_image`）对下游仍是单个值，`scaled_image` 可直接接 ImageBlend。
 
@@ -325,11 +327,13 @@ proc        = max(align, min_tile_size, round(tile / align) * align)
 
 内部会校验块数量，不符时明确报错。块尺寸若被模型链改变（例如 Qwen Image 2.1 的 `TextEncodeQwenImage21` 会把参考图按 `resolution` 缩放，1728×1312 的块解码回来是 1184×896），会自动缩放回真实块尺寸再融合，并在 `info` 里说明。
 
+sine 权重与画布 / 权重累加至少用 FP32（最后转回输入 dtype），避免 FP16 下四角权重下溢变黑和低精度累加误差；多 batch 时各帧独立写入各自槽位，不会串帧。
+
 ### AdaptiveTileMergeList
 
 输入输出与 `AdaptiveTileMerge` 完全相同，区别是声明 `INPUT_IS_LIST = True`，ComfyUI 会把整批 tiles 一次性传入而非逐项调用。`tiles` 接 `AdaptiveTileSplitList` 的 `tiles`。
 
-合并逻辑与 `AdaptiveTileMerge` 共用同一个 `_merge_impl`，按 `tile_info` 的真实坐标还原，不受处理块缩放影响；数值结果与 batch 链路等价。
+合并逻辑与 `AdaptiveTileMerge` 共用同一个 `_merge_impl`，按 `tile_info` 的真实坐标还原，不受处理块缩放影响；数值结果与 batch 链路等价。List 输入按块视图逐块累加，**不会先把整批块 `cat` 成一个大张量**，比 Batch 链路少一份整图大小的峰值副本；需要缩放时逐块缩放，画布外只多一块临时张量。拼图阶段仍需要整图画布（FP32，含 1 通道权重画布）。
 
 ## 推荐接法
 
@@ -381,6 +385,7 @@ python test_compare_viewer.py
 python test_color_match.py
 python test_image_color_match.py
 python test_pixel_regression.py
+python test_comfy_integration.py
 
 # 或在一个进程里跑完全部测试（CI 使用此方式）
 python -m unittest discover -s . -p "test_*.py" -v
@@ -390,7 +395,10 @@ python -m unittest discover -s . -p "test_*.py" -v
 - `test_compare_viewer.py`：验证对比节点输入输出定义、双侧透传、临时 PNG 保存、批次截断、单通道 / RGBA 及注册信息；用 ComfyUI 环境的 Python 运行可执行全部 7 项，缺少 numpy / Pillow 时自动跳过。
 - `test_color_match.py`：用真实 torch 验证参考图对齐、重叠区自洽、强度混合、增益限幅、单块 / 无重叠跳过、多 batch 与参考图广播、模型改分辨率后的块尺寸保持、List / batch 数值等价及注册信息，共 20 项；缺少 torch 时自动跳过。
 - `test_image_color_match.py`：用真实 torch 验证单图均值/标准差匹配、直方图分布匹配、参考图缩放、batch 广播与循环取帧、通道保持、强度线性混合、缺少参考图报错及注册信息，共 12 项；缺少 torch 时自动跳过。
-- `test_pixel_regression.py`：用真实 torch 验证 Split → Merge 的像素级往返（无缩放精确还原、proc 缩放误差上界）、多 batch、极端宽高比、overlap=0 与混合模式、Split / Merge / ColorMatch 的 Batch 与 List 两条链路逐元素一致、模型链改变块分辨率后的尺寸还原、错误块数报错，以及 fp32 / fp16 / bf16 精度行为，共 13 项；缺少 torch 时自动跳过。
+- `test_pixel_regression.py`：用真实 torch 验证 Split → Merge 的像素级往返（无缩放精确还原、proc 缩放误差上界）、多 batch、极端宽高比、overlap=0 与混合模式、Split / Merge / ColorMatch 的 Batch 与 List 两条链路逐元素一致、模型链改变块分辨率后的尺寸还原、错误块数报错、fp32 / fp16 / bf16 精度行为，以及 List 链路不做整批 `cat`、跳过块复用输入视图、无缩放分块为原图视图等内存特性，共 18 项；缺少 torch 时自动跳过。
+- `test_comfy_integration.py`：用模拟 ComfyUI `map_node_over_list` / `merge_result_data` 规则的轻量执行器导入插件真实 `__init__.py`，验证 9 个节点注册与 List 声明、Batch / List 完整工作流（List 链路逐块调用采样器且输出与 Batch 逐像素一致）、`SplitList` 标量输出的包装/解包，以及 6 个示例工作流的节点、端口与控件数量一致性，共 6 项；缺少 torch / numpy / Pillow 时自动跳过。
+
+可选的真实 ComfyUI 冒烟测试（不参与 CI）：启动 ComfyUI 后运行 `python scripts/comfyui_smoke_test.py --url http://127.0.0.1:8188`，脚本会自动生成并上传测试图，验证节点注册、Batch / List 链路的 auto（参考图）与 overlap 模式逐像素一致，以及无缩放 Split → Merge 往返还原。
 
 GitHub Actions 的 `Tests` 工作流会在 push 到 `main`、PR 时安装 CPU 版 torch 与 numpy / Pillow，用单进程 `unittest discover` 跑完全部测试；若有任何用例被跳过会直接判定失败（防止假 torch 导致测试静默失效）。
 

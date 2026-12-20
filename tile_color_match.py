@@ -20,9 +20,9 @@
 import torch
 
 try:  # 作为包模块（ComfyUI 加载）时
-    from .adaptive_tile import _as_image_tensor, _scale_image
+    from .adaptive_tile import _as_image_tensor, _image_frames, _scale_image
 except ImportError:  # 独立脚本 / 单文件测试时
-    from adaptive_tile import _as_image_tensor, _scale_image
+    from adaptive_tile import _as_image_tensor, _image_frames, _scale_image
 
 COLOR_MATCH_METHODS = ["auto", "reference", "overlap"]
 
@@ -207,18 +207,25 @@ def _format_ranges(gains, biases):
         return ""
     all_gain = torch.cat([g.reshape(-1).float() for g in gains])
     all_bias = torch.cat([b.reshape(-1).float() for b in biases])
+    gain_min, gain_max = all_gain.aminmax()
+    bias_min, bias_max = all_bias.aminmax()
     return (
-        f" | 增益 {all_gain.min().item():.3f}–{all_gain.max().item():.3f}"
-        f" | 偏置 {all_bias.min().item():+.3f}–{all_bias.max().item():+.3f}"
+        f" | 增益 {gain_min.item():.3f}–{gain_max.item():.3f}"
+        f" | 偏置 {bias_min.item():+.3f}–{bias_max.item():+.3f}"
     )
 
 
 def _color_match_core(tiles, tile_info, method="auto", strength=1.0, reference=None, as_list=False):
-    """颜色匹配核心实现，batch 与 list 两个节点共用。"""
-    processed = _as_image_tensor(tiles)
+    """颜色匹配核心实现，batch 与 list 两个节点共用。
 
+    List 输入按块视图直接处理：不再先 torch.cat 成整批再 clone 一份输出，
+    只给实际校正过的块分配新张量，跳过的块复用原视图，降低拼图前的峰值显存。
+    """
     if not isinstance(tile_info, dict):
         raise TypeError("tile_info 必须从 AdaptiveTileSplit 的 tile_info 输出接入。")
+
+    frames, input_shape, device, dtype = _image_frames(tiles)
+    count, tile_h, tile_w, channels = input_shape
 
     final_w = int(tile_info["final_width"])
     final_h = int(tile_info["final_height"])
@@ -226,7 +233,6 @@ def _color_match_core(tiles, tile_info, method="auto", strength=1.0, reference=N
     coords = list(tile_info["coords"])
     scale_method = tile_info.get("upscale_method", "lanczos")
 
-    count, tile_h, tile_w, channels = (int(v) for v in processed.shape)
     expected = batch_size * len(coords)
     if count != expected:
         raise ValueError(
@@ -248,18 +254,27 @@ def _color_match_core(tiles, tile_info, method="auto", strength=1.0, reference=N
         resolved = "off"
         notes.append("强度为 0，未做校正")
 
+    def _passthrough():
+        if as_list:
+            return list(frames)
+        if isinstance(tiles, torch.Tensor):
+            return tiles
+        # batch 节点收到 list 输入时才需要合成张量；正常 List 链路不会走到这里。
+        return torch.cat(frames, dim=0)
+
     if resolved == "off":
         info = "颜色匹配：关闭 | 强度 0.00 | 未做校正"
-        if as_list:
-            return [processed[i:i + 1] for i in range(count)], info
-        return processed, info
+        return _passthrough(), info
 
-    out_tiles = processed.clone()
+    results = list(frames) if as_list else None
+    out_tiles = None
+    changed = False
     gains = []
     biases = []
     skipped = 0
     pair_count = 0
     ref_text = ""
+    positions = len(coords)
 
     with torch.no_grad():
         if resolved == "reference":
@@ -272,7 +287,10 @@ def _color_match_core(tiles, tile_info, method="auto", strength=1.0, reference=N
                 notes.append(
                     f"参考图 batch {ref_batch} 与分块 batch {batch_size} 不一致，按序号循环取参考帧"
                 )
-            positions = len(coords)
+            if not as_list:
+                out_tiles = torch.empty(
+                    (count, tile_h, tile_w, channels), device=device, dtype=dtype
+                )
             for b in range(batch_size):
                 if ref_batch == 1:
                     ref_index = 0
@@ -282,44 +300,79 @@ def _color_match_core(tiles, tile_info, method="auto", strength=1.0, reference=N
                     ref_index = b % ref_batch
                 for p, (x0, y0, x1, y1) in enumerate(coords):
                     index = b * positions + p
-                    tile = processed[index:index + 1]
+                    tile = frames[index]
                     target = ref_tensor[ref_index:ref_index + 1, y0:y1, x0:x1, :]
                     if target.shape[1] != tile_h or target.shape[2] != tile_w:
                         target = _scale_image(target, tile_w, tile_h, scale_method)
                     corrected, gain, bias = _match_frame(tile, target, strength)
-                    out_tiles[index:index + 1] = corrected
+                    corrected = corrected.to(dtype)
+                    if as_list:
+                        results[index] = corrected
+                    else:
+                        out_tiles[index:index + 1] = corrected
                     gains.append(gain)
                     biases.append(bias)
+            changed = True
 
         elif resolved == "overlap":
-            positions = len(coords)
-            grouped = processed.reshape(batch_size, positions, tile_h, tile_w, channels)
+            solutions = []
+            any_pairs = False
             for b in range(batch_size):
-                tiles_b = [grouped[b, p].unsqueeze(0) for p in range(positions)]
+                tiles_b = frames[b * positions:(b + 1) * positions]
                 gain, bias, pairs, used = _overlap_transform(tiles_b, coords)
                 pair_count += pairs
                 if pairs == 0:
                     skipped += positions
+                    solutions.append(None)
                     continue
+                any_pairs = True
                 skipped += positions - used
                 gain = 1.0 + (gain.clamp(1.0 / GAIN_LIMIT, GAIN_LIMIT) - 1.0) * strength
                 bias = bias * strength
-                for p in range(positions):
-                    index = b * positions + p
-                    frame = processed[index:index + 1]
-                    out_tiles[index:index + 1] = (
-                        frame * gain[p].view(1, 1, 1, channels)
-                        + bias[p].view(1, 1, 1, channels)
-                    )
+                solutions.append((gain, bias))
                 gains.append(gain)
                 biases.append(bias)
 
-        needs_clip = bool(gains) and bool(
-            torch.any(out_tiles < 0.0).item() or torch.any(out_tiles > 1.0).item()
-        )
-        if needs_clip:
-            out_tiles = torch.clamp(out_tiles, 0.0, 1.0)
-            notes.append("超出 [0,1] 的数值已截断")
+            if any_pairs:
+                changed = True
+                if not as_list:
+                    out_tiles = torch.empty(
+                        (count, tile_h, tile_w, channels), device=device, dtype=dtype
+                    )
+                for b, solution in enumerate(solutions):
+                    for p in range(positions):
+                        index = b * positions + p
+                        if solution is None:
+                            if not as_list:
+                                out_tiles[index:index + 1] = frames[index]
+                            continue
+                        gain, bias = solution
+                        frame = frames[index]
+                        corrected = (
+                            frame * gain[p].view(1, 1, 1, channels)
+                            + bias[p].view(1, 1, 1, channels)
+                        ).to(dtype)
+                        if as_list:
+                            results[index] = corrected
+                        else:
+                            out_tiles[index:index + 1] = corrected
+
+        if changed:
+            if as_list:
+                # 逐个收集 min/max（不立刻和 CPU 同步），最后只同步一次判断是否截断。
+                lo = hi = None
+                for item in results:
+                    item_min, item_max = item.detach().aminmax()
+                    lo = item_min if lo is None else torch.minimum(lo, item_min)
+                    hi = item_max if hi is None else torch.maximum(hi, item_max)
+                if lo is not None and bool((lo < 0.0) | (hi > 1.0)):
+                    results = [item.clamp(0.0, 1.0) for item in results]
+                    notes.append("超出 [0,1] 的数值已截断")
+            else:
+                lo, hi = out_tiles.aminmax()
+                if bool((lo < 0.0) | (hi > 1.0)):
+                    out_tiles.clamp_(0.0, 1.0)
+                    notes.append("超出 [0,1] 的数值已截断")
 
     if skipped:
         if resolved == "overlap" and pair_count == 0:
@@ -336,8 +389,10 @@ def _color_match_core(tiles, tile_info, method="auto", strength=1.0, reference=N
     if notes:
         info += " | " + "；".join(notes)
 
+    if not changed:
+        return _passthrough(), info
     if as_list:
-        return [out_tiles[i:i + 1] for i in range(count)], info
+        return results, info
     return out_tiles, info
 
 

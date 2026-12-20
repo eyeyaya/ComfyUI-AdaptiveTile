@@ -144,7 +144,7 @@ AdaptiveTileSplit ─ tiles ─→ 采样链 ─→ AdaptiveTileColorMatch ─ t
 
 - 块数、顺序、尺寸保持不变；模型链改变了块分辨率也能按块实际尺寸输出。
 - `tile_info` 必须来自产生这批 `tiles` 的同一次 split，且中间不能改变 batch 数量，否则报错。
-- 显存紧张请用配套的 `AdaptiveTileColorMatchList` + `AdaptiveTileMergeList`，参数与 batch 版完全一致。
+- 显存紧张请用配套的 `AdaptiveTileColorMatchList` + `AdaptiveTileMergeList`，参数与 batch 版完全一致。List 降低的是**推理阶段**的峰值显存（下游逐块执行）；颜色匹配 / 拼图阶段仍需整批块与整图画布。List 版本已改为按块视图处理：颜色匹配只给实际校正过的块分配新张量、跳过的块复用原视图，拼图逐块累加进画布，不再先把整批块 `cat` 成一个大张量。
 - 想让接缝几乎不可见，优先顺序：`overlap_div` 调小（6 或 4）+ `blend_mode=sine` + 接入 `reference` + 必要时再用颜色匹配。
 
 ## 3. 图像颜色匹配（AdaptiveTileImageColorMatch）
@@ -219,3 +219,6 @@ A：`histogram` 需对每个通道排序，耗时高于 `mean_std`，且逐通�
 
 **Q：图像颜色匹配和分块颜色匹配可以互相替代吗？**
 A：不能。分块链路的接缝色差必须在拼图前逐块校正，用 `AdaptiveTileColorMatch` / `AdaptiveTileColorMatchList`；普通单图整体调色用 `AdaptiveTileImageColorMatch`。两者都不改变图像分辨率。
+
+**Q：List（逐块省显存）链路是不是全程只占单块显存？**
+A：不是。它的收益主要在模型推理阶段：VAE Encode / Sampler / VAE Decode 会被 ComfyUI 逐块执行，峰值显存只取决于单块。Split 输出的分块列表、ColorMatch 的统计与 Merge 的整图画布仍占内存；不过 List 版的 ColorMatch / Merge 已改为按块视图处理、逐块累加（FP32），不再 `cat` 或 `clone` 整批块，比 Batch 链路少一份整图大小的峰值副本。
