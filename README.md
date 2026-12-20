@@ -276,6 +276,8 @@ proc        = max(align, min_tile_size, round(tile / align) * align)
 | `blend_mode` | sine | `sine`（正弦羽化）或 `none`（直接平均） |
 | `feather_strength` | 1.0（0–1） | 羽化强度插值。1=完整正弦权重，0=平坦平均（等效 none） |
 
+拼接在 FP32 精度下生成 sine 权重并累加画布，最后再转回输入 dtype（FP16 / BF16 输入也会得到 FP32 的融合结果再转回，避免低精度累加误差与角落权重下溢）；多个 batch 帧逐帧独立写入画布，互不影响。
+
 ## 节点详解
 
 ### AdaptiveTileParams
@@ -378,12 +380,19 @@ python test_adaptive_tile.py
 python test_compare_viewer.py
 python test_color_match.py
 python test_image_color_match.py
+python test_pixel_regression.py
+
+# 或在一个进程里跑完全部测试（CI 使用此方式）
+python -m unittest discover -s . -p "test_*.py" -v
 ```
 
 - `test_adaptive_tile.py`：用 stub 模拟 torch / ComfyUI，验证公式、坐标、参数节点、List 节点解包等 14 项逻辑，无需安装 ComfyUI。
 - `test_compare_viewer.py`：验证对比节点输入输出定义、双侧透传、临时 PNG 保存、批次截断、单通道 / RGBA 及注册信息；用 ComfyUI 环境的 Python 运行可执行全部 7 项，缺少 numpy / Pillow 时自动跳过。
 - `test_color_match.py`：用真实 torch 验证参考图对齐、重叠区自洽、强度混合、增益限幅、单块 / 无重叠跳过、多 batch 与参考图广播、模型改分辨率后的块尺寸保持、List / batch 数值等价及注册信息，共 20 项；缺少 torch 时自动跳过。
 - `test_image_color_match.py`：用真实 torch 验证单图均值/标准差匹配、直方图分布匹配、参考图缩放、batch 广播与循环取帧、通道保持、强度线性混合、缺少参考图报错及注册信息，共 12 项；缺少 torch 时自动跳过。
+- `test_pixel_regression.py`：用真实 torch 验证 Split → Merge 的像素级往返（无缩放精确还原、proc 缩放误差上界）、多 batch、极端宽高比、overlap=0 与混合模式、Split / Merge / ColorMatch 的 Batch 与 List 两条链路逐元素一致、模型链改变块分辨率后的尺寸还原、错误块数报错，以及 fp32 / fp16 / bf16 精度行为，共 13 项；缺少 torch 时自动跳过。
+
+GitHub Actions 的 `Tests` 工作流会在 push 到 `main`、PR 时安装 CPU 版 torch 与 numpy / Pillow，用单进程 `unittest discover` 跑完全部测试；若有任何用例被跳过会直接判定失败（防止假 torch 导致测试静默失效）。
 
 ## 作者与许可
 

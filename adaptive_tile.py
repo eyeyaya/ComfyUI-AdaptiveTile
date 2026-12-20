@@ -461,16 +461,20 @@ def _merge_impl(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
     device = processed.device
     dtype = processed.dtype
     channels = processed.shape[3]
+    # 至少用 FP32 累加与生成权重：FP16 下角落 sine 权重（约 1e-5 × 1e-5 = 1e-10）
+    # 会下溢为 0，被 weights[weights == 0] = 1 兜底后输出 0，图像四角变黑；
+    # 多块重叠时低精度累加也会累积误差。最后再转回输入 dtype。
+    accum_dtype = torch.promote_types(dtype, torch.float32)
 
-    canvas = torch.zeros((batch_size, final_h, final_w, channels), device=device, dtype=dtype)
-    weights = torch.zeros((batch_size, final_h, final_w, 1), device=device, dtype=dtype)
+    canvas = torch.zeros((batch_size, final_h, final_w, channels), device=device, dtype=accum_dtype)
+    weights = torch.zeros((batch_size, final_h, final_w, 1), device=device, dtype=accum_dtype)
 
     # 与内置 ImageMergeTileList 一致：先按完整 tile 尺寸生成一个 sine mask，
     # 累加时再按区域裁剪。由于切块坐标是贴边回退的，每个区域都是完整 tile 尺寸，
     # 因此不会出现「只取到 mask 左上角、边缘无羽化」的问题。
     if overlap > 0 and blend_mode == "sine":
-        y_w = torch.sin(math.pi * torch.linspace(0, 1, tile_h, device=device, dtype=dtype))
-        x_w = torch.sin(math.pi * torch.linspace(0, 1, tile_w, device=device, dtype=dtype))
+        y_w = torch.sin(math.pi * torch.linspace(0, 1, tile_h, device=device, dtype=accum_dtype))
+        x_w = torch.sin(math.pi * torch.linspace(0, 1, tile_w, device=device, dtype=accum_dtype))
         y_w = torch.clamp(y_w, min=1e-5)
         x_w = torch.clamp(x_w, min=1e-5)
         sine_mask = (y_w.unsqueeze(1) * x_w.unsqueeze(0)).unsqueeze(0).unsqueeze(-1)
@@ -478,10 +482,13 @@ def _merge_impl(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
             torch.ones_like(sine_mask), sine_mask, float(feather_strength)
         )
     else:
-        weight_mask = torch.ones((1, tile_h, tile_w, 1), device=device, dtype=dtype)
+        weight_mask = torch.ones((1, tile_h, tile_w, 1), device=device, dtype=accum_dtype)
 
     index = 0
     for batch_index in range(batch_size):
+        # 必须只写当前帧的槽位：tile_crop 的 batch 维是 1，若用 canvas[:, ...] +=
+        # 会广播到全部 batch，多 batch 拼接时各帧会被混成同一份平均结果。
+        slot = slice(batch_index, batch_index + 1)
         for x0, y0, x1, y1 in coords:
             tile = processed[index:index + 1]
             index += 1
@@ -490,14 +497,14 @@ def _merge_impl(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
             # 恒等于 tile_h/tile_w，这里的 min 仅为防御性写法。
             region_h = min(y1 - y0, tile.shape[1])
             region_w = min(x1 - x0, tile.shape[2])
-            tile_crop = tile[:, :region_h, :region_w, :]
+            tile_crop = tile[:, :region_h, :region_w, :].to(accum_dtype)
             mask_crop = weight_mask[:, :region_h, :region_w, :]
 
-            canvas[:, y0:y0 + region_h, x0:x0 + region_w, :] += tile_crop * mask_crop
-            weights[:, y0:y0 + region_h, x0:x0 + region_w, :] += mask_crop
+            canvas[slot, y0:y0 + region_h, x0:x0 + region_w, :] += tile_crop * mask_crop
+            weights[slot, y0:y0 + region_h, x0:x0 + region_w, :] += mask_crop
 
     weights[weights == 0] = 1.0
-    merged = canvas / weights
+    merged = (canvas / weights).to(dtype)
 
     extra = []
     if resized_from:

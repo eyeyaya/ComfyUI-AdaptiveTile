@@ -32,15 +32,27 @@ def _common_upscale(samples, width, height, upscale_method, crop):
 
 
 if torch is not None:
+    # 临时注入 comfy 替身完成模块导入，随后恢复 sys.modules，避免污染同进程的其它测试。
+    _stubs = {}
     comfy_stub = types.ModuleType("comfy")
     utils_stub = types.ModuleType("comfy.utils")
     utils_stub.common_upscale = _common_upscale
-    sys.modules["comfy"] = comfy_stub
-    sys.modules["comfy.utils"] = utils_stub
-    if HERE not in sys.path:
-        sys.path.insert(0, HERE)
-    import adaptive_tile as at
-    import tile_color_match as cm
+    _stubs["comfy"] = comfy_stub
+    _stubs["comfy.utils"] = utils_stub
+    _missing = object()
+    _previous = {name: sys.modules.get(name, _missing) for name in _stubs}
+    sys.modules.update(_stubs)
+    try:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import adaptive_tile as at
+        import tile_color_match as cm
+    finally:
+        for name, old in _previous.items():
+            if old is _missing:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = old
 else:
     at = None
     cm = None

@@ -15,16 +15,25 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+_MISSING = object()
+
+
 def _load_module():
     temp_dir = tempfile.mkdtemp(prefix="adaptive_compare_test_")
     folder_stub = types.ModuleType("folder_paths")
     folder_stub.get_temp_directory = lambda: temp_dir
+    previous = sys.modules.get("folder_paths", _MISSING)
     sys.modules["folder_paths"] = folder_stub
-
-    path = os.path.join(HERE, "compare_viewer.py")
-    spec = importlib.util.spec_from_file_location("compare_viewer_under_test", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    try:
+        path = os.path.join(HERE, "compare_viewer.py")
+        spec = importlib.util.spec_from_file_location("compare_viewer_under_test", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        if previous is _MISSING:
+            sys.modules.pop("folder_paths", None)
+        else:
+            sys.modules["folder_paths"] = previous
     return module, temp_dir
 
 

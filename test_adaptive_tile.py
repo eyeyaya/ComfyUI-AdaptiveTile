@@ -10,21 +10,35 @@ import unittest
 from unittest import mock
 
 
+_MISSING = object()
+
+
 def _load_module():
+    """在隔离环境加载 adaptive_tile：临时注入 torch / comfy 替身，加载后恢复 sys.modules。
+
+    不能把假 torch 留在 sys.modules 里：同进程跑全部测试时，后续
+    test_color_match / test_image_color_match 会拿到假 torch 而被静默跳过。
+    """
     torch_stub = types.ModuleType("torch")
     torch_stub.Tensor = type("Tensor", (), {})
     comfy_stub = types.ModuleType("comfy")
     utils_stub = types.ModuleType("comfy.utils")
     utils_stub.common_upscale = lambda *args, **kwargs: None
 
-    sys.modules["torch"] = torch_stub
-    sys.modules["comfy"] = comfy_stub
-    sys.modules["comfy.utils"] = utils_stub
-
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adaptive_tile.py")
-    spec = importlib.util.spec_from_file_location("adaptive_tile_under_test", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    stubs = {"torch": torch_stub, "comfy": comfy_stub, "comfy.utils": utils_stub}
+    previous = {name: sys.modules.get(name, _MISSING) for name in stubs}
+    sys.modules.update(stubs)
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adaptive_tile.py")
+        spec = importlib.util.spec_from_file_location("adaptive_tile_under_test", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        for name, old in previous.items():
+            if old is _MISSING:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = old
     return module
 
 
