@@ -23,6 +23,14 @@ MAX_RESOLUTION = 32768
 UPSCALE_METHODS = ["nearest-exact", "bilinear", "area", "bicubic", "lanczos"]
 BLEND_MODES = ["sine", "none"]
 
+# tile_info 结构版本号。当前只有版本 1；将来字段语义变化时递增，
+# 校验时高于本版本的 tile_info 会被拒绝并提示升级插件。
+TILE_INFO_VERSION = 1
+_TILE_INFO_HINT = (
+    "请把 AdaptiveTileSplit / AdaptiveTileSplitList 的 tile_info 输出原样接入，"
+    "不要手工构造或修改。"
+)
+
 
 def ceil_div(a, b):
     """整数向上取整除法。"""
@@ -154,6 +162,12 @@ def _as_image_tensor(image):
 
     if tensor.ndim != 4:
         raise ValueError("IMAGE 必须是 [B, H, W, C] 四维张量。")
+    if any(int(v) <= 0 for v in tensor.shape):
+        raise ValueError(f"IMAGE 张量各维必须大于 0，收到 {tuple(tensor.shape)}。")
+    if not tensor.is_floating_point():
+        raise TypeError(
+            f"IMAGE 必须是浮点张量（如 float32 / float16 / bfloat16），收到 {tensor.dtype}。"
+        )
     return tensor
 
 
@@ -168,8 +182,14 @@ def _image_frames(image):
     if isinstance(image, torch.Tensor):
         if image.ndim != 4:
             raise ValueError("IMAGE 必须是 [B, H, W, C] 四维张量。")
-        if image.shape[0] == 0:
+        if int(image.shape[0]) == 0:
             raise ValueError("IMAGE 输入为空（batch 为 0）。")
+        if any(int(v) <= 0 for v in image.shape[1:]):
+            raise ValueError(f"IMAGE 的高 / 宽 / 通道数必须大于 0，收到 {tuple(image.shape)}。")
+        if not image.is_floating_point():
+            raise TypeError(
+                f"IMAGE 必须是浮点张量（如 float32 / float16 / bfloat16），收到 {image.dtype}。"
+            )
         shape = tuple(int(v) for v in image.shape)
         frames = [image[i:i + 1] for i in range(shape[0])]
         return frames, shape, image.device, image.dtype
@@ -185,6 +205,15 @@ def _image_frames(image):
             tensor = item if isinstance(item, torch.Tensor) else torch.as_tensor(item)
             if tensor.ndim != 4:
                 raise ValueError("IMAGE 列表中的元素必须是 [B, H, W, C] 四维张量。")
+            if any(int(v) <= 0 for v in tensor.shape):
+                raise ValueError(
+                    f"IMAGE 列表中的元素各维必须大于 0，收到 {tuple(tensor.shape)}。"
+                )
+            if not tensor.is_floating_point():
+                raise TypeError(
+                    "IMAGE 列表中的元素必须是浮点张量（如 float32 / float16 / bfloat16），"
+                    f"收到 {tensor.dtype}。"
+                )
             item_spatial = tuple(int(v) for v in tensor.shape[1:])
             if spatial is None:
                 spatial = item_spatial
@@ -199,6 +228,10 @@ def _image_frames(image):
                     raise ValueError(
                         f"IMAGE 列表中各块设备不一致：{device} 与 {tensor.device}。"
                     )
+                if tensor.dtype != dtype:
+                    raise ValueError(
+                        f"IMAGE 列表中各块 dtype 不一致：{dtype} 与 {tensor.dtype}。"
+                    )
             for index in range(int(tensor.shape[0])):
                 frames.append(tensor[index:index + 1])
         if not frames:
@@ -206,6 +239,172 @@ def _image_frames(image):
         return frames, (len(frames),) + spatial, device, dtype
 
     raise TypeError("IMAGE 输入必须是 torch.Tensor 或张量列表。")
+
+
+def _coerce_int_field(value):
+    """把 tile_info 字段转为 int；拒绝布尔值、字符串、非整数浮点等。"""
+    if isinstance(value, bool):
+        raise TypeError("bool")
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        if value.is_integer():
+            return int(value)
+        raise TypeError("float")
+    index = getattr(value, "__index__", None)
+    if index is not None:
+        return int(index())
+    raise TypeError(type(value).__name__)
+
+
+def _tile_info_int(tile_info, key, default=None, minimum=None):
+    if key not in tile_info or tile_info[key] is None:
+        if default is None:
+            raise ValueError(f'tile_info 缺少必填字段 "{key}"。{_TILE_INFO_HINT}')
+        return default
+    value = tile_info[key]
+    try:
+        result = _coerce_int_field(value)
+    except TypeError:
+        raise ValueError(
+            f'tile_info 字段 "{key}" 必须是整数，收到 {type(value).__name__}：{value!r}。'
+        ) from None
+    if minimum is not None and result < minimum:
+        raise ValueError(f'tile_info 字段 "{key}" 必须 >= {minimum}，收到 {result}。')
+    return result
+
+
+def _tile_info_coords(tile_info, final_w, final_h, tile_w, tile_h):
+    if "coords" not in tile_info or tile_info["coords"] is None:
+        raise ValueError(f'tile_info 缺少必填字段 "coords"。{_TILE_INFO_HINT}')
+    raw = tile_info["coords"]
+    if not isinstance(raw, (list, tuple)) or len(raw) == 0:
+        raise ValueError(
+            'tile_info 字段 "coords" 必须是非空列表，每项为 (x0, y0, x1, y1)。'
+            + _TILE_INFO_HINT
+        )
+    coords = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, (list, tuple)) or len(item) != 4:
+            raise ValueError(
+                f'tile_info 字段 "coords" 第 {index} 项必须是 (x0, y0, x1, y1) 四元组，'
+                f"收到 {item!r}。"
+            )
+        try:
+            x0, y0, x1, y1 = (_coerce_int_field(v) for v in item)
+        except TypeError:
+            raise ValueError(
+                f'tile_info 字段 "coords" 第 {index} 项必须是 4 个整数，收到 {item!r}。'
+            ) from None
+        if not (0 <= x0 < x1 <= final_w and 0 <= y0 < y1 <= final_h):
+            raise ValueError(
+                f'tile_info 字段 "coords" 第 {index} 项 {(x0, y0, x1, y1)} 超出最终图 '
+                f"{final_w}x{final_h} 范围（要求 0<=x0<x1<=宽、0<=y0<y1<=高）。"
+            )
+        if x1 - x0 > tile_w or y1 - y0 > tile_h:
+            raise ValueError(
+                f'tile_info 字段 "coords" 第 {index} 项 {(x0, y0, x1, y1)} '
+                f"大于块尺寸 {tile_w}x{tile_h}。"
+            )
+        coords.append((x0, y0, x1, y1))
+    return coords
+
+
+def validate_tile_info(tile_info):
+    """校验并规整 TILE_INFO 字典；字段缺失、类型错误或版本不兼容时给出明确报错。
+
+    返回只含已校验字段的字典（可选字段补默认值）。拼图与颜色匹配共用本函数，
+    保证两边对 tile_info 的判定与报错一致。旧数据没有 version 字段时按 1 处理；
+    version 高于 TILE_INFO_VERSION 的 tile_info 直接拒绝并提示升级插件。
+    """
+    if not isinstance(tile_info, dict):
+        raise TypeError("tile_info 必须从 AdaptiveTileSplit 的 tile_info 输出接入。")
+
+    version = _tile_info_int(tile_info, "version", default=1, minimum=1)
+    if version > TILE_INFO_VERSION:
+        raise ValueError(
+            f"tile_info 版本 {version} 高于当前插件支持的版本 {TILE_INFO_VERSION}，"
+            "请升级 ComfyUI-AdaptiveTile 后重试。"
+        )
+    if version < TILE_INFO_VERSION:
+        raise ValueError(
+            f"tile_info 版本 {version} 过旧（当前支持版本 {TILE_INFO_VERSION}），"
+            "请重新运行 AdaptiveTileSplit 生成。"
+        )
+
+    final_w = _tile_info_int(tile_info, "final_width", minimum=1)
+    final_h = _tile_info_int(tile_info, "final_height", minimum=1)
+    tile_w = _tile_info_int(tile_info, "tile_width", minimum=1)
+    tile_h = _tile_info_int(tile_info, "tile_height", minimum=1)
+    if tile_w > final_w or tile_h > final_h:
+        raise ValueError(
+            f"tile_info 块尺寸 {tile_w}x{tile_h} 不能大于最终图 {final_w}x{final_h}。"
+        )
+    overlap = _tile_info_int(tile_info, "overlap", minimum=0)
+    if overlap >= min(tile_w, tile_h):
+        raise ValueError(
+            f'tile_info 字段 "overlap"={overlap} 必须小于块尺寸 {tile_w}x{tile_h}。'
+        )
+    batch_size = _tile_info_int(tile_info, "batch_size", default=1, minimum=1)
+    proc_w = _tile_info_int(tile_info, "proc_width", default=tile_w, minimum=1)
+    proc_h = _tile_info_int(tile_info, "proc_height", default=tile_h, minimum=1)
+
+    method = tile_info.get("upscale_method", "lanczos")
+    if method not in UPSCALE_METHODS:
+        raise ValueError(
+            f'tile_info 字段 "upscale_method" 必须是 {UPSCALE_METHODS} 之一，收到 {method!r}。'
+        )
+
+    original = tile_info.get("original_final_size")
+    if original is not None:
+        if not isinstance(original, (list, tuple)) or len(original) != 2:
+            raise ValueError(
+                'tile_info 字段 "original_final_size" 必须是 [宽, 高] 两项，'
+                f"收到 {original!r}。"
+            )
+        try:
+            original_w, original_h = (_coerce_int_field(v) for v in original)
+        except TypeError:
+            raise ValueError(
+                'tile_info 字段 "original_final_size" 必须是两个整数，'
+                f"收到 {original!r}。"
+            ) from None
+        if original_w < 1 or original_h < 1:
+            raise ValueError(
+                'tile_info 字段 "original_final_size" 必须都 >= 1，'
+                f"收到 {original!r}。"
+            )
+        original = (original_w, original_h)
+
+    megapixels = tile_info.get("target_megapixels", 0.0)
+    if isinstance(megapixels, bool) or not isinstance(megapixels, (int, float)):
+        raise ValueError(
+            'tile_info 字段 "target_megapixels" 必须是数字，'
+            f"收到 {type(megapixels).__name__}：{megapixels!r}。"
+        )
+    megapixels = float(megapixels)
+    if not math.isfinite(megapixels) or megapixels < 0.0:
+        raise ValueError(
+            f'tile_info 字段 "target_megapixels" 必须是有限非负数，收到 {megapixels!r}。'
+        )
+
+    coords = _tile_info_coords(tile_info, final_w, final_h, tile_w, tile_h)
+
+    return {
+        "version": version,
+        "final_width": final_w,
+        "final_height": final_h,
+        "tile_width": tile_w,
+        "tile_height": tile_h,
+        "overlap": overlap,
+        "batch_size": batch_size,
+        "proc_width": proc_w,
+        "proc_height": proc_h,
+        "upscale_method": method,
+        "original_final_size": original,
+        "target_megapixels": megapixels,
+        "coords": coords,
+    }
 
 
 def _scale_image(image, width, height, method):
@@ -410,6 +609,7 @@ class AdaptiveTileSplit:
 
         tile_info = dict(params)
         tile_info.update({
+            "version": TILE_INFO_VERSION,
             "coords": coords,
             "batch_size": batch,
             "upscale_method": upscale_method,
@@ -481,22 +681,37 @@ def _merge_impl(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
     模型链可能改变块分辨率（如 Qwen Image 2.1 会把参考图缩到 resolution 附近），
     此时这里会把块缩放回 tile_width x tile_height 再按真实 coords 拼接。
     """
-    if not isinstance(tile_info, dict):
-        raise TypeError("tile_info 必须从 AdaptiveTileSplit 的 tile_info 输出接入。")
+    meta = validate_tile_info(tile_info)
+    if blend_mode not in BLEND_MODES:
+        raise ValueError(
+            f"blend_mode 必须是 {BLEND_MODES} 之一，收到 {blend_mode!r}。"
+        )
+    if isinstance(feather_strength, bool):
+        raise ValueError(f"feather_strength 必须是 0–1 之间的数字，收到 {feather_strength!r}。")
+    try:
+        feather_strength = float(feather_strength)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"feather_strength 必须是 0–1 之间的数字，收到 {feather_strength!r}。"
+        ) from None
+    if not (0.0 <= feather_strength <= 1.0):
+        raise ValueError(
+            f"feather_strength 必须在 0–1 之间，收到 {feather_strength!r}。"
+        )
 
     frames, input_shape, device, dtype = _image_frames(tiles)
     count, in_h, in_w, channels = input_shape
 
-    final_w = int(tile_info["final_width"])
-    final_h = int(tile_info["final_height"])
-    tile_w = int(tile_info["tile_width"])
-    tile_h = int(tile_info["tile_height"])
-    overlap = int(tile_info["overlap"])
-    batch_size = int(tile_info.get("batch_size", 1))
-    coords = tile_info["coords"]
-    method = tile_info.get("upscale_method", "lanczos")
-    proc_h = int(tile_info.get("proc_height", tile_h))
-    proc_w = int(tile_info.get("proc_width", tile_w))
+    final_w = meta["final_width"]
+    final_h = meta["final_height"]
+    tile_w = meta["tile_width"]
+    tile_h = meta["tile_height"]
+    overlap = meta["overlap"]
+    batch_size = meta["batch_size"]
+    coords = meta["coords"]
+    method = meta["upscale_method"]
+    proc_h = meta["proc_height"]
+    proc_w = meta["proc_width"]
 
     expected = batch_size * len(coords)
     if count != expected:
@@ -573,8 +788,8 @@ def _merge_impl(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
             )
         else:
             extra.append(f"输入块 {resized_from} 已缩放回 {tile_h}x{tile_w}")
-    original = tile_info.get("original_final_size")
-    if original and (int(original[0]), int(original[1])) != (final_w, final_h):
+    original = meta["original_final_size"]
+    if original is not None and original != (final_w, final_h):
         extra.append(f"如需还原缩放前尺寸，请在后续缩放到 {original[0]}x{original[1]}")
     if overlap == 0:
         extra.append("overlap=0，无羽化")

@@ -330,6 +330,42 @@ class TestPixelRegression(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "块数量不匹配"):
             _merge(tiles[:-1], tile_info, "sine", 1.0)
 
+    # ---------- 输入校验 ----------
+
+    def test_non_floating_image_is_rejected(self):
+        image = _gradient(64, 64)
+        with self.assertRaisesRegex(TypeError, "浮点"):
+            _split(image.mul(255).to(torch.uint8))
+        tiles, tile_info, _, _ = _split(image)
+        with self.assertRaisesRegex(TypeError, "浮点"):
+            _merge(tiles.to(torch.uint8), tile_info, "sine", 1.0)
+
+    def test_image_frames_input_validation(self):
+        with self.assertRaisesRegex(TypeError, "浮点"):
+            at._image_frames(torch.zeros(1, 4, 4, 3, dtype=torch.uint8))
+        with self.assertRaisesRegex(ValueError, "batch 为 0"):
+            at._image_frames(torch.zeros(0, 4, 4, 3))
+        with self.assertRaisesRegex(ValueError, "通道数必须大于 0"):
+            at._image_frames(torch.zeros(1, 4, 4, 0))
+        with self.assertRaisesRegex(ValueError, "尺寸不一致"):
+            at._image_frames([torch.zeros(1, 4, 4, 3), torch.zeros(1, 5, 4, 3)])
+        with self.assertRaisesRegex(ValueError, "dtype 不一致"):
+            at._image_frames([
+                torch.zeros(1, 4, 4, 3),
+                torch.zeros(1, 4, 4, 3, dtype=torch.float16),
+            ])
+
+    def test_merge_rejects_invalid_tile_info_and_blend_params(self):
+        image = _gradient(128, 96)
+        tiles, tile_info, _, _ = _split(image)
+        bad = {k: v for k, v in tile_info.items() if k != "final_width"}
+        with self.assertRaisesRegex(ValueError, "final_width"):
+            _merge(tiles, bad)
+        with self.assertRaisesRegex(ValueError, "blend_mode"):
+            _merge(tiles, tile_info, "average", 1.0)
+        with self.assertRaisesRegex(ValueError, "feather_strength"):
+            _merge(tiles, tile_info, "sine", 1.5)
+
     # ---------- dtype 行为 ----------
 
     def test_bf16_roundtrip(self):

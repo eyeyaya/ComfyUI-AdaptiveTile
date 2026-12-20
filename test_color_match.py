@@ -357,6 +357,57 @@ class TestTileColorMatch(unittest.TestCase):
         mae = (_merge(corrected, self.tile_info) - self.base).abs().mean().item()
         self.assertLess(mae, self.baseline_mae * 0.45)
 
+    # ---------- tile_info 校验 ----------
+
+    def test_tile_info_carries_version(self):
+        self.assertEqual(at.TILE_INFO_VERSION, 1)
+        self.assertEqual(self.tile_info["version"], at.TILE_INFO_VERSION)
+
+    def test_missing_tile_info_field_raises_friendly_error(self):
+        for key in ("final_width", "coords", "tile_width"):
+            with self.subTest(key=key):
+                bad = dict(self.tile_info)
+                bad.pop(key)
+                with self.assertRaisesRegex(ValueError, key):
+                    cm._color_match_core(self.corrupt, bad, "overlap", 1.0, None)
+                with self.assertRaisesRegex(ValueError, key):
+                    at._merge_impl(self.corrupt, bad, "sine", 1.0)
+
+    def test_future_tile_info_version_rejected(self):
+        bad = dict(self.tile_info, version=at.TILE_INFO_VERSION + 1)
+        with self.assertRaisesRegex(ValueError, "高于当前插件支持的版本"):
+            cm._color_match_core(self.corrupt, bad, "overlap", 1.0, None)
+        with self.assertRaisesRegex(ValueError, "高于当前插件支持的版本"):
+            at._merge_impl(self.corrupt, bad, "sine", 1.0)
+
+    def test_tile_info_without_version_is_still_accepted(self):
+        legacy = dict(self.tile_info)
+        legacy.pop("version")
+        corrected, info = cm._color_match_core(self.corrupt, legacy, "overlap", 1.0, None)
+        reference, ref_info = cm._color_match_core(
+            self.corrupt, self.tile_info, "overlap", 1.0, None
+        )
+        self.assertEqual(info, ref_info)
+        self.assertTrue(torch.equal(corrected, reference))
+
+    def test_corrupted_coords_rejected(self):
+        coords = list(self.tile_info["coords"])
+        x0, y0, x1, y1 = coords[0]
+        coords[0] = (x0, y0, x1 + 100000, y1)
+        bad = dict(self.tile_info, coords=coords)
+        with self.assertRaisesRegex(ValueError, "超出最终图"):
+            cm._color_match_core(self.corrupt, bad, "overlap", 1.0, None)
+        with self.assertRaisesRegex(ValueError, "超出最终图"):
+            at._merge_impl(self.corrupt, bad, "sine", 1.0)
+
+    def test_invalid_method_and_strength_raise(self):
+        with self.assertRaisesRegex(ValueError, "method"):
+            cm._color_match_core(self.corrupt, self.tile_info, "bogus", 1.0, None)
+        for bad in (1.5, -0.1, float("nan"), True, "x"):
+            with self.subTest(strength=bad):
+                with self.assertRaisesRegex(ValueError, "strength"):
+                    cm._color_match_core(self.corrupt, self.tile_info, "overlap", bad, None)
+
     # ---------- 注册信息 ----------
 
     def test_node_definitions_and_registration(self):

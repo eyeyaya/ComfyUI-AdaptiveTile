@@ -20,9 +20,13 @@
 import torch
 
 try:  # 作为包模块（ComfyUI 加载）时
-    from .adaptive_tile import _as_image_tensor, _image_frames, _scale_image
+    from .adaptive_tile import (
+        _as_image_tensor, _image_frames, _scale_image, validate_tile_info,
+    )
 except ImportError:  # 独立脚本 / 单文件测试时
-    from adaptive_tile import _as_image_tensor, _image_frames, _scale_image
+    from adaptive_tile import (
+        _as_image_tensor, _image_frames, _scale_image, validate_tile_info,
+    )
 
 COLOR_MATCH_METHODS = ["auto", "reference", "overlap"]
 
@@ -221,17 +225,30 @@ def _color_match_core(tiles, tile_info, method="auto", strength=1.0, reference=N
     List 输入按块视图直接处理：不再先 torch.cat 成整批再 clone 一份输出，
     只给实际校正过的块分配新张量，跳过的块复用原视图，降低拼图前的峰值显存。
     """
-    if not isinstance(tile_info, dict):
-        raise TypeError("tile_info 必须从 AdaptiveTileSplit 的 tile_info 输出接入。")
+    meta = validate_tile_info(tile_info)
+    if method not in COLOR_MATCH_METHODS:
+        raise ValueError(
+            f"method 必须是 {COLOR_MATCH_METHODS} 之一，收到 {method!r}。"
+        )
+    if isinstance(strength, bool):
+        raise ValueError(f"strength 必须是 0–1 之间的数字，收到 {strength!r}。")
+    try:
+        strength = float(strength)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"strength 必须是 0–1 之间的数字，收到 {strength!r}。"
+        ) from None
+    if not (0.0 <= strength <= 1.0):
+        raise ValueError(f"strength 必须在 0–1 之间，收到 {strength!r}。")
 
     frames, input_shape, device, dtype = _image_frames(tiles)
     count, tile_h, tile_w, channels = input_shape
 
-    final_w = int(tile_info["final_width"])
-    final_h = int(tile_info["final_height"])
-    batch_size = int(tile_info.get("batch_size", 1))
-    coords = list(tile_info["coords"])
-    scale_method = tile_info.get("upscale_method", "lanczos")
+    final_w = meta["final_width"]
+    final_h = meta["final_height"]
+    batch_size = meta["batch_size"]
+    coords = meta["coords"]
+    scale_method = meta["upscale_method"]
 
     expected = batch_size * len(coords)
     if count != expected:
@@ -242,8 +259,7 @@ def _color_match_core(tiles, tile_info, method="auto", strength=1.0, reference=N
             "List 链路请使用 AdaptiveTileColorMatchList。"
         )
 
-    strength = max(0.0, min(1.0, float(strength)))
-    resolved = method if method in COLOR_MATCH_METHODS else "auto"
+    resolved = method
     notes = []
     if resolved == "auto":
         resolved = "reference" if reference is not None else "overlap"

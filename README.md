@@ -305,7 +305,7 @@ proc        = max(align, min_tile_size, round(tile / align) * align)
 输出 4 个：
 
 - `tiles`：`[N,H,W,C]` batch 张量，N 块一起输出
-- `tile_info`：元数据字典（坐标、尺寸、batch 等），**必须传给对应的 merge 节点**
+- `tile_info`：元数据字典（坐标、尺寸、batch 等，带 `version` 字段），**必须传给对应的 merge / 颜色匹配节点**；节点会校验版本与字段（缺失、类型错误、坐标越界都会报错并指出字段名）
 - `info`：摘要
 - `scaled_image`：缩放后的整图；`target_megapixels=0` 时原样透传，可直接接 ImageBlend / ColorMatch
 
@@ -372,6 +372,7 @@ sine 权重与画布 / 权重累加至少用 FP32（最后转回输入 dtype）�
 ## 易踩的坑
 
 - **split 与 merge 必须成对**：`tile_info` 必须来自产生 `tiles` 的那次 split，采样不能改变 batch 大小，否则报错。
+- **`tile_info` 字段校验**：split 生成的 `tile_info` 带 `version` 字段；拼图与颜色匹配共用同一套校验，缺少必填字段、类型不对、坐标超出最终图 / 块尺寸、或 `version` 高于当前插件支持的版本时直接报错并指出具体字段（不再抛出裸 `KeyError`）。没有 `version` 的旧字典按版本 1 兼容。
 - **颜色匹配要接在采样链与拼图之间**：`tile_info` 同样要来自同一次 split；接在拼图之后再调色只能改变整体色调，无法消除接缝色差。List 链路请用 `AdaptiveTileColorMatchList`。
 - **两条链路不能混接**：`Split → MergeList` 或 `SplitList → Merge` 都会因块形态不符报错。
 - **`overlap_div` 调太大**（如 64）重叠接近 0，接缝可能可见。
@@ -391,11 +392,11 @@ python test_comfy_integration.py
 python -m unittest discover -s . -p "test_*.py" -v
 ```
 
-- `test_adaptive_tile.py`：用 stub 模拟 torch / ComfyUI，验证公式、坐标、参数节点、List 节点解包等 14 项逻辑，无需安装 ComfyUI。
+- `test_adaptive_tile.py`：用 stub 模拟 torch / ComfyUI，验证公式、坐标、参数节点、List 节点解包、`tile_info` 的 `version` 字段与字段校验（缺字段 / 类型 / 几何 / 版本 / 参数范围）等 23 项逻辑，无需安装 ComfyUI。
 - `test_compare_viewer.py`：验证对比节点输入输出定义、双侧透传、临时 PNG 保存、批次截断、单通道 / RGBA 及注册信息；用 ComfyUI 环境的 Python 运行可执行全部 7 项，缺少 numpy / Pillow 时自动跳过。
-- `test_color_match.py`：用真实 torch 验证参考图对齐、重叠区自洽、强度混合、增益限幅、单块 / 无重叠跳过、多 batch 与参考图广播、模型改分辨率后的块尺寸保持、List / batch 数值等价及注册信息，共 20 项；缺少 torch 时自动跳过。
+- `test_color_match.py`：用真实 torch 验证参考图对齐、重叠区自洽、强度混合、增益限幅、单块 / 无重叠跳过、多 batch 与参考图广播、模型改分辨率后的块尺寸保持、List / batch 数值等价、`tile_info` 缺字段 / 越界坐标 / 未来版本 / 非法 method 与 strength 的明确报错及注册信息，共 26 项；缺少 torch 时自动跳过。
 - `test_image_color_match.py`：用真实 torch 验证单图均值/标准差匹配、直方图分布匹配、参考图缩放、batch 广播与循环取帧、通道保持、强度线性混合、缺少参考图报错及注册信息，共 12 项；缺少 torch 时自动跳过。
-- `test_pixel_regression.py`：用真实 torch 验证 Split → Merge 的像素级往返（无缩放精确还原、proc 缩放误差上界）、多 batch、极端宽高比、overlap=0 与混合模式、Split / Merge / ColorMatch 的 Batch 与 List 两条链路逐元素一致、模型链改变块分辨率后的尺寸还原、错误块数报错、fp32 / fp16 / bf16 精度行为，以及 List 链路不做整批 `cat`、跳过块复用输入视图、无缩放分块为原图视图等内存特性，共 18 项；缺少 torch 时自动跳过。
+- `test_pixel_regression.py`：用真实 torch 验证 Split → Merge 的像素级往返（无缩放精确还原、proc 缩放误差上界）、多 batch、极端宽高比、overlap=0 与混合模式、Split / Merge / ColorMatch 的 Batch 与 List 两条链路逐元素一致、模型链改变块分辨率后的尺寸还原、错误块数 / 非法参数 / 非浮点输入报错、fp32 / fp16 / bf16 精度行为，以及 List 链路不做整批 `cat`、跳过块复用输入视图、无缩放分块为原图视图等内存特性，共 21 项；缺少 torch 时自动跳过。
 - `test_comfy_integration.py`：用模拟 ComfyUI `map_node_over_list` / `merge_result_data` 规则的轻量执行器导入插件真实 `__init__.py`，验证 9 个节点注册与 List 声明、Batch / List 完整工作流（List 链路逐块调用采样器且输出与 Batch 逐像素一致）、`SplitList` 标量输出的包装/解包，以及 6 个示例工作流的节点、端口与控件数量一致性，共 6 项；缺少 torch / numpy / Pillow 时自动跳过。
 
 可选的真实 ComfyUI 冒烟测试（不参与 CI）：启动 ComfyUI 后运行 `python scripts/comfyui_smoke_test.py --url http://127.0.0.1:8188`，脚本会自动生成并上传测试图，验证节点注册、Batch / List 链路的 auto（参考图）与 overlap 模式逐像素一致，以及无缩放 Split → Merge 往返还原。

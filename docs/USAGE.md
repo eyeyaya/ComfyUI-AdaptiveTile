@@ -143,7 +143,7 @@ AdaptiveTileSplit ─ tiles ─→ 采样链 ─→ AdaptiveTileColorMatch ─ t
 ### 2.4 使用建议
 
 - 块数、顺序、尺寸保持不变；模型链改变了块分辨率也能按块实际尺寸输出。
-- `tile_info` 必须来自产生这批 `tiles` 的同一次 split，且中间不能改变 batch 数量，否则报错。
+- `tile_info` 必须来自产生这批 `tiles` 的同一次 split，且中间不能改变 batch 数量，否则报错。`tile_info` 带 `version` 字段；拼图与颜色匹配会校验字段完整性、类型、坐标范围与版本兼容性，出错时会指出具体字段。
 - 显存紧张请用配套的 `AdaptiveTileColorMatchList` + `AdaptiveTileMergeList`，参数与 batch 版完全一致。List 降低的是**推理阶段**的峰值显存（下游逐块执行）；颜色匹配 / 拼图阶段仍需整批块与整图画布。List 版本已改为按块视图处理：颜色匹配只给实际校正过的块分配新张量、跳过的块复用原视图，拼图逐块累加进画布，不再先把整批块 `cat` 成一个大张量。
 - 想让接缝几乎不可见，优先顺序：`overlap_div` 调小（6 或 4）+ `blend_mode=sine` + 接入 `reference` + 必要时再用颜色匹配。
 
