@@ -8,7 +8,7 @@
   - 非法用例 / dtype / 分辨率给出明确报错
   - 内存读取与表格格式化等辅助函数行为正确
 
-运行：python test_benchmark.py
+运行：python tests/test_benchmark.py
 """
 import contextlib
 import importlib.util
@@ -20,8 +20,8 @@ import sys
 import tempfile
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-SCRIPT = os.path.join(HERE, "scripts", "benchmark.py")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(ROOT, "scripts", "benchmark.py")
 
 try:
     import torch

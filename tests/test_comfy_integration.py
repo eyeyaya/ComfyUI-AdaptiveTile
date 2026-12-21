@@ -16,7 +16,7 @@ ComfyUI 的 List 机制（execution.py 的 map_node_over_list / merge_result_dat
     仍只向下游提供单个值；ColorMatchList 的 reference 来自 scaled_image
   - 示例工作流引用的节点、端口名、控件数量与注册信息一致
 
-运行：python test_comfy_integration.py
+运行：python tests/test_comfy_integration.py
 """
 import glob
 import importlib.util
@@ -27,7 +27,7 @@ import tempfile
 import types
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 try:
     import torch
@@ -72,8 +72,8 @@ def _load_plugin_package():
     try:
         spec = importlib.util.spec_from_file_location(
             package_name,
-            os.path.join(HERE, "__init__.py"),
-            submodule_search_locations=[HERE],
+            os.path.join(ROOT, "__init__.py"),
+            submodule_search_locations=[ROOT],
         )
         module = importlib.util.module_from_spec(spec)
         sys.modules[package_name] = module
@@ -353,7 +353,7 @@ class TestComfyIntegration(unittest.TestCase):
 
     def test_example_workflows_reference_registered_nodes(self):
         mappings = pkg.NODE_CLASS_MAPPINGS
-        paths = sorted(glob.glob(os.path.join(HERE, "examples", "*.json")))
+        paths = sorted(glob.glob(os.path.join(ROOT, "examples", "*.json")))
         self.assertGreaterEqual(len(paths), 6)
         for path in paths:
             with open(path, encoding="utf-8") as handle:

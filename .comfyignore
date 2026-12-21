@@ -1,4 +1,5 @@
 # Development-only files, not shipped in the Registry archive
+tests/
 test_*.py
 scripts/
 __pycache__/

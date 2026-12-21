@@ -35,7 +35,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          python -m unittest discover -s . -p "test_*.py" -v 2>&1 | tee unittest.log
+          python -m unittest discover -s tests -p "test_*.py" -v 2>&1 | tee unittest.log
           # 任何用例被静默跳过都视为失败：CI 必须真实跑完 torch / 像素级测试。
           if grep -q "skipped=" unittest.log; then
             echo "::error::Some tests were skipped; CI requires the full suite to run."

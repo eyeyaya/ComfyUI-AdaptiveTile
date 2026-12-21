@@ -1,13 +1,13 @@
 """tile_color_match.py 的回归测试（需要真实 torch；缺少时自动跳过）。
 
-运行：python test_color_match.py
+运行：python tests/test_color_match.py
 """
 import os
 import sys
 import types
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 try:
     import torch
@@ -43,8 +43,8 @@ if torch is not None:
     _previous = {name: sys.modules.get(name, _missing) for name in _stubs}
     sys.modules.update(_stubs)
     try:
-        if HERE not in sys.path:
-            sys.path.insert(0, HERE)
+        if ROOT not in sys.path:
+            sys.path.insert(0, ROOT)
         import adaptive_tile as at
         import tile_color_match as cm
     finally:
@@ -421,7 +421,7 @@ class TestTileColorMatch(unittest.TestCase):
         self.assertEqual(inputs["optional"]["reference"][0], "IMAGE")
         self.assertNotIn("INPUT_IS_LIST", vars(batch))
 
-        with open(os.path.join(HERE, "__init__.py"), encoding="utf-8") as f:
+        with open(os.path.join(ROOT, "__init__.py"), encoding="utf-8") as f:
             source = f.read()
         self.assertIn('"AdaptiveTileColorMatch": AdaptiveTileColorMatch', source)
         self.assertIn('"AdaptiveTileColorMatchList": AdaptiveTileColorMatchList', source)

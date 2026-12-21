@@ -1,7 +1,7 @@
 """compare_viewer.py 的回归测试。
 
 优先使用真实 numpy / Pillow 验证临时 PNG 与批量截断；缺少这些依赖时跳过。
-运行：python test_compare_viewer.py
+运行：python tests/test_compare_viewer.py
 """
 import importlib.util
 import math
@@ -12,7 +12,7 @@ import tempfile
 import types
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 _MISSING = object()
@@ -25,7 +25,7 @@ def _load_module():
     previous = sys.modules.get("folder_paths", _MISSING)
     sys.modules["folder_paths"] = folder_stub
     try:
-        path = os.path.join(HERE, "compare_viewer.py")
+        path = os.path.join(ROOT, "compare_viewer.py")
         spec = importlib.util.spec_from_file_location("compare_viewer_under_test", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -150,12 +150,12 @@ class TestCompareViewer(unittest.TestCase):
         self.assertEqual(array.tolist(), [[[0, 0, 255]]])
 
     def test_registration_and_web_directory(self):
-        with open(os.path.join(HERE, "__init__.py"), encoding="utf-8") as f:
+        with open(os.path.join(ROOT, "__init__.py"), encoding="utf-8") as f:
             source = f.read()
         self.assertIn('"AdaptiveTileCompare": AdaptiveTileCompare', source)
         self.assertIn('"AdaptiveTileCompare": "图像对比查看 (Image Compare)"', source)
         self.assertIn('WEB_DIRECTORY = "./web"', source)
-        self.assertTrue(os.path.isfile(os.path.join(HERE, "web", "compare_viewer.js")))
+        self.assertTrue(os.path.isfile(os.path.join(ROOT, "web", "compare_viewer.js")))
 
 
 if __name__ == "__main__":

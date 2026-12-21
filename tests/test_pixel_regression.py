@@ -9,7 +9,7 @@ AdaptiveTileSplit → AdaptiveTileMerge 的切块、羽化与拼接，而不是�
   - 模型链改变块分辨率后仍按真实块尺寸拼接
   - float32 / float16 / bfloat16 精度行为
 
-运行：python test_pixel_regression.py
+运行：python tests/test_pixel_regression.py
 """
 import os
 import sys
@@ -17,7 +17,7 @@ import types
 import unittest
 from unittest import mock
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 try:
     import torch
@@ -53,8 +53,8 @@ if torch is not None:
     _previous = {name: sys.modules.get(name, _missing) for name in _stubs}
     sys.modules.update(_stubs)
     try:
-        if HERE not in sys.path:
-            sys.path.insert(0, HERE)
+        if ROOT not in sys.path:
+            sys.path.insert(0, ROOT)
         import adaptive_tile as at
         import tile_color_match as cm
     finally:
@@ -418,6 +418,20 @@ class TestPixelRegression(unittest.TestCase):
             return original(image)
         return guarded
 
+    @staticmethod
+    def _forbid_image_cat(original):
+        """直接拦截 torch.cat：只要输入里有 4D 图像张量就报错。
+
+        统计量（增益 / 偏置等 1D/2D 小张量）的 cat 仍放行；但整批 4D 分块
+        被 cat 成一个大张量会被立刻抓到，不依赖实现是否经过 _as_image_tensor。
+        """
+        def guarded(tensors, *args, **kwargs):
+            items = list(tensors)
+            if any(isinstance(t, torch.Tensor) and t.ndim >= 4 for t in items):
+                raise AssertionError("List 链路不应调用 torch.cat 合并图像分块")
+            return original(tensors, *args, **kwargs)
+        return guarded
+
     def test_split_list_without_scaling_returns_views(self):
         """无需缩放时 List 分块是原图的切片视图，不额外分配整图副本。"""
         image = _gradient(128, 96)
@@ -435,8 +449,11 @@ class TestPixelRegression(unittest.TestCase):
         self.assertTrue(info_b["proc_width"] != info_b["tile_width"]
                         or info_b["proc_height"] != info_b["tile_height"])
 
+        original_cat = torch.cat
         with mock.patch.object(
             at, "_as_image_tensor", side_effect=self._forbid_list_concat(at._as_image_tensor)
+        ), mock.patch.object(
+            torch, "cat", side_effect=self._forbid_image_cat(original_cat)
         ):
             merged_l, merge_info_l = _merge_list(tiles_l, info_l, "sine", 1.0)
         merged_b, merge_info_b = _merge(tiles_b, info_b, "sine", 1.0)
@@ -453,8 +470,11 @@ class TestPixelRegression(unittest.TestCase):
         changed_b = at._scale_image(tiles_b, changed_w, changed_h, "bilinear")
         changed_l = [at._scale_image(t, changed_w, changed_h, "bilinear") for t in tiles_l]
 
+        original_cat = torch.cat
         with mock.patch.object(
             at, "_as_image_tensor", side_effect=self._forbid_list_concat(at._as_image_tensor)
+        ), mock.patch.object(
+            torch, "cat", side_effect=self._forbid_image_cat(original_cat)
         ):
             merged_l, info_l = _merge_list(changed_l, tile_info, "sine", 1.0)
         merged_b, info_b = _merge(changed_b, tile_info, "sine", 1.0)
@@ -472,9 +492,12 @@ class TestPixelRegression(unittest.TestCase):
         corrupt_list = [corrupt[i:i + 1] for i in range(corrupt.shape[0])]
 
         guard = self._forbid_list_concat(cm._as_image_tensor)
+        original_cat = torch.cat
+        cat_guard = self._forbid_image_cat(original_cat)
         for method, reference in (("auto", image), ("overlap", None)):
             with self.subTest(method=method):
-                with mock.patch.object(cm, "_as_image_tensor", side_effect=guard):
+                with mock.patch.object(cm, "_as_image_tensor", side_effect=guard), \
+                        mock.patch.object(torch, "cat", side_effect=cat_guard):
                     out_l, info_l = cm.AdaptiveTileColorMatchList().match_list(
                         corrupt_list, [tile_info], [method], [1.0],
                         [reference] if reference is not None else None,
@@ -491,9 +514,10 @@ class TestPixelRegression(unittest.TestCase):
                 self.assertTrue(torch.allclose(merged_l, merged_b, atol=1e-6, rtol=0))
 
         # 强度为 0 时原样复用输入视图，不分配输出副本。
-        still, _ = cm.AdaptiveTileColorMatchList().match_list(
-            corrupt_list, [tile_info], ["overlap"], [0.0]
-        )
+        with mock.patch.object(torch, "cat", side_effect=cat_guard):
+            still, _ = cm.AdaptiveTileColorMatchList().match_list(
+                corrupt_list, [tile_info], ["overlap"], [0.0]
+            )
         for index in range(len(corrupt_list)):
             self.assertEqual(still[index].data_ptr(), corrupt_list[index].data_ptr())
 

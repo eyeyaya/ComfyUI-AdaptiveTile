@@ -413,25 +413,28 @@ sine 权重与画布 / 权重累加至少用 FP32（最后转回输入 dtype）�
 
 ## 测试
 
+全部测试文件统一放在 `tests/` 目录下，可单独运行，也可一次跑完：
+
 ```bash
-python test_adaptive_tile.py
-python test_compare_viewer.py
-python test_color_match.py
-python test_image_color_match.py
-python test_pixel_regression.py
-python test_comfy_integration.py
+python tests/test_adaptive_tile.py
+python tests/test_compare_viewer.py
+python tests/test_color_match.py
+python tests/test_image_color_match.py
+python tests/test_pixel_regression.py
+python tests/test_comfy_integration.py
+python tests/test_benchmark.py
 
 # 或在一个进程里跑完全部测试（CI 使用此方式）
-python -m unittest discover -s . -p "test_*.py" -v
+python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-- `test_adaptive_tile.py`：用 stub 模拟 torch / ComfyUI，验证公式、坐标、参数节点、List 节点解包、`tile_info` 的 `version` 字段与字段校验（缺字段 / 类型 / 几何 / 版本 / 参数范围）等 23 项逻辑，无需安装 ComfyUI。
-- `test_compare_viewer.py`：验证对比节点输入输出定义、双侧透传、临时 PNG 保存、批次截断、单通道 / RGBA 及注册信息；用 ComfyUI 环境的 Python 运行可执行全部 7 项，缺少 numpy / Pillow 时自动跳过。
-- `test_color_match.py`：用真实 torch 验证参考图对齐、重叠区自洽、强度混合、增益限幅、单块 / 无重叠跳过、多 batch 与参考图广播、模型改分辨率后的块尺寸保持、List / batch 数值等价、`tile_info` 缺字段 / 越界坐标 / 未来版本 / 非法 method 与 strength 的明确报错及注册信息，共 26 项；缺少 torch 时自动跳过。
-- `test_image_color_match.py`：用真实 torch 验证单图均值/标准差匹配、直方图分布匹配、参考图缩放、batch 广播与循环取帧、通道保持、强度线性混合、缺少参考图报错及注册信息，共 12 项；缺少 torch 时自动跳过。
-- `test_pixel_regression.py`：用真实 torch 验证 Split → Merge 的像素级往返（无缩放精确还原、proc 缩放误差上界）、多 batch、极端宽高比、overlap=0 与混合模式、Split / Merge / ColorMatch 的 Batch 与 List 两条链路逐元素一致、模型链改变块分辨率后的尺寸还原、错误块数 / 非法参数 / 非浮点输入报错、fp32 / fp16 / bf16 精度行为，以及 List 链路不做整批 `cat`、跳过块复用输入视图、无缩放分块为原图视图等内存特性，共 21 项；缺少 torch 时自动跳过。
-- `test_comfy_integration.py`：用模拟 ComfyUI `map_node_over_list` / `merge_result_data` 规则的轻量执行器导入插件真实 `__init__.py`，验证 9 个节点注册与 List 声明、Batch / List 完整工作流（List 链路逐块调用采样器且输出与 Batch 逐像素一致）、`SplitList` 标量输出的包装/解包，以及 6 个示例工作流的节点、端口与控件数量一致性，共 6 项；缺少 torch / numpy / Pillow 时自动跳过。
-- `test_benchmark.py`：验证基准脚本 `scripts/benchmark.py` 的用例表 Batch / List 成对、12 个用例都能在真实张量上跑通并产出指标、独立子进程 worker 返回合法 JSON、`main()` 输出 Markdown 表格与 List vs Batch 对比并可写 JSON、非法参数报错及内存读取 / 格式化辅助函数，共 9 项；缺少 torch 时自动跳过（含子进程用例，约耗时 10 秒）。
+- `tests/test_adaptive_tile.py`：用 stub 模拟 torch / ComfyUI，验证公式、坐标、参数节点、List 节点解包、`tile_info` 的 `version` 字段与字段校验（缺字段 / 类型 / 几何 / 版本 / 参数范围）等 23 项逻辑，无需安装 ComfyUI。
+- `tests/test_compare_viewer.py`：验证对比节点输入输出定义、双侧透传、临时 PNG 保存、批次截断、单通道 / RGBA 及注册信息；用 ComfyUI 环境的 Python 运行可执行全部 7 项，缺少 numpy / Pillow 时自动跳过。
+- `tests/test_color_match.py`：用真实 torch 验证参考图对齐、重叠区自洽、强度混合、增益限幅、单块 / 无重叠跳过、多 batch 与参考图广播、模型改分辨率后的块尺寸保持、List / batch 数值等价、`tile_info` 缺字段 / 越界坐标 / 未来版本 / 非法 method 与 strength 的明确报错及注册信息，共 26 项；缺少 torch 时自动跳过。
+- `tests/test_image_color_match.py`：用真实 torch 验证单图均值/标准差匹配、直方图分布匹配、参考图缩放、batch 广播与循环取帧、通道保持、强度线性混合、缺少参考图报错及注册信息，共 12 项；缺少 torch 时自动跳过。
+- `tests/test_pixel_regression.py`：用真实 torch 验证 Split → Merge 的像素级往返（无缩放精确还原、proc 缩放误差上界）、多 batch、极端宽高比、overlap=0 与混合模式、Split / Merge / ColorMatch 的 Batch 与 List 两条链路逐元素一致、模型链改变块分辨率后的尺寸还原、错误块数 / 非法参数 / 非浮点输入报错、fp32 / fp16 / bf16 精度行为，以及 List 链路不做整批 `cat`、跳过块复用输入视图、无缩放分块为原图视图等内存特性，共 21 项；缺少 torch 时自动跳过。
+- `tests/test_comfy_integration.py`：用模拟 ComfyUI `map_node_over_list` / `merge_result_data` 规则的轻量执行器导入插件真实 `__init__.py`，验证 9 个节点注册与 List 声明、Batch / List 完整工作流（List 链路逐块调用采样器且输出与 Batch 逐像素一致）、`SplitList` 标量输出的包装/解包，以及 6 个示例工作流的节点、端口与控件数量一致性，共 6 项；缺少 torch / numpy / Pillow 时自动跳过。
+- `tests/test_benchmark.py`：验证基准脚本 `scripts/benchmark.py` 的用例表 Batch / List 成对、12 个用例都能在真实张量上跑通并产出指标、独立子进程 worker 返回合法 JSON、`main()` 输出 Markdown 表格与 List vs Batch 对比并可写 JSON、非法参数报错及内存读取 / 格式化辅助函数，共 9 项；缺少 torch 时自动跳过（含子进程用例，约耗时 10 秒）。
 
 ### 基准测试脚本（`scripts/benchmark.py`）
 

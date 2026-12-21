@@ -1,13 +1,13 @@
 """image_color_match.py 的回归测试（需要真实 torch；缺少时自动跳过）。
 
-运行：python test_image_color_match.py
+运行：python tests/test_image_color_match.py
 """
 import os
 import sys
 import types
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 try:
     import torch
@@ -42,8 +42,8 @@ if torch is not None:
     _previous = {name: sys.modules.get(name, _missing) for name in _stubs}
     sys.modules.update(_stubs)
     try:
-        if HERE not in sys.path:
-            sys.path.insert(0, HERE)
+        if ROOT not in sys.path:
+            sys.path.insert(0, ROOT)
         import image_color_match as icm
     finally:
         for name, old in _previous.items():
@@ -223,7 +223,7 @@ class TestImageColorMatch(unittest.TestCase):
         )
         self.assertNotIn("INPUT_IS_LIST", vars(node))
 
-        with open(os.path.join(HERE, "__init__.py"), encoding="utf-8") as f:
+        with open(os.path.join(ROOT, "__init__.py"), encoding="utf-8") as f:
             source = f.read()
         self.assertIn(
             '"AdaptiveTileImageColorMatch": AdaptiveTileImageColorMatch', source

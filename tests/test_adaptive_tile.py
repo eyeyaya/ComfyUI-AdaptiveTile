@@ -1,6 +1,6 @@
 """adaptive_tile.py 的纯逻辑回归测试（不依赖 torch / ComfyUI 运行时）。
 
-运行：python test_adaptive_tile.py
+运行：python tests/test_adaptive_tile.py
 """
 import importlib.util
 import os
@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _MISSING = object()
 
 
@@ -29,7 +30,7 @@ def _load_module():
     previous = {name: sys.modules.get(name, _MISSING) for name in stubs}
     sys.modules.update(stubs)
     try:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adaptive_tile.py")
+        path = os.path.join(ROOT, "adaptive_tile.py")
         spec = importlib.util.spec_from_file_location("adaptive_tile_under_test", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -216,7 +217,7 @@ class TestAdaptiveTile(unittest.TestCase):
     def test_registration_includes_merge_list(self):
         spec = importlib.util.spec_from_file_location(
             "adaptive_tile_pkg_init",
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "__init__.py"),
+            os.path.join(ROOT, "__init__.py"),
         )
         # 直接读源码文本断言，避免包内相对导入在无 ComfyUI 环境失败。
         with open(spec.origin, encoding="utf-8") as f:
