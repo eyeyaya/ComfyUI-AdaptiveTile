@@ -2,17 +2,28 @@
 
 从分块放大工作流中提取出来的自适应分块插件。输入一张图，自动推算分块网格、重叠与块尺寸，按原始几何切出真实切片送模型；模型输出后由统一的 `AdaptiveTileMerge`（同时接收 Batch 与 List 输入）按统一几何与 Region 级羽化重建整图。
 
-> Adaptive image tiling for ComfyUI: automatic grid/overlap calculation, pure tile slicing, unified geometry with scalar scaling, sine-feathered region reconstruction, a single Merge node for both batch and low-VRAM list inputs, tile / single-image color matching, and an in-node A/B image compare viewer.
+> Adaptive image tiling for ComfyUI: automatic grid/overlap calculation, pure tile slicing, unified geometry with scalar scaling, sine-feathered region reconstruction, a single Merge node for both batch and low-VRAM list inputs, tile / single-image color matching, and an in-node A/B image compare viewer for batch and tile-list inputs.
 
-> 详细操作说明（Alt+滚轮缩放、左键平移、复位判定、颜色匹配选型、2.1 升级、2.0 迁移与 FAQ）见 **[docs/USAGE.md](docs/USAGE.md)**。
+> 详细操作说明（Alt+滚轮缩放、左键平移、复位判定、颜色匹配选型、2.2 对比节点列表支持、2.1 升级、2.0 迁移与 FAQ）见 **[docs/USAGE.md](docs/USAGE.md)**。
 
 [![ComfyUI Registry](https://img.shields.io/badge/Registry-eyeya--adaptive--tile-2f6fed)](https://registry.comfy.org/nodes/eyeya-adaptive-tile)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-2.1.0-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
+[![Version](https://img.shields.io/badge/Version-2.2.0-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
 
 ## 更新日志
 
-### v2.1.0（当前版本）
+### v2.2.0（当前版本）
+
+小幅功能更新：**图像对比查看节点 `AdaptiveTileCompare` 同时支持 Batch 批次与 List 逐块列表**，不新增第二套节点，也不改分块几何、拼图与颜色匹配算法。
+
+**主要改进**
+
+- **Compare 支持列表（`INPUT_IS_LIST = True`）**：`image_a` / `image_b` 两侧都可接单图、批次或 List 链路的逐块列表；列表项可以是不同尺寸、也可以自带多帧，预览时按帧展平，仍只转换并保存前 10 帧（`MAX_BATCH_PREVIEWS`），总帧数只按张量 `shape` 统计。两侧各自独立切换帧，不再强制配对。
+- **输出保持原样透传（`OUTPUT_IS_LIST = (True, True)`）**：直接返回输入容器，不 `cat`、不 `clone`。Batch 上游仍以单批张量传给下游（普通节点只调用 1 次）；List 上游原样以列表传给下游（下游按块执行）；未连接的一侧返回 `[None]`，两侧都未连接返回 `([None], [None])`；空列表原样透传。
+- **前端无改动**：节点内 UI payload 结构保持 `{version: 1, a, b}`，现有对比查看器、帧选择器与下载逻辑直接复用。
+- 测试扩充到 **208 项**（`tests/test_compare_viewer.py` 新增 7 项：List 展平与总帧数、Batch / List 预览等价、>10 帧截断与混合尺寸、嵌套 list / None 跳过、空列表与非法秩、输入规范化、0 帧批次）；真实 ComfyUI 0.49.0 冒烟测试 10 项全部通过，新增 `Split → ColorMatch(auto+参考图) → Compare(透传) → Merge` 的 Batch / List 双链路逐像素一致检查（Compare UI payload A 侧帧数等于块数 6、B 侧 1 帧）。
+
+### v2.1.0
 
 在 2.0 统一几何契约上做接口收敛与提示增强，不改几何算法、羽化数学与 ColorMatch 输出语义；**不提供旧节点别名或工作流迁移脚本**。
 
@@ -132,7 +143,7 @@ git clone https://github.com/eyeyaya/ComfyUI-AdaptiveTile
 | `AdaptiveTileColorMatch` | 分块颜色匹配 | 拼图前逐块校正色差（参考图对齐 / 重叠区自洽），batch 链路 |
 | `AdaptiveTileColorMatchList` | 分块颜色匹配-逐块版 | 分块颜色匹配的 list 版本，配合统一的 `AdaptiveTileMerge` |
 | `AdaptiveTileImageColorMatch` | 图像颜色匹配 | 单张 / 批量整图向参考图调色（不经过分块），支持均值/标准差与直方图匹配 |
-| `AdaptiveTileCompare` | 图像对比查看 | 在节点内对比 image-a / image-b，支持下载当前帧，并原样透传输出 |
+| `AdaptiveTileCompare` | 图像对比查看 | 在节点内对比 image-a / image-b（支持单图、批次与逐块列表），支持下载当前帧，并原样透传输出 |
 
 ## 快速上手（Batch 链路，5 步）
 
@@ -230,10 +241,11 @@ Load Image（参考图）──────→ reference ├─→ AdaptiveTileI
 
 **输入 / 输出**
 
-- 输入（均可选，类型只接受 `IMAGE`）：API 名为 `image_a`、`image_b`，节点 socket 上显示为 **`image-a`** / **`image-b`**。
-- 输出：API 名为 `image_a`、`image_b`，socket 显示名同样统一为 **`image-a`** / **`image-b`**；内容就是两个输入的原始张量，**不做缩放、裁剪或复制**，可以继续接 `Save Image`、`ImageBlend` 等下游节点。
+- 输入（均可选，类型只接受 `IMAGE`）：API 名为 `image_a`、`image_b`，节点 socket 上显示为 **`image-a`** / **`image-b`**。两侧都支持**单图、批次（`[B,H,W,C]`）与 List 链路的逐块列表**，列表项可以尺寸不同或自带多帧；两侧长度不必相同，各自独立切换帧。预览时展平为帧序列，最多显示前 10 帧，总帧数按各张量 `shape` 统计。
+- 输出：API 名为 `image_a`、`image_b`，socket 显示名同样统一为 **`image-a`** / **`image-b`**；内容就是两个输入的原始张量，**不做缩放、裁剪或复制**，可以继续接 `Merge`、`Save Image`、`ImageBlend` 等下游节点。
+  - 节点声明 `INPUT_IS_LIST = True` 与 `OUTPUT_IS_LIST = (True, True)`：Batch 上游以 `[batch_tensor]` 进入，透传后下游普通节点仍只执行 1 次；List 上游以 `[tile1, tile2, ...]` 进入，透传后仍以列表交给下游按块执行（不 `cat`、不 `clone`）。
+  - 只接一侧时，未连接一侧没有预览；按列表输出约定，该侧输出容器为 `[None]`，请不要把该侧接到下游节点。两侧都未连接时返回 `([None], [None])`；空列表原样透传。
 - 节点同时是 `OUTPUT_NODE`：即使两个输出都不接线，运行工作流也会执行并刷新节点内预览（与原生 `Save Image` 同时带输出槽的行为一致）。
-- 只接了单侧时，未连接一侧的输出为 `None`；请不要把该侧输出接到下游节点。
 
 **界面与交互**
 
@@ -245,7 +257,7 @@ Load Image（参考图）──────→ reference ├─→ AdaptiveTileI
 | 画布滚轮 | 鼠标悬停在节点上时普通滚轮转发给画布，正常缩放 / 平移画布 |
 | 图像缩放 / 平移 | **Alt + 滚轮**以指针为锚点只缩放图像显示窗口（1×–16×），画布不缩放；放大后**按住左键拖动**同步平移两侧图像，不移动画布；滑动、左右、上下模式均支持 |
 | 当前帧下载 | 两个独立按钮分别下载 `image-a` / `image-b` 当前选中的帧，格式固定为 PNG；单帧命名 `image-a.png`，多帧带序号如 `image-a_02.png` |
-| 批次选择 | 某一侧是 batch 时出现 `‹ 2/4 ›` 选择器，两侧独立切换；最多预览并下载前 10 帧，超出时在批次计数上悬停可查看总帧数 |
+| 批次选择 | 某一侧是 batch 或多帧列表时，按帧展平后出现 `‹ 2/4 ›` 选择器，两侧独立切换；最多预览并下载前 10 帧，超出时在批次计数上悬停可查看总帧数 |
 | 自动中英文 | 优先读取 ComfyUI 设置 `Comfy.Locale`，否则回退到浏览器语言；`zh*` 显示中文，其余显示英文，切换语言设置后实时更新 |
 | 状态恢复 | 模式、分割线位置和上次运行预览保存在节点 properties 中，重新打开工作流即可恢复 |
 
@@ -264,6 +276,13 @@ LoadImage B ─┴─→ AdaptiveTileCompare.image_b ──→ image_b（可继�
 ```
 
 典型场景：把补边前后、缩放前后、采样前后或原图与拼图结果接到两侧；运行后直接在节点内对比，不需要额外的 `Preview Image`。也可以把输出继续接给 `Save Image`，对比器作为一个带预览的透传节点使用。
+
+低显存 List 链路同样可以直接把 Compare 串在模型 / 颜色匹配与统一 Merge 之间，边看块边拼图：
+
+```text
+AdaptiveTileSplitList ─ tiles ─→ 模型链 ─→ AdaptiveTileCompare.image_a ──→ AdaptiveTileMerge.tiles
+Load Image（原图）──────────────→ AdaptiveTileCompare.image_b              （image_b 可留空或接原图）
+```
 
 ## 示例工作流
 
@@ -284,7 +303,7 @@ LoadImage B ─┴─→ AdaptiveTileCompare.image_b ──→ image_b（可继�
 2. 把 `CheckpointLoaderSimple` 里的模型名换成你机器上任意带 VAE 的 SD / SDXL 模型（示例 01 / 04 / 06 不需要模型）；
 3. 图生图建议 `denoise` 保持 0.25–0.45：太低细节不变，太高会改变画面内容；提示词按需要修改。
 
-示例的详细说明、2.1 升级、2.0 迁移要点与颜色匹配参数调法见 [docs/USAGE.md §4](docs/USAGE.md#4-示例工作流说明) 与 [§6](docs/USAGE.md#6-20-迁移指南)。
+示例的详细说明、2.2 对比节点列表支持、2.1 升级、2.0 迁移要点与颜色匹配参数调法见 [docs/USAGE.md §4](docs/USAGE.md#4-示例工作流说明) 与 [§6](docs/USAGE.md#6-20-迁移指南)。
 
 ## 核心概念：原始块几何、统一倍率与 Region
 
@@ -510,6 +529,7 @@ ColorMatch：
 - **外部适配器必须恢复几何**：模型链改变块分辨率或做放大时，输入块尺寸应满足「每块 = 原始块尺寸 × 统一倍率」（`auto` 会校验统一倍率与 2px 取整容差、并拒绝非等比缩放 / 混合块尺寸）；否则要么 `auto` 报错，要么 `split` 下内容被缩放变形。
 - **旧工作流升级 2.0**：`scaled_image` 输出已删除，原连线改接原图；`align` / `min_tile_size` / `target_tile` / `target_megapixels` / `upscale_method` 已删除，旧 UI 工作流里被删除的控件都在尾部、保留控件位置不变；新增的 `resample_method` 在 Merge / ColorMatch 参数末尾（默认 `lanczos`）。API 格式旧 prompt 需补上新必填控件。
 - **旧工作流升级 2.1**：`AdaptiveTileMergeList` 已删除，把该节点替换为 `AdaptiveTileMerge` 并重连相同端口即可（统一入口同时接收 List 与 Batch，输出仍是单张图）；Split / ColorMatch 控件未变。
+- **Compare 接入 List 链路（2.2）**：`AdaptiveTileCompare` 现在可以直接接逐块列表并原样透传给统一 Merge；未连接侧输出容器为 `[None]`，不要接到下游。既有的 Batch 对比工作流不受影响。
 - **Split 切片不再对齐**：块尺寸可能不是 8 的倍数或模型要求的固定尺寸；若 VAE / 模型要求对齐，请在 Split 后接 Resize / Pad 适配器，并在模型输出后恢复几何。
 - **1px 实际重叠不羽化**：映射取整后相邻 Region 实际重叠仅 1px 时，该边权重恒为 1（避免两端为 0 的正弦衰减），Merge `info` 会提示「映射后实际重叠不足 2px，接缝羽化已退化为均值融合」；需要平滑过渡请保证 overlap 不小于 2px。
 - **`overlap_div` 调太大**（如 64）重叠接近 0，接缝可能可见。
@@ -533,12 +553,12 @@ python tests/test_benchmark.py
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-当前全量 **201 项**（0 skipped）：
+当前全量 **208 项**（0 skipped）：
 
 - `tests/test_adaptive_tile.py`（30 项）：用 stub 模拟 torch / ComfyUI，验证公式、坐标、Params 输出槽位与弃用占位、Split / SplitList 纯切片与 v2 `tile_info`、统一 Merge 的 `INPUT_IS_LIST` 与严格解包、接口校验与参数报错等，无需安装 ComfyUI。
 - `tests/test_tile_geometry.py`（50 项）：纯 Python 验证 `map_coord` half-up、`resolve_uniform_scale` 最小二乘与 2px 容差、画布尺寸、`build_tile_info` / `validate_tile_info` 的结构与覆盖两层校验、`resolve_output_geometry` 的 split / auto / 取整 Region / 邻接标记 / 零尺寸与越界拒绝，以及 `actual_overlap_stats` 网格邻接重叠统计（含零重叠、1px / 2px、映射后无重叠、单块与数量不匹配）。
 - `tests/test_node_utils.py`（10 项）：严格单值解包边界（单元素、空 list 默认 / 报错、多元素报错、原值透传）与共享校验 `validate_option` / `validate_unit_interval`（含 bool、非数、NaN、inf、越界）。
-- `tests/test_compare_viewer.py`（7 项）：对比节点输入输出定义、双侧透传、临时 PNG 保存、批次截断、单通道 / RGBA 及注册信息；缺少 numpy / Pillow 时跳过。
+- `tests/test_compare_viewer.py`（14 项）：对比节点输入输出定义与列表声明（`INPUT_IS_LIST` / `OUTPUT_IS_LIST`）、Batch / List 透传与未连接侧 `[None]` 容器、List 展平与总帧数、Batch / List 预览等价、超过 10 帧截断与混合尺寸、嵌套 list / None 跳过、空列表与非法秩、输入规范化、0 帧批次、临时 PNG 保存、单通道 / RGBA 及注册信息；缺少 numpy / Pillow 时跳过。
 - `tests/test_color_match.py`（34 项）：参考图对齐、重叠区自洽、强度混合、增益限幅、单块 / 无重叠跳过、多 batch 与参考图广播、List / batch 等价、`resample_method` 校验与透传、与 Merge 共用同一几何入口的跨节点一致性、List 严格解包与行为回归、v1 元数据拒绝、非法参数报错与注册信息。
 - `tests/test_image_color_match.py`（12 项）：单图均值/标准差匹配、直方图分布匹配、参考图缩放、batch 广播与循环取帧、通道保持、强度线性混合、缺少参考图报错及注册信息。
 - `tests/test_pixel_regression.py`（36 项）：Split 纯切片与原图逐像素一致、Split → Merge 像素级往返、多 batch、极端宽高比、overlap=0 与混合模式、Batch / List 逐元素一致、Region 级 Mask（只羽化邻接边 / 1px 重叠安全 / 缓存）、映射后重叠提示（无实际重叠 / 不足 2px）、模型改变块分辨率后的 `resample_method` 缩放、无效权重 / NaN 结果报错与包围盒统计、v2 元数据校验报错、fp32 / fp16 / bf16 行为以及 List 链路不做整批 `cat` 等内存特性。
@@ -562,7 +582,7 @@ python scripts/benchmark.py --cases infer_batch,infer_list --json bench.json
   - 4096×4096 fp16：`split` 208.6 → 96.0 MB（List −54.0%）、`infer` 546.6 → 233.7 MB（−57.2%）、`merge` 916.8 → 807.0 MB（−12.0%）、`color_reference` 496.5 → 358.9 MB（−27.7%）、`pipeline` 1142.1 → 1034.3 MB（−9.4%）。
   - 2048×2048 fp16：`infer` 136.8 → 59.1 MB、`merge` 229.3 → 201.1 MB、`color_reference` 124.6 → 90.5 MB、`pipeline` 285.7 → 259.3 MB。List 峰值始终不高于 Batch，无显存回归。
 
-可选的真实 ComfyUI 冒烟测试（不参与 CI）：启动 ComfyUI 后运行 `python scripts/comfyui_smoke_test.py --url http://127.0.0.1:8188`。脚本会自动生成并上传测试图，验证 2.1 节点接口（`/object_info`）、8 个节点注册、统一 `AdaptiveTileMerge` 的 `INPUT_IS_LIST` 且 `AdaptiveTileMergeList` 已不再注册、Batch/List 链路（同一 Merge 节点）在 auto + 参考图与 overlap 模式下逐像素一致、Split → 2x 放大 → ColorMatch(auto) → Merge(auto) 保留 2 倍分辨率且逐像素一致、旧 1.x 多余输入参数被忽略、旧 `scaled_image` 槽位 3 连线被校验拒绝，以及无缩放 Split → Merge 往返还原。
+可选的真实 ComfyUI 冒烟测试（不参与 CI）：启动 ComfyUI 后运行 `python scripts/comfyui_smoke_test.py --url http://127.0.0.1:8188`。脚本会自动生成并上传测试图，验证 2.1/2.2 节点接口（`/object_info`）、8 个节点注册、统一 `AdaptiveTileMerge` 的 `INPUT_IS_LIST` 且 `AdaptiveTileMergeList` 已不再注册、`AdaptiveTileCompare` 的列表输入输出声明、Batch/List 链路（同一 Merge 节点）在 auto + 参考图与 overlap 模式下逐像素一致、`Split → ColorMatch(auto+参考图) → Compare(透传) → Merge` 的 Batch / List 双链路与基线逐像素一致且 Compare UI 帧数正确、Split → 2x 放大 → ColorMatch(auto) → Merge(auto) 保留 2 倍分辨率且逐像素一致、旧 1.x 多余输入参数被忽略、旧 `scaled_image` 槽位 3 连线被校验拒绝，以及无缩放 Split → Merge 往返还原。
 
 GitHub Actions 的 `Tests` 工作流会在 push 到 `main`、PR 时安装 CPU 版 torch 与 numpy / Pillow，用单进程 `unittest discover` 跑完全部测试；若有任何用例被跳过会直接判定失败（防止假 torch 导致测试静默失效）。
 

@@ -5,14 +5,17 @@
 
 脚本会自动生成一张合成测试图并通过 /upload/image 上传，然后验证：
   1. 插件 8 个节点都出现在 /object_info，且 2.1 节点接口（输入控件、输出槽位、
-     Params 弃用占位、resample_method、统一 Merge 的 INPUT_IS_LIST）与代码定义一致；
+     Params 弃用占位、resample_method、统一 Merge 的 INPUT_IS_LIST、
+     Compare 的列表输入/输出声明）与代码定义一致；
   2. AdaptiveTileMerge 同时接收 Batch 与 List 链路输入，结果逐像素一致，
      AdaptiveTileMergeList 已不再注册；
   3. 无参考图的 overlap 模式在两条链路上同样一致；
   4. Split → 2x 放大（ImageScaleBy）→ ColorMatch(auto) → Merge(auto) 在两条链路
      上都保留 2 倍分辨率（1280x960）且逐像素一致；
-  5. 无缩放 Split → Merge 往返结果与输入一致（最大误差 <= 1）；
-  6. 旧工作流兼容：带 1.x 多余输入参数的 API prompt 仍可执行；
+  5. AdaptiveTileCompare 接入 Batch / List 链路后原样透传并继续接 Merge：
+     输出与不经过 Compare 的基线逐像素一致，节点 UI payload 两端帧数正确；
+  6. 无缩放 Split → Merge 往返结果与输入一致（最大误差 <= 1）；
+  7. 旧工作流兼容：带 1.x 多余输入参数的 API prompt 仍可执行；
      旧 scaled_image（Split 槽位 3）连线会被校验拒绝而不是静默错接。
 
 会向 ComfyUI/output 写入几张 adaptive_smoke 前缀的 PNG（不自动删除）。
@@ -193,6 +196,44 @@ def _run_pair(base_url, image_name, stamp, params, method, use_reference):
     return image_batch, name_batch, name_list
 
 
+def _build_compare_chain(image_name, list_mode, params, prefix):
+    """Split → ColorMatch(auto + 参考图) → Compare(透传) → Merge → SaveImage。"""
+    split_type = "AdaptiveTileSplitList" if list_mode else "AdaptiveTileSplit"
+    match_type = "AdaptiveTileColorMatchList" if list_mode else "AdaptiveTileColorMatch"
+    return {
+        "1": {"class_type": "LoadImage", "inputs": {"image": image_name}},
+        "2": {"class_type": split_type, "inputs": {"image": ["1", 0], **params}},
+        "3": {"class_type": match_type, "inputs": {
+            "tiles": ["2", 0], "tile_info": ["2", 1], "method": "auto",
+            "strength": 1.0, "reference": ["1", 0],
+            "output_scale": "split", "resample_method": "lanczos",
+        }},
+        "4": {"class_type": "AdaptiveTileCompare", "inputs": {
+            "image_a": ["3", 0], "image_b": ["1", 0],
+        }},
+        "5": {"class_type": "AdaptiveTileMerge", "inputs": {
+            "tiles": ["4", 0], "tile_info": ["2", 1],
+            "blend_mode": "sine", "feather_strength": 1.0,
+            "output_scale": "split", "resample_method": "lanczos",
+        }},
+        "6": {"class_type": "SaveImage", "inputs": {
+            "images": ["5", 0], "filename_prefix": prefix,
+        }},
+    }
+
+
+def _compare_payload(result, node_id):
+    """取出 Compare 节点在 history outputs 里的 UI payload。"""
+    outputs = result.get("outputs", {}).get(str(node_id), {})
+    payloads = outputs.get("adaptive_compare")
+    if not isinstance(payloads, list) or not payloads:
+        raise AssertionError(f"Compare 节点 {node_id} 没有 adaptive_compare payload：{outputs}")
+    payload = payloads[0]
+    if not isinstance(payload, dict) or "a" not in payload or "b" not in payload:
+        raise AssertionError(f"Compare payload 结构不符：{payload}")
+    return payload
+
+
 def _build_upscale_chain(image_name, list_mode, params, prefix):
     """Split → ImageScaleBy(2x) → ColorMatch(auto) → Merge(auto)。"""
     split_type = "AdaptiveTileSplitList" if list_mode else "AdaptiveTileSplit"
@@ -305,6 +346,21 @@ def main():
             raise AssertionError(f"AdaptiveTileMerge 输出槽不符：{merge_cls.get('output_name')}")
         if infos["AdaptiveTileColorMatchList"].get("is_input_list") is not True:
             raise AssertionError("AdaptiveTileColorMatchList 应声明 INPUT_IS_LIST = True")
+
+        compare_cls = infos["AdaptiveTileCompare"]
+        if compare_cls.get("is_input_list") is not True:
+            raise AssertionError("AdaptiveTileCompare 应声明 INPUT_IS_LIST = True")
+        if compare_cls.get("output_is_list") != [True, True]:
+            raise AssertionError(
+                f"AdaptiveTileCompare 应声明 OUTPUT_IS_LIST=(True, True)：{compare_cls.get('output_is_list')}"
+            )
+        if compare_cls.get("output_name") != ["image_a", "image_b"]:
+            raise AssertionError(f"AdaptiveTileCompare 输出槽不符：{compare_cls.get('output_name')}")
+        if compare_cls.get("output_node") is not True:
+            raise AssertionError("AdaptiveTileCompare 应保持 OUTPUT_NODE = True")
+        compare_optional = compare_cls["input"].get("optional", {})
+        if set(compare_optional) != {"image_a", "image_b"}:
+            raise AssertionError(f"AdaptiveTileCompare 可选输入不符：{sorted(compare_optional)}")
         try:
             removed = _get_json(f"{base_url}/object_info/AdaptiveTileMergeList")
         except urllib.error.HTTPError as error:
@@ -313,7 +369,7 @@ def main():
             removed = {}
         if isinstance(removed, dict) and "AdaptiveTileMergeList" in removed:
             raise AssertionError("AdaptiveTileMergeList 仍被注册")
-        return "输入/输出/弃用槽位/resample_method/统一 Merge"
+        return "输入/输出/弃用槽位/resample_method/统一 Merge/Compare 列表声明"
 
     check("2.1 节点接口（/object_info）", check_interface)
 
@@ -348,12 +404,61 @@ def main():
         return 1
 
     def run_reference_pair():
-        _, name_batch, name_list = _run_pair(
+        image, name_batch, name_list = _run_pair(
             base_url, state["name"], stamp, SCALED_PARAMS, "auto", use_reference=True
         )
+        state["reference_image"] = image
         return f"batch={name_batch} list={name_list}"
 
     check("Batch / List 链路（auto + 参考图）逐像素一致", run_reference_pair)
+
+    def run_compare_passthrough():
+        """Compare 接在 ColorMatch 与 Merge 之间：Batch / List 透传且结果一致。"""
+        outputs = {}
+        for list_mode, label in ((False, "batch"), (True, "list")):
+            prefix = f"adaptive_smoke_{stamp}_cmp_{label}"
+            prompt = _build_compare_chain(state["name"], list_mode, SCALED_PARAMS, prefix)
+            result = _submit_and_wait(base_url, prompt)
+            image, filename = _node_output_image(base_url, result, 6)
+            payload = _compare_payload(result, 4)
+            outputs[label] = (image, filename, payload)
+
+        baseline = state.get("reference_image")
+        if baseline is None:
+            raise AssertionError("缺少未经过 Compare 的基线结果")
+        details = []
+        tile_totals = {}
+        for label in ("batch", "list"):
+            image, filename, payload = outputs[label]
+            a_side, b_side = payload["a"], payload["b"]
+            total_a = int(a_side.get("total", 0))
+            total_b = int(b_side.get("total", 0))
+            if total_a < 2:
+                raise AssertionError(f"{label} 链路 Compare 的 A 侧帧数应等于块数（>=2）：{total_a}")
+            if total_b != 1:
+                raise AssertionError(f"{label} 链路 Compare 的 B 侧应为单帧原图：{total_b}")
+            if a_side.get("shown") != min(total_a, 10):
+                raise AssertionError(
+                    f"{label} 链路 Compare A 侧 shown 与 total 不符：{a_side}"
+                )
+            if len(a_side.get("images", [])) != a_side.get("shown"):
+                raise AssertionError(f"{label} 链路 Compare A 侧预览图片数不符：{a_side}")
+            tile_totals[label] = total_a
+            if image.shape != baseline.shape:
+                raise AssertionError(
+                    f"经过 Compare 的 {label} 链路尺寸 {image.shape} 与基线 {baseline.shape} 不一致"
+                )
+            max_diff = int(np.abs(image - baseline).max())
+            if max_diff != 0:
+                raise AssertionError(f"经过 Compare 的 {label} 链路与基线像素最大差异 {max_diff}")
+            details.append(f"{label}={filename}")
+        if tile_totals["batch"] != tile_totals["list"]:
+            raise AssertionError(
+                f"Compare 两侧 A 帧数 Batch/List 不一致：{tile_totals}"
+            )
+        return f"{' '.join(details)} tiles={tile_totals['batch']}"
+
+    check("Compare 接入 Batch / List 链路后透传并继续接 Merge（与基线一致）", run_compare_passthrough)
 
     def run_overlap_pair():
         image, name_batch, name_list = _run_pair(
