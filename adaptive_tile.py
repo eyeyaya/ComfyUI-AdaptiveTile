@@ -447,6 +447,11 @@ def _describe(params, coords, batch_size):
         notes.append("处理块远大于真实块，内容可能插值失真")
     if params.get("target_tile", 0) > 0:
         notes.append(f"送模型块尺寸已按 target_tile={params['target_tile']} 缩放（配合放大模型）")
+        if params["tile_width"] != params["tile_height"]:
+            notes.append(
+                f"实际块 {params['tile_width']}x{params['tile_height']} 非正方形，"
+                f"送入模型前会被拉伸为 {params['target_tile']}x{params['target_tile']}（可能影响纹理/形状）"
+            )
     if max(actual_cols, actual_rows) > 2 * max(1, min(actual_cols, actual_rows)):
         notes.append(
             f"宽高比极端，实际网格 {actual_cols}x{actual_rows} 偏离规划，"
@@ -694,6 +699,11 @@ class AdaptiveTileSplitList(AdaptiveTileSplit):
 
 OUTPUT_SCALES = ["split", "auto"]
 
+# auto 模式下横纵放大比例允许的误差，以送模型块（proc）上的像素计：
+# 模型输出尺寸取整可能造成 1–2 像素差异；超过该值说明模型改变了块宽高比，
+# 继续拼接会得到被非等比拉伸的输出，应明确报错而不是静默执行。
+SCALE_ASPECT_TOLERANCE_PX = 2.0
+
 
 def _resolve_output_scale(output_scale, proc_w, proc_h, in_h, in_w):
     """把 merge 的 output_scale 解析为 (scale_x, scale_y)。
@@ -712,6 +722,13 @@ def _resolve_output_scale(output_scale, proc_w, proc_h, in_h, in_w):
     if output_scale == "auto":
         sx = float(in_w) / float(proc_w)
         sy = float(in_h) / float(proc_h)
+        if abs(sx - sy) * max(proc_w, proc_h) > SCALE_ASPECT_TOLERANCE_PX:
+            raise ValueError(
+                f"output_scale='auto' 推导出的横纵放大比例不一致："
+                f"横向 {sx:.4g}x、纵向 {sy:.4g}x（输入块 {in_w}x{in_h}，送模型块 {proc_w}x{proc_h}）。"
+                "说明模型改变了块宽高比，继续拼接会得到非等比拉伸的图像。"
+                "请检查放大模型是否保持宽高比，或关闭 target_tile 后重试。"
+            )
         return sx, sy
     raise ValueError(
         f"output_scale 必须是 {OUTPUT_SCALES} 之一，收到 {output_scale!r}。"

@@ -8,11 +8,19 @@
 
 [![ComfyUI Registry](https://img.shields.io/badge/Registry-eyeya--adaptive--tile-2f6fed)](https://registry.comfy.org/nodes/eyeya-adaptive-tile)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-1.3.0-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
+[![Version](https://img.shields.io/badge/Version-1.3.1-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
 
 ## 更新日志
 
-### v1.3.0（当前版本）
+### v1.3.1（当前版本）
+
+配合放大模型的校验与提示增强：
+
+- **倍率一致性校验**：`output_scale=auto` 要求横纵放大比例一致（允许模型输出取整造成的 2 像素以内误差）；若模型改变了块宽高比，会明确报错，避免静默拼接出非等比拉伸的图像。拼图与分块颜色匹配节点共用该逻辑。
+- **非正方形块提示**：设置 `target_tile` 且实际块非正方形时，split 的 `info` 会提示块被拉伸为 `target_tile × target_tile`（可能影响纹理 / 形状），需结合实际图像验证。
+- **测试**：新增非等比倍率报错、像素取整容差、非正方形 + `target_tile` 的 auto 回归测试，全量 114 项。
+
+### v1.3.0
 
 配合放大模型保留分辨率（贯穿分块 / 拼图 / 颜色匹配三类节点）：
 
@@ -324,8 +332,8 @@ proc        = max(align, min_tile_size, round(tile / align) * align)
 
 当分块送入**放大模型**（而非图生图采样器）时，模型会把每块放大到更高的分辨率。默认的 `output_scale=split` 会在合并时把块缩回原始分块尺寸，从而丢失放大后的分辨率。正确做法：
 
-1. **split 端**：若放大模型要求固定输入分辨率，设 `target_tile` 为模型要求的边长（如 ImageSR2 常用 768、VOSR2 常用 1024），让每块先缩放到该尺寸再送模型；不要求固定尺寸则保持 0。
-2. **merge 端**：把 `output_scale` 设为 `auto`（推荐），合并节点会以「送模型的块尺寸」为基准推导放大比例，输出放大模型的真实分辨率。
+1. **split 端**：若放大模型要求固定输入分辨率，设 `target_tile` 为模型要求的边长（如 ImageSR2 常用 768、VOSR2 常用 1024），让每块先缩放到该尺寸再送模型；不要求固定尺寸则保持 0。注意：实际块不是正方形时会被拉伸为 `target_tile × target_tile` 的正方形送入模型，`info` 输出会给出提示；merge 端 `output_scale=auto` 拼回时会恢复原宽高比，但拉伸对纹理 / 物体形状的影响需自行用实际图像验证。
+2. **merge 端**：把 `output_scale` 设为 `auto`（推荐），合并节点会以「送模型的块尺寸」为基准推导放大比例，输出放大模型的真实分辨率。`auto` 要求横纵放大比例一致（允许模型输出取整造成的 2 像素以内误差）；若模型把块输出成不同宽高比，会明确报错而不是静默拼接出被拉伸的图。
 3. **颜色匹配端（可选）**：若在放大模型之后还要做分块颜色匹配（消除块间色差），把颜色匹配节点的 `output_scale` 也设为 `auto`，它会保留放大后的块尺寸并据此裁切参考图，避免「缩回原始尺寸再放大」的插值损失。
 
 `auto` 的推导基准是 `proc` 尺寸（真正送模型的块尺寸，含 `target_tile` 与 `align` 缩放），因此「先按 `target_tile=768` 缩到 768 送模型、模型再 2× 放大到 1536」时，`auto` 正确得到 2×，而非用真实块尺寸除出来的错误比例。

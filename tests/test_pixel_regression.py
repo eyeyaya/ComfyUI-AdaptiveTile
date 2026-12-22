@@ -394,6 +394,43 @@ class TestPixelRegression(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "output_scale"):
             _merge(tiles, tile_info, "sine", 1.0, "2x2")
 
+    def test_merge_output_scale_auto_rejects_nonuniform_scale(self):
+        """auto：模型把横纵放大成不同倍率（改变宽高比）时应明确报错。"""
+        image = _gradient(160, 160)
+        tiles, tile_info, _, _ = _split(image)
+        nonuniform = at._scale_image(
+            tiles, tiles.shape[2] * 2, int(tiles.shape[1] * 1.5), "bilinear"
+        )
+        with self.assertRaisesRegex(ValueError, "横纵放大比例不一致"):
+            _merge(nonuniform, tile_info, "sine", 1.0, "auto")
+
+    def test_merge_output_scale_auto_tolerates_pixel_rounding(self):
+        """auto：模型输出尺寸取整造成 1 像素差异（在容差内）时仍正常拼接。"""
+        image = _gradient(160, 160)
+        tiles, tile_info, _, _ = _split(image)
+        upscaled = at._scale_image(tiles, tiles.shape[2] * 2, tiles.shape[1] * 2, "bilinear")
+        rounded = upscaled[:, :-1, :, :]  # 高度少 1 像素，模拟输出取整
+        merged, info = _merge(rounded, tile_info, "sine", 1.0, "auto")
+        # 高度按实际推导比例 (2*tile_h-1)/tile_h 取整：160 * 115/58 ≈ 317
+        self.assertEqual(tuple(merged.shape), (1, 317, 320, 3))
+        self.assertIn("保留放大模型分辨率", info)
+
+    def test_merge_output_scale_auto_non_square_target_tile(self):
+        """target_tile 把非正方形块拉伸为正方形送模型后，auto 仍按 2x 还原几何。"""
+        image = _gradient(800, 600)
+        tiles, tile_info, text, _ = _split(
+            image, base_tile=512, base_overlap=64, max_tiles=2,
+            align=1, min_tile_size=0, target_tile=768,
+        )
+        self.assertEqual(tile_info["proc_width"], 768)
+        self.assertEqual(tile_info["proc_height"], 768)
+        self.assertNotEqual(tile_info["tile_width"], tile_info["tile_height"])
+        self.assertIn("拉伸", text)
+        upscaled = at._scale_image(tiles, tiles.shape[2] * 2, tiles.shape[1] * 2, "bilinear")
+        merged, info = _merge(upscaled, tile_info, "sine", 1.0, "auto")
+        self.assertEqual(tuple(merged.shape), (1, 1200, 1600, 3))
+        self.assertIn("2x2", info)
+
     # ---------- 输入校验 ----------
 
     def test_non_floating_image_is_rejected(self):
