@@ -108,8 +108,8 @@ def _split_list(image, **overrides):
     return at.AdaptiveTileSplitList().split_list(image, **_params(**overrides))
 
 
-def _merge(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
-    return at.AdaptiveTileMerge().merge(tiles, tile_info, blend_mode, feather_strength)
+def _merge(tiles, tile_info, blend_mode="sine", feather_strength=1.0, output_scale="split"):
+    return at.AdaptiveTileMerge().merge(tiles, tile_info, blend_mode, feather_strength, output_scale)
 
 
 def _merge_list(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
@@ -329,6 +329,70 @@ class TestPixelRegression(unittest.TestCase):
         tiles, tile_info, _, _ = _split(image)
         with self.assertRaisesRegex(ValueError, "块数量不匹配"):
             _merge(tiles[:-1], tile_info, "sine", 1.0)
+
+    # ---------- output_scale：保留放大模型分辨率 ----------
+
+    def test_merge_output_scale_split_is_default_backcompat(self):
+        """默认 output_scale='split' 行为与历史版本一致：块缩放回 tile 尺寸。"""
+        image = _gradient(160, 160)
+        tiles, tile_info, _, _ = _split(image, align=16)
+        upscaled = at._scale_image(tiles, tiles.shape[2] * 2, tiles.shape[1] * 2, "bilinear")
+        merged, info = _merge(upscaled, tile_info, "sine", 1.0)
+        self.assertEqual(tuple(merged.shape), tuple(image.shape))
+        self.assertIn("已缩放回", info)
+
+    def test_merge_output_scale_auto_preserves_model_upscale(self):
+        """auto：块被放大模型 2x 放大后，合并输出 2x 分辨率而非缩回原尺寸。"""
+        image = _gradient(256, 256)
+        tiles, tile_info, _, _ = _split(image, base_tile=128, base_overlap=16,
+                                        max_tiles=3, align=1, min_tile_size=0)
+        upscaled = at._scale_image(tiles, tiles.shape[2] * 2, tiles.shape[1] * 2, "bilinear")
+        merged, info = _merge(upscaled, tile_info, "sine", 1.0, "auto")
+        self.assertEqual(tuple(merged.shape), (1, 512, 512, 3))
+        self.assertIn("保留放大模型分辨率", info)
+
+    def test_merge_output_scale_auto_with_target_tile(self):
+        """auto 应以「送模型的块尺寸 proc」为基准推导比例，而非真实块 tile。
+
+        场景：split 时 target_tile=768 把块缩到 768 送模型，模型再 2x 放大到
+        1536。真实块 tile=425，若用 in_w/tile_w 会得到 3.6x（错），
+        用 in_w/proc_w=1536/768 得到 2x（对）。
+        """
+        image = _gradient(800, 800)
+        tiles, tile_info, _, _ = _split(image, base_tile=512, base_overlap=64,
+                                        max_tiles=2, align=1, min_tile_size=0,
+                                        target_tile=768)
+        self.assertEqual(tile_info["proc_width"], 768)
+        upscaled = at._scale_image(tiles, tiles.shape[2] * 2, tiles.shape[1] * 2, "bilinear")
+        merged, info = _merge(upscaled, tile_info, "sine", 1.0, "auto")
+        self.assertEqual(tuple(merged.shape), (1, 1600, 1600, 3))
+        self.assertIn("2x2", info)
+
+    def test_merge_output_scale_batch_and_list_equivalent(self):
+        """放大模式下 batch 与 list 两条链路输出逐元素一致。"""
+        image = _gradient(256, 256)
+        tiles_b, info_b, _, _ = _split(image, base_tile=128, base_overlap=16,
+                                       max_tiles=3, align=1, min_tile_size=0)
+        tiles_l, info_l, _, _ = _split_list(image, base_tile=128, base_overlap=16,
+                                            max_tiles=3, align=1, min_tile_size=0)
+        up_b = at._scale_image(tiles_b, tiles_b.shape[2] * 2, tiles_b.shape[1] * 2, "bilinear")
+        up_l = [at._scale_image(t, t.shape[2] * 2, t.shape[1] * 2, "bilinear") for t in tiles_l]
+        merged_b, info_b2 = _merge(up_b, info_b, "sine", 1.0, "auto")
+        merged_l, info_l2 = at.AdaptiveTileMergeList().merge_list(
+            up_l, [info_l], ["sine"], [1.0], ["auto"]
+        )
+        self.assertEqual(tuple(merged_b.shape), tuple(merged_l.shape))
+        self.assertTrue(torch.allclose(merged_b, merged_l, atol=1e-6, rtol=0))
+
+    def test_merge_output_scale_invalid_rejected(self):
+        image = _gradient(128, 96)
+        tiles, tile_info, _, _ = _split(image)
+        with self.assertRaisesRegex(ValueError, "output_scale"):
+            _merge(tiles, tile_info, "sine", 1.0, "bogus")
+        with self.assertRaisesRegex(ValueError, "output_scale"):
+            _merge(tiles, tile_info, "sine", 1.0, "2")
+        with self.assertRaisesRegex(ValueError, "output_scale"):
+            _merge(tiles, tile_info, "sine", 1.0, "2x2")
 
     # ---------- 输入校验 ----------
 

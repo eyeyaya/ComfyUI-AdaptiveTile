@@ -8,11 +8,19 @@
 
 [![ComfyUI Registry](https://img.shields.io/badge/Registry-eyeya--adaptive--tile-2f6fed)](https://registry.comfy.org/nodes/eyeya-adaptive-tile)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-1.2.1-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
+[![Version](https://img.shields.io/badge/Version-1.3.0-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
 
 ## 更新日志
 
-### v1.2.1（当前版本）
+### v1.3.0（当前版本）
+
+配合放大模型保留分辨率（贯穿分块 / 拼图 / 颜色匹配三类节点）：
+
+- **新增 `target_tile` 参数**：切图节点（`AdaptiveTileSplit` / `AdaptiveTileSplitList`）在送入模型前可把每块缩放到指定边长，配合放大模型推理。
+- **新增 `output_scale` 参数**：拼图节点（`AdaptiveTileMerge` / `AdaptiveTileMergeList`）与分块颜色匹配节点（`AdaptiveTileColorMatch` / `AdaptiveTileColorMatchList`）新增下拉选项 `split`（默认，保持原行为，输出原始分块尺寸）与 `auto`（推荐，按模型链实际放大比例自动还原，保留放大模型后的分辨率）。
+- **颜色匹配适配**：颜色匹配输出尺寸恒等于输入块实际尺寸，`output_scale` 只影响参考图缩放与裁切坐标，配合放大模型后也能正确做颜色匹配。
+
+### v1.2.1
 
 修复、内存优化与校验增强（不改变节点接口与工作流兼容性）：
 
@@ -118,7 +126,7 @@ List 链路同理：`AdaptiveTileSplitList → 采样链 → AdaptiveTileColorMa
 **输入 / 输出**
 
 - 输入：`tiles`（来自采样链的 IMAGE）、`tile_info`（来自同一次 split）、`reference`（可选 IMAGE，可直接接 split 的 `scaled_image` 或原图）。
-- 参数：`method`（`auto` / `reference` / `overlap`，默认 `auto`）、`strength`（0–1，默认 1.0，0 即关闭）。
+- 参数：`method`（`auto` / `reference` / `overlap`，默认 `auto`）、`strength`（0–1，默认 1.0，0 即关闭）、`output_scale`（`split` / `auto`，默认 `split`）。
 - 输出：`tiles`（与输入同结构、同数量的块）与 `info`（方法、增益 / 偏置范围、是否跳过等摘要）。
 - 不改变块的数量、尺寸与顺序；模型链改变了块分辨率也会按实际尺寸处理，再交给拼图节点还原。
 
@@ -133,6 +141,7 @@ List 链路同理：`AdaptiveTileSplitList → 采样链 → AdaptiveTileColorMa
 - 保护范围：增益限制在 `1/1.6–1.6`；纯色块只调偏置不加增益；`overlap` 单块或无有效重叠时原样输出并在 `info` 说明；校正后数值截断到 `[0,1]`（发生截断时 `info` 会提示）。
 - `strength` 线性混合：`0` 原样输出，`0.5` 取一半校正量，可通过 `info` 里的增益 / 偏置范围判断是否需要调低。
 - 参考图 batch 为 1 时自动广播到所有 batch；batch 不一致（既不是 1 也不等于分块 batch）时按序号循环取参考帧并在 `info` 说明。
+- `output_scale`：配合放大模型时设为 `auto`，颜色匹配会保留放大模型放大后的块尺寸（并据此放大参考图裁切坐标）；默认 `split` 按原始分块坐标 / 分辨率裁切参考图。颜色匹配始终「输出尺寸 = 输入块尺寸」，不做缩放归位，归位交给拼图节点。
 
 ## 图像颜色匹配（AdaptiveTileImageColorMatch）
 
@@ -299,6 +308,7 @@ proc        = max(align, min_tile_size, round(tile / align) * align)
 
 | 参数 | 默认值（范围） | 说明 |
 |---|---|---|
+| `target_tile` | 0（0–8192） | 0=不缩放；>0 时把每块缩放到该边长再送模型（配合 Kandinsky ImageSR2 / VOSR2 等要求固定输入分辨率的放大模型） |
 | `target_megapixels` | 0.0（0–256） | 0=不缩放；>0 时按 `mp × 1024 × 1024` 缩放控制图（对应原工作流 ResizeImageMaskNode）。缩放后的整图从 `scaled_image` 输出 |
 | `upscale_method` | lanczos | `nearest-exact / bilinear / area / bicubic / lanczos` |
 
@@ -308,6 +318,17 @@ proc        = max(align, min_tile_size, round(tile / align) * align)
 |---|---|---|
 | `blend_mode` | sine | `sine`（正弦羽化）或 `none`（直接平均） |
 | `feather_strength` | 1.0（0–1） | 羽化强度插值。1=完整正弦权重，0=平坦平均（等效 none） |
+| `output_scale` | split | `split`=输出原始分块分辨率；`auto`=从块实际尺寸自动推导放大比例，保留放大模型输出分辨率 |
+
+### 配合放大模型（Kandinsky ImageSR2 / VOSR2 等）
+
+当分块送入**放大模型**（而非图生图采样器）时，模型会把每块放大到更高的分辨率。默认的 `output_scale=split` 会在合并时把块缩回原始分块尺寸，从而丢失放大后的分辨率。正确做法：
+
+1. **split 端**：若放大模型要求固定输入分辨率，设 `target_tile` 为模型要求的边长（如 ImageSR2 常用 768、VOSR2 常用 1024），让每块先缩放到该尺寸再送模型；不要求固定尺寸则保持 0。
+2. **merge 端**：把 `output_scale` 设为 `auto`（推荐），合并节点会以「送模型的块尺寸」为基准推导放大比例，输出放大模型的真实分辨率。
+3. **颜色匹配端（可选）**：若在放大模型之后还要做分块颜色匹配（消除块间色差），把颜色匹配节点的 `output_scale` 也设为 `auto`，它会保留放大后的块尺寸并据此裁切参考图，避免「缩回原始尺寸再放大」的插值损失。
+
+`auto` 的推导基准是 `proc` 尺寸（真正送模型的块尺寸，含 `target_tile` 与 `align` 缩放），因此「先按 `target_tile=768` 缩到 768 送模型、模型再 2× 放大到 1536」时，`auto` 正确得到 2×，而非用真实块尺寸除出来的错误比例。
 
 拼接在 FP32 精度下生成 sine 权重并累加画布，最后再转回输入 dtype（FP16 / BF16 输入也会得到 FP32 的融合结果再转回，避免低精度累加误差与角落权重下溢）；多个 batch 帧逐帧独立写入画布，互不影响。
 
@@ -333,7 +354,7 @@ proc        = max(align, min_tile_size, round(tile / align) * align)
 
 ### AdaptiveTileSplit
 
-输入：`image` + 7 个通用参数 + `target_megapixels` + `upscale_method`。
+输入：`image` + 7 个通用参数 + `target_tile` + `target_megapixels` + `upscale_method`。
 
 输出 4 个：
 
@@ -354,11 +375,13 @@ proc        = max(align, min_tile_size, round(tile / align) * align)
 
 ### AdaptiveTileMerge
 
-输入：`tiles`（接 `AdaptiveTileSplit`）、`tile_info`（同一次 split 的输出）、`blend_mode`、`feather_strength`。
+输入：`tiles`（接 `AdaptiveTileSplit`）、`tile_info`（同一次 split 的输出）、`blend_mode`、`feather_strength`、`output_scale`。
 
 输出：`image`（拼好的单张图）、`info`（摘要）。
 
 内部会校验块数量，不符时明确报错。块尺寸若被模型链改变（例如 Qwen Image 2.1 的 `TextEncodeQwenImage21` 会把参考图按 `resolution` 缩放，1728×1312 的块解码回来是 1184×896），会自动缩放回真实块尺寸再融合，并在 `info` 里说明。
+
+`output_scale` 用于配合放大模型保留输出分辨率（见上文「配合放大模型」一节）：默认 `split` 输出原始分块分辨率；`auto` 自动推导放大比例。配合 Kandinsky ImageSR2 / VOSR2 等放大模型时用 `auto`，避免合并时把块缩回原始尺寸丢失放大后的分辨率。
 
 sine 权重与画布 / 权重累加至少用 FP32（最后转回输入 dtype），避免 FP16 下四角权重下溢变黑和低精度累加误差；多 batch 时各帧独立写入各自槽位，不会串帧。
 

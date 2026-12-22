@@ -174,7 +174,7 @@ class TestAdaptiveTile(unittest.TestCase):
             )
         self.assertIs(result, sentinel)
         merge_mock.assert_called_once_with(
-            ["tile1", "tile2"], {"final_width": 1}, "none", 0.5
+            ["tile1", "tile2"], {"final_width": 1}, "none", 0.5, "split"
         )
 
     def test_merge_list_accepts_unwrapped_scalars(self):
@@ -189,7 +189,7 @@ class TestAdaptiveTile(unittest.TestCase):
                 feather_strength=1.0,
             )
         self.assertIs(result, sentinel)
-        merge_mock.assert_called_once_with([], {"final_width": 1}, "sine", 1.0)
+        merge_mock.assert_called_once_with([], {"final_width": 1}, "sine", 1.0, "split")
 
     def test_batch_and_list_merge_share_one_impl(self):
         """batch 版与 list 版委托同一实现，保证数值等价。"""

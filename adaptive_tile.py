@@ -48,8 +48,15 @@ def compute_tile_params(
     overlap_div_y=8,
     align=16,
     min_tile_size=64,
+    target_tile=0,
 ):
-    """根据目标图像尺寸计算分块网格参数。纯 Python，可单独复用。"""
+    """根据目标图像尺寸计算分块网格参数。纯 Python，可单独复用。
+
+    target_tile>0 时，切出的块会先缩放到 target_tile 尺寸再送模型（配合
+    Kandinsky ImageSR2 / VOSR2 等要求固定输入分辨率的放大模型）；此时
+    tile_info 记录 target_tile 作为「送模型的块尺寸」，merge 端据此与
+    output_scale 配合，保留放大模型的输出分辨率。
+    """
     width = max(1, int(width))
     height = max(1, int(height))
     base_tile = max(1, int(base_tile))
@@ -59,6 +66,7 @@ def compute_tile_params(
     overlap_div_y = max(2, int(overlap_div_y))
     align = max(1, int(align))
     min_tile_size = max(0, int(min_tile_size))
+    target_tile = max(0, int(target_tile))
 
     # 标准步长只用于估算网格数量；真正输出块大小会按图像尺寸反推。
     step = max(1, base_tile - base_overlap)
@@ -80,6 +88,11 @@ def compute_tile_params(
     # 真实切片 tile_width/tile_height 不变，merge 端仍会还原回去。
     proc_width = max(align, min_tile_size, int(round(tile_width / align)) * align)
     proc_height = max(align, min_tile_size, int(round(tile_height / align)) * align)
+    # target_tile 优先于 align/min_tile_size：当目标放大模型要求固定输入分辨率
+    # （如 ImageSR2 的 768、VOSR2 的 1024）时，把每块缩放到该尺寸送模型。
+    if target_tile > 0:
+        proc_width = target_tile
+        proc_height = target_tile
 
     return {
         "final_width": width,
@@ -98,6 +111,7 @@ def compute_tile_params(
         "tile_height": tile_height,
         "proc_width": proc_width,
         "proc_height": proc_height,
+        "target_tile": target_tile,
         # 仅用于信息展示；真正切块时 stride 由 get_grid_coords 用同一公式重算，
         # 且实际网格可能因边缘贴边回退而少于 cols*rows。
         # 0.25*tile 下限并非永不生效：overlap 横纵共用，当 cols != rows 时，
@@ -348,6 +362,7 @@ def validate_tile_info(tile_info):
     batch_size = _tile_info_int(tile_info, "batch_size", default=1, minimum=1)
     proc_w = _tile_info_int(tile_info, "proc_width", default=tile_w, minimum=1)
     proc_h = _tile_info_int(tile_info, "proc_height", default=tile_h, minimum=1)
+    target_tile = _tile_info_int(tile_info, "target_tile", default=0, minimum=0)
 
     method = tile_info.get("upscale_method", "lanczos")
     if method not in UPSCALE_METHODS:
@@ -400,6 +415,7 @@ def validate_tile_info(tile_info):
         "batch_size": batch_size,
         "proc_width": proc_w,
         "proc_height": proc_h,
+        "target_tile": target_tile,
         "upscale_method": method,
         "original_final_size": original,
         "target_megapixels": megapixels,
@@ -429,6 +445,8 @@ def _describe(params, coords, batch_size):
     if (params["proc_width"] > params["tile_width"] * 2
             or params["proc_height"] > params["tile_height"] * 2):
         notes.append("处理块远大于真实块，内容可能插值失真")
+    if params.get("target_tile", 0) > 0:
+        notes.append(f"送模型块尺寸已按 target_tile={params['target_tile']} 缩放（配合放大模型）")
     if max(actual_cols, actual_rows) > 2 * max(1, min(actual_cols, actual_rows)):
         notes.append(
             f"宽高比极端，实际网格 {actual_cols}x{actual_rows} 偏离规划，"
@@ -535,6 +553,8 @@ class AdaptiveTileSplit:
                                   "tooltip": "处理块边长对齐倍数，默认 16"}),
                 "min_tile_size": ("INT", {"default": 64, "min": 0, "max": 8192, "step": 1,
                                           "tooltip": "送模型的最小处理块边长，0 表示只按 align 对齐"}),
+                "target_tile": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 1,
+                                        "tooltip": "0=不缩放；>0 时把每块缩放到该边长再送模型（配合 Kandinsky ImageSR2/VOSR2 等要求固定输入分辨率的放大模型）"}),
                 "target_megapixels": (
                     "FLOAT",
                     {"default": 0.0, "min": 0.0, "max": 256.0, "step": 0.1,
@@ -552,7 +572,7 @@ class AdaptiveTileSplit:
     def _split_core(
         self, image, base_tile=1024, base_overlap=128, max_tiles=3,
         overlap_div_x=8, overlap_div_y=8, align=16, min_tile_size=64,
-        target_megapixels=0.0, upscale_method="lanczos", as_list=False,
+        target_tile=0, target_megapixels=0.0, upscale_method="lanczos", as_list=False,
     ):
         img = _as_image_tensor(image)
         batch, h, w, channels = img.shape
@@ -572,6 +592,7 @@ class AdaptiveTileSplit:
         params = compute_tile_params(
             w, h, base_tile, base_overlap,
             max_tiles, overlap_div_x, overlap_div_y, align, min_tile_size,
+            target_tile,
         )
         coords = get_grid_coords(
             w, h, params["tile_width"], params["tile_height"], params["overlap"],
@@ -625,12 +646,12 @@ class AdaptiveTileSplit:
     def split(
         self, image, base_tile=1024, base_overlap=128, max_tiles=3,
         overlap_div_x=8, overlap_div_y=8, align=16, min_tile_size=64,
-        target_megapixels=0.0, upscale_method="lanczos",
+        target_tile=0, target_megapixels=0.0, upscale_method="lanczos",
     ):
         return self._split_core(
             image, base_tile, base_overlap, max_tiles,
             overlap_div_x, overlap_div_y, align, min_tile_size,
-            target_megapixels, upscale_method, as_list=False,
+            target_tile, target_megapixels, upscale_method, as_list=False,
         )
 
 
@@ -662,24 +683,56 @@ class AdaptiveTileSplitList(AdaptiveTileSplit):
     def split_list(
         self, image, base_tile=1024, base_overlap=128, max_tiles=3,
         overlap_div_x=8, overlap_div_y=8, align=16, min_tile_size=64,
-        target_megapixels=0.0, upscale_method="lanczos",
+        target_tile=0, target_megapixels=0.0, upscale_method="lanczos",
     ):
         return self._split_core(
             image, base_tile, base_overlap, max_tiles,
             overlap_div_x, overlap_div_y, align, min_tile_size,
-            target_megapixels, upscale_method, as_list=True,
+            target_tile, target_megapixels, upscale_method, as_list=True,
         )
 
 
-def _merge_impl(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
+OUTPUT_SCALES = ["split", "auto"]
+
+
+def _resolve_output_scale(output_scale, proc_w, proc_h, in_h, in_w):
+    """把 merge 的 output_scale 解析为 (scale_x, scale_y)。
+
+    output_scale 只有两个固定取值：
+      - "split"（默认）：保持原分辨率，块缩放回真实块尺寸，输出 final_w x final_h；
+      - "auto"：从输入块实际尺寸推导统一放大比例，保留放大模型的输出分辨率。
+
+    返回 (sx, sy)。"split" 恒为 (1.0, 1.0)；"auto" 用 in_w/proc_w、in_h/proc_h
+    推导（proc 尺寸是真正送模型的块尺寸，含 target_tile 与 align 缩放），
+    因此「先按 target_tile 缩到 768 送模型、模型再 2x 放大到 1536」时，
+    auto 得到 1536/768=2 而非 1536/425≈3.6。非法取值抛 ValueError。
+    """
+    if output_scale is None or output_scale == "split":
+        return 1.0, 1.0
+    if output_scale == "auto":
+        sx = float(in_w) / float(proc_w)
+        sy = float(in_h) / float(proc_h)
+        return sx, sy
+    raise ValueError(
+        f"output_scale 必须是 {OUTPUT_SCALES} 之一，收到 {output_scale!r}。"
+    )
+
+
+def _merge_impl(tiles, tile_info, blend_mode="sine", feather_strength=1.0, output_scale="split"):
     """合并的核心实现，AdaptiveTileMerge 与 AdaptiveTileMergeList 共用。
 
     两个节点无论 batch 还是 list 输入，最终都走到这里，因此数值结果等价。
     tiles 可以是 [N,H,W,C] batch 张量，也可以是 N 个 [1,H,W,C] 的 list。
     List 输入按块视图直接累加进画布，不再先 torch.cat 成整批，省掉一整份
     分块 batch 的峰值显存；需要缩放时也逐块进行，画布外只多一块临时张量。
-    模型链可能改变块分辨率（如 Qwen Image 2.1 会把参考图缩到 resolution 附近），
-    此时这里会把块缩放回 tile_width x tile_height 再按真实 coords 拼接。
+
+    output_scale 控制输出分辨率（配合放大模型保留放大后的分辨率）：
+      - "split"（默认）：模型链若改变了块分辨率，把块缩放回 tile_w x tile_h，
+        按原始 coords 拼回 final_w x final_h（兼容 Qwen Image 2.1 等把参考图
+        归位的模型，行为与历史版本一致）。
+      - "auto"：根据输入块实际尺寸推导统一放大比例，重建放大后的 coords 与
+        画布，输出放大模型的真实输出分辨率（例如 Kandinsky ImageSR2 / VOSR2
+        把每块放大 2 倍时，合并输出也是 2 倍分辨率，不再丢失）。
     """
     meta = validate_tile_info(tile_info)
     if blend_mode not in BLEND_MODES:
@@ -723,12 +776,48 @@ def _merge_impl(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
             "AdaptiveTileMergeList（本节点会把 list 逐项调用，导致块数不符）。"
         )
 
-    # 模型链可能改变块的实际分辨率，例如 Qwen Image 2.1 的 TextEncodeQwenImage21 会把参考图
-    # 缩到 resolution≈1024 的尺寸（1728x1312 -> 1184x896），解码回来的块既不是真实块也不是
-    # 处理块。这里不再因尺寸不同而拒绝，统一缩放回真实块尺寸再拼接；只有块数量不符才视为
-    # 接线 / tile_info 错误（例如把 SplitList 的 list 接给了本节点）。
+    scale_x, scale_y = _resolve_output_scale(output_scale, proc_w, proc_h, in_h, in_w)
+    if not (math.isfinite(scale_x) and math.isfinite(scale_y)):
+        raise ValueError(
+            f"output_scale 推导出的放大比例必须是有限数，收到 ({scale_x}, {scale_y})。"
+        )
+    if scale_x <= 0 or scale_y <= 0:
+        raise ValueError(
+            f"output_scale 放大比例必须 > 0，收到 ({scale_x}, {scale_y})。"
+        )
+
+    # 放大模式：重建放大后的几何量。画布尺寸、坐标、overlap 都按比例放大，
+    # 使放大模型的输出分辨率完整保留。比例通常为整数（如 2 倍），但允许非整数
+    # （如模型把 736 缩到 1024），因此坐标取整并保证边界一致。
+    upscale_output = scale_x != 1.0 or scale_y != 1.0
+
+    if upscale_output:
+        out_w = max(1, int(round(final_w * scale_x)))
+        out_h = max(1, int(round(final_h * scale_y)))
+        # 放大后的 tile 尺寸（用于生成 sine mask 与防御性裁剪）
+        out_tile_w = max(1, int(round(tile_w * scale_x)))
+        out_tile_h = max(1, int(round(tile_h * scale_y)))
+        out_overlap = int(round(overlap * max(scale_x, scale_y)))
+        out_coords = [
+            (
+                int(round(x0 * scale_x)), int(round(y0 * scale_y)),
+                int(round(x1 * scale_x)), int(round(y1 * scale_y)),
+            )
+            for (x0, y0, x1, y1) in coords
+        ]
+        # 需要把块缩放到放大后的 tile 尺寸（而不是原 tile 尺寸）
+        target_tile_w, target_tile_h = out_tile_w, out_tile_h
+    else:
+        out_w, out_h = final_w, final_h
+        out_tile_w, out_tile_h = tile_w, tile_h
+        out_overlap = overlap
+        out_coords = coords
+        target_tile_w, target_tile_h = tile_w, tile_h
+
+    # 模型链可能改变块的实际分辨率。split 模式（默认）下统一缩放回真实块尺寸再拼接；
+    # 放大模式下缩放回「放大后的 tile 尺寸」以匹配放大后的坐标。
     resized_from = None
-    need_resize = in_h != tile_h or in_w != tile_w
+    need_resize = in_h != target_tile_h or in_w != target_tile_w
     if need_resize:
         resized_from = f"{in_h}x{in_w}"
 
@@ -737,15 +826,15 @@ def _merge_impl(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
     # 多块重叠时低精度累加也会累积误差。最后再转回输入 dtype。
     accum_dtype = torch.promote_types(dtype, torch.float32)
 
-    canvas = torch.zeros((batch_size, final_h, final_w, channels), device=device, dtype=accum_dtype)
-    weights = torch.zeros((batch_size, final_h, final_w, 1), device=device, dtype=accum_dtype)
+    canvas = torch.zeros((batch_size, out_h, out_w, channels), device=device, dtype=accum_dtype)
+    weights = torch.zeros((batch_size, out_h, out_w, 1), device=device, dtype=accum_dtype)
 
     # 与内置 ImageMergeTileList 一致：先按完整 tile 尺寸生成一个 sine mask，
     # 累加时再按区域裁剪。由于切块坐标是贴边回退的，每个区域都是完整 tile 尺寸，
     # 因此不会出现「只取到 mask 左上角、边缘无羽化」的问题。
-    if overlap > 0 and blend_mode == "sine":
-        y_w = torch.sin(math.pi * torch.linspace(0, 1, tile_h, device=device, dtype=accum_dtype))
-        x_w = torch.sin(math.pi * torch.linspace(0, 1, tile_w, device=device, dtype=accum_dtype))
+    if out_overlap > 0 and blend_mode == "sine":
+        y_w = torch.sin(math.pi * torch.linspace(0, 1, out_tile_h, device=device, dtype=accum_dtype))
+        x_w = torch.sin(math.pi * torch.linspace(0, 1, out_tile_w, device=device, dtype=accum_dtype))
         y_w = torch.clamp(y_w, min=1e-5)
         x_w = torch.clamp(x_w, min=1e-5)
         sine_mask = (y_w.unsqueeze(1) * x_w.unsqueeze(0)).unsqueeze(0).unsqueeze(-1)
@@ -753,21 +842,21 @@ def _merge_impl(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
             torch.ones_like(sine_mask), sine_mask, float(feather_strength)
         )
     else:
-        weight_mask = torch.ones((1, tile_h, tile_w, 1), device=device, dtype=accum_dtype)
+        weight_mask = torch.ones((1, out_tile_h, out_tile_w, 1), device=device, dtype=accum_dtype)
 
     index = 0
     for batch_index in range(batch_size):
         # 必须只写当前帧的槽位：tile_crop 的 batch 维是 1，若用 canvas[:, ...] +=
         # 会广播到全部 batch，多 batch 拼接时各帧会被混成同一份平均结果。
         slot = slice(batch_index, batch_index + 1)
-        for x0, y0, x1, y1 in coords:
+        for x0, y0, x1, y1 in out_coords:
             tile = frames[index]
             index += 1
             if need_resize:
-                tile = _scale_image(tile, tile_w, tile_h, method)
+                tile = _scale_image(tile, target_tile_w, target_tile_h, method)
 
             # 由 get_grid_coords 的证明，y1-y0/tile.shape[1] 与 x1-x0/tile.shape[2]
-            # 恒等于 tile_h/tile_w，这里的 min 仅为防御性写法。
+            # 恒等于 tile_h/tile_w（放大后为 out_tile_h/out_tile_w），这里的 min 仅为防御性写法。
             region_h = min(y1 - y0, tile.shape[1])
             region_w = min(x1 - x0, tile.shape[2])
             tile_crop = tile[:, :region_h, :region_w, :].to(accum_dtype)
@@ -780,24 +869,30 @@ def _merge_impl(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
     merged = (canvas / weights).to(dtype)
 
     extra = []
+    if upscale_output:
+        extra.append(
+            f"已按放大比例 {scale_x:.3g}x{scale_y:.3g} 输出 {out_w}x{out_h}，保留放大模型分辨率"
+        )
     if resized_from:
         origin_h, origin_w = (int(v) for v in resized_from.split("x"))
-        if (origin_h, origin_w) not in ((proc_h, proc_w), (tile_h, tile_w)):
+        if upscale_output:
+            extra.append(f"输入块 {resized_from} 已缩放回 {target_tile_h}x{target_tile_w}")
+        elif (origin_h, origin_w) not in ((proc_h, proc_w), (tile_h, tile_w)):
             extra.append(
                 f"输入块 {resized_from} 已缩放回 {tile_h}x{tile_w}（模型链改变了块分辨率）"
             )
         else:
             extra.append(f"输入块 {resized_from} 已缩放回 {tile_h}x{tile_w}")
     original = meta["original_final_size"]
-    if original is not None and original != (final_w, final_h):
+    if original is not None and original != (final_w, final_h) and not upscale_output:
         extra.append(f"如需还原缩放前尺寸，请在后续缩放到 {original[0]}x{original[1]}")
-    if overlap == 0:
+    if out_overlap == 0:
         extra.append("overlap=0，无羽化")
     if (proc_w > tile_w * 2 or proc_h > tile_h * 2):
         extra.append("处理块远大于真实块，内容可能插值失真")
     suffix = (" | " + "；".join(extra)) if extra else ""
     info = (
-        f"合并 {final_w}x{final_h} | 模式 {blend_mode} | "
+        f"合并 {out_w}x{out_h} | 模式 {blend_mode} | "
         f"羽化强度 {feather_strength:.2f} | 输入块 {expected}{suffix}"
     )
     return merged, info
@@ -808,6 +903,12 @@ class AdaptiveTileMerge:
 
     接收 AdaptiveTileSplit 输出的 batch 张量。输出单张拼合图（非 list），
     可直接接 PreviewImage / SaveImage。
+
+    output_scale：
+      - "split"（默认）：输出原始分块分辨率（final_w x final_h）。
+      - "auto"：从块实际尺寸自动推导放大比例，保留放大模型的输出分辨率。
+    配合 Kandinsky ImageSR2 / VOSR2 等放大模型时用 "auto"，
+    避免合并时把块缩回原始尺寸而丢失放大后的分辨率。
     """
 
     @classmethod
@@ -820,6 +921,7 @@ class AdaptiveTileMerge:
                 "feather_strength": (
                     "FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01},
                 ),
+                "output_scale": (OUTPUT_SCALES, {"default": "split"}),
             }
         }
 
@@ -828,8 +930,8 @@ class AdaptiveTileMerge:
     FUNCTION = "merge"
     CATEGORY = "Adaptive Tile"
 
-    def merge(self, tiles, tile_info, blend_mode="sine", feather_strength=1.0):
-        return _merge_impl(tiles, tile_info, blend_mode, feather_strength)
+    def merge(self, tiles, tile_info, blend_mode="sine", feather_strength=1.0, output_scale="split"):
+        return _merge_impl(tiles, tile_info, blend_mode, feather_strength, output_scale)
 
 
 class AdaptiveTileMergeList:
@@ -846,6 +948,9 @@ class AdaptiveTileMergeList:
     实际只切了 3x3=9 块 —— 数量与位置都会错位。本节点用 tile_info 里的
     真实 coords，不受影响。
 
+    output_scale 与 AdaptiveTileMerge 相同：配合放大模型时用 "auto"，
+    保留放大后的分辨率。
+
     本节点输出单张拼合图（非 list），可直接接 PreviewImage / SaveImage。
     """
 
@@ -859,6 +964,7 @@ class AdaptiveTileMergeList:
                 "feather_strength": (
                     "FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01},
                 ),
+                "output_scale": (OUTPUT_SCALES, {"default": "split"}),
             }
         }
 
@@ -871,7 +977,7 @@ class AdaptiveTileMergeList:
     # 包成单元素 list（取决于版本与输入来源：widget 直填或上游连线），
     # 因此下面统一做兼容解包。输出是单值，无需 OUTPUT_IS_LIST。
 
-    def merge_list(self, tiles, tile_info, blend_mode="sine", feather_strength=1.0):
+    def merge_list(self, tiles, tile_info, blend_mode="sine", feather_strength=1.0, output_scale="split"):
         # 兼容 scalar 输入被包成单元素 list 或原值直传两种不同的 ComfyUI 行为。
         if isinstance(tile_info, (list, tuple)):
             tile_info = tile_info[0] if tile_info else None
@@ -879,4 +985,6 @@ class AdaptiveTileMergeList:
             blend_mode = blend_mode[0] if blend_mode else "sine"
         if isinstance(feather_strength, (list, tuple)):
             feather_strength = feather_strength[0] if feather_strength else 1.0
-        return _merge_impl(tiles, tile_info, blend_mode, feather_strength)
+        if isinstance(output_scale, (list, tuple)):
+            output_scale = output_scale[0] if output_scale else "split"
+        return _merge_impl(tiles, tile_info, blend_mode, feather_strength, output_scale)

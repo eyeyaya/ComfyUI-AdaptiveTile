@@ -312,6 +312,57 @@ class TestTileColorMatch(unittest.TestCase):
             mae = (merged - self.base).abs().mean().item()
             self.assertLess(mae, baseline * 0.6, (method, mae, baseline, info))
 
+    def test_output_scale_auto_preserves_upscaled_tile_size(self):
+        """auto 模式：块被放大模型放大后，颜色匹配保持放大后的块尺寸并校正。"""
+        # 模拟放大模型 2x：把块放大到 2 倍，参考图也用 2 倍分辨率。
+        up = F.interpolate(
+            self.corrupt.movedim(-1, 1), scale_factor=2.0, mode="bilinear",
+            align_corners=False,
+        ).movedim(1, -1)
+        ref_up = F.interpolate(
+            self.base.movedim(-1, 1), scale_factor=2.0, mode="bilinear",
+            align_corners=False,
+        ).movedim(1, -1)
+        node = cm.AdaptiveTileColorMatch()
+        for method in ("reference", "overlap"):
+            corrected, info = node.match(
+                up, self.tile_info, method, 1.0,
+                ref_up if method == "reference" else None,
+                "auto",
+            )
+            # 输出块尺寸应保持放大后的实际尺寸，而非缩回 tile_w x tile_h。
+            self.assertEqual(tuple(corrected.shape), tuple(up.shape), method)
+            self.assertIn("保留放大模型块尺寸", info)
+            # reference 校正后每块应更接近参考图对应区域（用放大后的参考图裁切）。
+            if method == "reference":
+                ref_region = F.interpolate(
+                    ref_up.movedim(-1, 1), size=(up.shape[1], up.shape[2]),
+                    mode="bilinear", align_corners=False,
+                ).movedim(1, -1)
+                before = (up - ref_region).abs().mean().item()
+                after = (corrected - ref_region).abs().mean().item()
+                self.assertLess(after, before, (method, before, after))
+
+    def test_output_scale_auto_batch_list_equivalent(self):
+        """auto 模式下 batch 与 list 两条链路输出逐元素一致。"""
+        up = F.interpolate(
+            self.corrupt.movedim(-1, 1), scale_factor=2.0, mode="bilinear",
+            align_corners=False,
+        ).movedim(1, -1)
+        ref_up = F.interpolate(
+            self.base.movedim(-1, 1), scale_factor=2.0, mode="bilinear",
+            align_corners=False,
+        ).movedim(1, -1)
+        batch_out, batch_info = cm.AdaptiveTileColorMatch().match(
+            up, self.tile_info, "reference", 1.0, ref_up, "auto",
+        )
+        list_tiles = [up[i:i + 1] for i in range(up.shape[0])]
+        list_out, list_info = cm.AdaptiveTileColorMatchList().match_list(
+            list_tiles, [self.tile_info], ["reference"], [1.0], [ref_up], ["auto"],
+        )
+        self.assertEqual(batch_info, list_info)
+        self.assertTrue(torch.allclose(torch.cat(list_out, dim=0), batch_out))
+
     # ---------- List 版与 batch 版等价 ----------
 
     def test_list_node_matches_batch_node_and_feeds_merge_list(self):
@@ -416,7 +467,7 @@ class TestTileColorMatch(unittest.TestCase):
         self.assertEqual(batch.RETURN_NAMES, ("tiles", "info"))
         self.assertEqual(batch.FUNCTION, "match")
         inputs = batch.INPUT_TYPES()
-        self.assertEqual(set(inputs["required"]), {"tiles", "tile_info", "method", "strength"})
+        self.assertEqual(set(inputs["required"]), {"tiles", "tile_info", "method", "strength", "output_scale"})
         self.assertEqual(inputs["required"]["method"][0], ["auto", "reference", "overlap"])
         self.assertEqual(inputs["optional"]["reference"][0], "IMAGE")
         self.assertNotIn("INPUT_IS_LIST", vars(batch))
