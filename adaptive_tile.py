@@ -25,13 +25,26 @@ from comfy.utils import common_upscale
 
 try:  # 作为包模块（ComfyUI 加载）时
     from . import tile_geometry as _geometry
+    from .node_utils import (
+        unwrap_single_input as _unwrap_single_input,
+        validate_option as _validate_option,
+        validate_unit_interval as _validate_unit_interval,
+    )
 except ImportError:  # 独立脚本 / 单文件测试时
     import tile_geometry as _geometry
+    from node_utils import (
+        unwrap_single_input as _unwrap_single_input,
+        validate_option as _validate_option,
+        validate_unit_interval as _validate_unit_interval,
+    )
 
 MAX_RESOLUTION = 32768
 
 UPSCALE_METHODS = ["nearest-exact", "bilinear", "area", "bicubic", "lanczos"]
 BLEND_MODES = ["sine", "none"]
+
+# Split 名义 overlap 低于该值时提示羽化可能受限。
+OVERLAP_HINT_PX = 4
 
 # tile_info v2 的版本号、构造与校验统一由 tile_geometry 定义（纯几何白名单）。
 TILE_INFO_VERSION = _geometry.TILE_INFO_VERSION
@@ -253,6 +266,11 @@ def _describe(params, coords, batch_size):
     notes = []
     if params["overlap"] == 0:
         notes.append("overlap=0，羽化已禁用")
+    elif params["overlap"] < OVERLAP_HINT_PX:
+        notes.append(
+            f"重叠区域较窄（{params['overlap']}px），接缝羽化可能受限。"
+            "建议增大 base_overlap，或减小 overlap_div_x / overlap_div_y。"
+        )
     if max(actual_cols, actual_rows) > 2 * max(1, min(actual_cols, actual_rows)):
         notes.append(
             f"宽高比极端，实际网格 {actual_cols}x{actual_rows} 偏离规划，"
@@ -430,7 +448,7 @@ class AdaptiveTileSplitList(AdaptiveTileSplit):
     显存峰值只取决于单块大小；适合超大分辨率、显存紧张的场景。
     每个元素都是原图对应坐标的切片视图，不做任何缩放。
 
-    拼图请接 AdaptiveTileMergeList（与 Batch 版的 AdaptiveTileMerge 数值等价）。
+    拼图请接 AdaptiveTileMerge（统一入口，同时接收 Batch 与 List 输入，数值等价）。
 
     OUTPUT_IS_LIST 只有 tiles 为 True；tile_info / info 为 False，
     ComfyUI 会把单元素输出切片后传给下游，因此它们对下游仍是单个值。
@@ -456,52 +474,41 @@ class AdaptiveTileSplitList(AdaptiveTileSplit):
 OUTPUT_SCALES = _geometry.OUTPUT_SCALES
 
 
-def _mask_edge_flags(regions):
-    """根据 Region 几何计算每个 Region 四条边是否启用羽化。
+def _mask_edge_flags(tile_info, regions):
+    """根据网格邻接重叠量计算每个 Region 四条边是否启用羽化。
 
     regions[i]["neighbors"] 只表示「存在正面积重叠」；羽化还需要安全的重叠宽度：
-    实际重叠宽度（横向邻接）或高度（纵向邻接）< 2px 的边界会退化成首尾相接，
+    实际重叠宽度（水平边界）或高度（垂直边界）< 2px 的边界会退化成首尾相接，
     两端为 0 的正弦权重叠加后在该列/行可能得到 0 权重，因此这类边界不启用羽化
     （权重恒为 1），避免出现除零 / 黑边。
-    """
-    n = len(regions)
-    left_ov = [0] * n
-    right_ov = [0] * n
-    top_ov = [0] * n
-    bottom_ov = [0] * n
-    for i in range(n):
-        a = regions[i]
-        for j in range(i + 1, n):
-            b = regions[j]
-            ox0 = max(a["x0"], b["x0"])
-            oy0 = max(a["y0"], b["y0"])
-            ox1 = min(a["x1"], b["x1"])
-            oy1 = min(a["y1"], b["y1"])
-            if ox1 <= ox0 or oy1 <= oy0:
-                continue
-            overlap_w = ox1 - ox0
-            overlap_h = oy1 - oy0
-            if b["x0"] < a["x0"]:
-                left_ov[i] = max(left_ov[i], overlap_w)
-                right_ov[j] = max(right_ov[j], overlap_w)
-            if b["x1"] > a["x1"]:
-                right_ov[i] = max(right_ov[i], overlap_w)
-                left_ov[j] = max(left_ov[j], overlap_w)
-            if b["y0"] < a["y0"]:
-                top_ov[i] = max(top_ov[i], overlap_h)
-                bottom_ov[j] = max(bottom_ov[j], overlap_h)
-            if b["y1"] > a["y1"]:
-                bottom_ov[i] = max(bottom_ov[i], overlap_h)
-                top_ov[j] = max(top_ov[j], overlap_h)
 
+    重叠量统一来自 tile_geometry._grid_boundary_overlaps()（按 tile_info 的
+    行列网格邻接计算，水平只取 X 重叠、垂直只取 Y 重叠），与 actual_overlap_stats
+    共用同一数据源。
+    """
+    bounds = _geometry._grid_boundary_overlaps(tile_info, regions)
+    directional = bounds["directional"]
     flags = []
     for index, region in enumerate(regions):
         neighbors = region["neighbors"]
+        overlaps = directional[index]
         flags.append({
-            "left": bool(neighbors["left"]) and left_ov[index] >= 2,
-            "right": bool(neighbors["right"]) and right_ov[index] >= 2,
-            "top": bool(neighbors["top"]) and top_ov[index] >= 2,
-            "bottom": bool(neighbors["bottom"]) and bottom_ov[index] >= 2,
+            "left": (
+                bool(neighbors["left"])
+                and overlaps["left"] >= _geometry.MIN_FEATHER_OVERLAP_PX
+            ),
+            "right": (
+                bool(neighbors["right"])
+                and overlaps["right"] >= _geometry.MIN_FEATHER_OVERLAP_PX
+            ),
+            "top": (
+                bool(neighbors["top"])
+                and overlaps["top"] >= _geometry.MIN_FEATHER_OVERLAP_PX
+            ),
+            "bottom": (
+                bool(neighbors["bottom"])
+                and overlaps["bottom"] >= _geometry.MIN_FEATHER_OVERLAP_PX
+            ),
         })
     return flags
 
@@ -575,10 +582,12 @@ def _merge_impl(
     tiles, tile_info, blend_mode="sine", feather_strength=1.0,
     output_scale="split", resample_method="lanczos",
 ):
-    """合并的核心实现，AdaptiveTileMerge 与 AdaptiveTileMergeList 共用。
+    """合并的核心实现，AdaptiveTileMerge 统一入口直接调用。
 
-    两个节点无论 batch 还是 list 输入，最终都走到这里，因此数值结果等价。
-    tiles 可以是 [N,H,W,C] batch 张量，也可以是 N 个 [1,H,W,C] 的 list。
+    通过 ComfyUI 执行时，节点声明 INPUT_IS_LIST = True：Batch 链路的 tiles
+    是 `[batch_tensor]`，List 链路是 `[tile1, tile2, ...]`，两种形态在这里
+    经 _image_frames 统一为逐帧视图（Batch 输入按帧切片、List 输入按元素展开），
+    因此数值结果等价。直接 Python 调用时也兼容裸 `[N,H,W,C]` 张量或 list。
     List 输入按块视图直接累加进画布，不再先 torch.cat 成整批，省掉一整份
     分块 batch 的峰值显存；需要缩放时也逐块进行，画布外只多一块临时张量。
 
@@ -592,32 +601,12 @@ def _merge_impl(
         不羽化），FP32 累加后严格校验权重为正且有限。
     """
     meta = validate_tile_info(tile_info)
-    if blend_mode not in BLEND_MODES:
-        raise ValueError(
-            f"blend_mode 必须是 {BLEND_MODES} 之一，收到 {blend_mode!r}。"
-        )
-    if resample_method not in UPSCALE_METHODS:
-        raise ValueError(
-            f"resample_method 必须是 {UPSCALE_METHODS} 之一，收到 {resample_method!r}。"
-        )
-    if isinstance(feather_strength, bool):
-        raise ValueError(f"feather_strength 必须是 0–1 之间的数字，收到 {feather_strength!r}。")
-    try:
-        feather_strength = float(feather_strength)
-    except (TypeError, ValueError):
-        raise ValueError(
-            f"feather_strength 必须是 0–1 之间的数字，收到 {feather_strength!r}。"
-        ) from None
-    if not (0.0 <= feather_strength <= 1.0):
-        raise ValueError(
-            f"feather_strength 必须在 0–1 之间，收到 {feather_strength!r}。"
-        )
+    _validate_option(blend_mode, BLEND_MODES, "blend_mode")
+    _validate_option(resample_method, UPSCALE_METHODS, "resample_method")
+    feather_strength = _validate_unit_interval(feather_strength, "feather_strength")
     if output_scale is None:
         output_scale = "split"
-    if output_scale not in OUTPUT_SCALES:
-        raise ValueError(
-            f"output_scale 必须是 {OUTPUT_SCALES} 之一，收到 {output_scale!r}。"
-        )
+    _validate_option(output_scale, OUTPUT_SCALES, "output_scale")
 
     frames, input_shape, device, dtype = _image_frames(tiles)
     count, in_h, in_w, channels = input_shape
@@ -633,9 +622,8 @@ def _merge_impl(
         raise ValueError(
             f"块数量不匹配：收到 {count} 块，但 split 时记录了 "
             f"{expected} 块（原 batch {batch_size} × 位置数 {len(coords)}）。"
-            "请确认采样没有改变 batch 大小，且 tile_info 来自同一次 split。"
-            "如果你用的是 AdaptiveTileSplitList 的 List 输出，请改接 "
-            "AdaptiveTileMergeList（本节点会把 list 逐项调用，导致块数不符）。"
+            "请确认模型链没有改变 batch 大小或丢弃 / 合并块，且 tile_info "
+            "来自同一次 split。"
         )
 
     geometry = _geometry.resolve_output_geometry(meta, in_h, in_w, output_scale)
@@ -654,7 +642,8 @@ def _merge_impl(
         (batch_size, out_h, out_w, 1), device=device, dtype=accum_dtype
     )
 
-    edge_flags = _mask_edge_flags(regions)
+    edge_flags = _mask_edge_flags(meta, regions)
+    overlap_stats = _geometry.actual_overlap_stats(meta, regions)
     mask_cache = {}
     resized_any = any(
         in_h != region["h"] or in_w != region["w"] for region in regions
@@ -738,8 +727,10 @@ def _merge_impl(
             )
     if overlap == 0:
         extra.append("overlap=0，无羽化")
-    elif not geometry["has_actual_overlap"]:
-        extra.append("映射后无实际重叠，未启用羽化")
+    elif not overlap_stats["has_actual_overlap"]:
+        extra.append("映射后无实际重叠，接缝羽化未生效")
+    elif overlap_stats["has_thin_overlap"]:
+        extra.append("映射后实际重叠不足 2px，接缝羽化已退化为均值融合")
     suffix = (" | " + "；".join(extra)) if extra else ""
     info = (
         f"合并 {out_w}x{out_h} | 模式 {blend_mode} | "
@@ -751,7 +742,11 @@ def _merge_impl(
 class AdaptiveTileMerge:
     """按 tile_info 还原图像，融合方式与原版 ImageMergeTileList 一致。
 
-    接收 AdaptiveTileSplit 输出的 batch 张量。输出单张拼合图（非 list），
+    统一入口：声明 INPUT_IS_LIST = True，同时接收两种 tiles 形态：
+      - Batch 链路（AdaptiveTileSplit / ColorMatch 输出）：[batch_tensor]
+      - List 链路（AdaptiveTileSplitList / ColorMatchList 输出）：[tile1, tile2, ...]
+    tile_info 等单值参数在 INPUT_IS_LIST 下会被包成单元素 list，入口处严格
+    解包；tiles 保留完整 list 交给 _merge_impl。输出始终是单张拼合图（非 list），
     可直接接 PreviewImage / SaveImage。
 
     output_scale：
@@ -785,77 +780,23 @@ class AdaptiveTileMerge:
     RETURN_NAMES = ("image", "info")
     FUNCTION = "merge"
     CATEGORY = "Adaptive Tile"
+    INPUT_IS_LIST = True
 
     def merge(
         self, tiles, tile_info, blend_mode="sine", feather_strength=1.0,
         output_scale="split", resample_method="lanczos",
     ):
-        return _merge_impl(
-            tiles, tile_info, blend_mode, feather_strength,
-            output_scale, resample_method,
+        # 单值参数统一严格解包（ComfyUI 会把 widget 包成 [value]）；tiles 保留 list，
+        # 由 _image_frames 区分 [batch_tensor] 与 [tile1, tile2, ...]。
+        tile_info = _unwrap_single_input(tile_info, "tile_info")
+        blend_mode = _unwrap_single_input(blend_mode, "blend_mode", "sine")
+        feather_strength = _unwrap_single_input(
+            feather_strength, "feather_strength", 1.0
         )
-
-
-class AdaptiveTileMergeList:
-    """AdaptiveTileSplitList 的配套拼图节点。
-
-    与 AdaptiveTileMerge 的关键区别：本节点声明 INPUT_IS_LIST = True，
-    因此 ComfyUI 会把整批 tiles 一次性传入，而不是逐项调用；合并时直接
-    使用 tile_info 里记录的真实 coords、tile_width / tile_height 与
-    source_width / source_height，不依赖采样后第一块的尺寸反推网格。
-
-    不要接原生 ImageMergeTileList：它从采样后第一块的实际尺寸反推坐标，
-    模型链改变块分辨率或网格存在贴边回退时会得到错误的坐标位。
-    本节点直接使用 tile_info 里的真实 coords，不受影响。
-
-    output_scale / resample_method 与 AdaptiveTileMerge 相同。
-
-    本节点输出单张拼合图（非 list），可直接接 PreviewImage / SaveImage。
-    """
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "tiles": ("IMAGE",),
-                "tile_info": ("TILE_INFO",),
-                "blend_mode": (BLEND_MODES, {"default": "sine"}),
-                "feather_strength": (
-                    "FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01},
-                ),
-                "output_scale": (OUTPUT_SCALES, {"default": "split"}),
-                "resample_method": (
-                    UPSCALE_METHODS,
-                    {"default": "lanczos",
-                     "tooltip": "块尺寸与 Region 不一致时的重采样方法，默认 lanczos"},
-                ),
-            }
-        }
-
-    RETURN_TYPES = ("IMAGE", "STRING")
-    RETURN_NAMES = ("image", "info")
-    FUNCTION = "merge_list"
-    CATEGORY = "Adaptive Tile"
-    INPUT_IS_LIST = True
-    # tiles 输入是整批 list；scalar 输入在 INPUT_IS_LIST 下可能被 ComfyUI
-    # 包成单元素 list（取决于版本与输入来源：widget 直填或上游连线），
-    # 因此下面统一做兼容解包。输出是单值，无需 OUTPUT_IS_LIST。
-
-    def merge_list(
-        self, tiles, tile_info, blend_mode="sine", feather_strength=1.0,
-        output_scale="split", resample_method="lanczos",
-    ):
-        # 兼容 scalar 输入被包成单元素 list 或原值直传两种不同的 ComfyUI 行为。
-        if isinstance(tile_info, (list, tuple)):
-            tile_info = tile_info[0] if tile_info else None
-        if isinstance(blend_mode, (list, tuple)):
-            blend_mode = blend_mode[0] if blend_mode else "sine"
-        if isinstance(feather_strength, (list, tuple)):
-            feather_strength = feather_strength[0] if feather_strength else 1.0
-        if isinstance(output_scale, (list, tuple)):
-            output_scale = output_scale[0] if output_scale else "split"
-        if isinstance(resample_method, (list, tuple)):
-            resample_method = resample_method[0] if resample_method else "lanczos"
+        output_scale = _unwrap_single_input(output_scale, "output_scale", "split")
+        resample_method = _unwrap_single_input(
+            resample_method, "resample_method", "lanczos"
+        )
         return _merge_impl(
             tiles, tile_info, blend_mode, feather_strength,
             output_scale, resample_method,

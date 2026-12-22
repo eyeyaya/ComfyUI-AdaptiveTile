@@ -474,5 +474,106 @@ class TestResolveOutputGeometry(unittest.TestCase):
             self.assertEqual(region["h"], rect[3] - rect[1])
 
 
+class TestActualOverlapStats(unittest.TestCase):
+    def test_sample_grid_overlaps_use_grid_adjacency(self):
+        info = _sample_info()
+        geom = tg.resolve_output_geometry(info, 740, 740, "split")
+        stats = tg.actual_overlap_stats(info, geom["regions"])
+        self.assertTrue(stats["has_actual_overlap"])
+        self.assertFalse(stats["has_zero_overlap_boundary"])
+        self.assertFalse(stats["has_thin_overlap"])
+        expected_h = [
+            (0, 1, 85), (1, 2, 87),
+            (3, 4, 85), (4, 5, 87),
+            (6, 7, 85), (7, 8, 87),
+        ]
+        # 垂直邻接按列遍历（每列自上而下）
+        expected_v = [
+            (0, 3, 85), (3, 6, 87),
+            (1, 4, 85), (4, 7, 87),
+            (2, 5, 85), (5, 8, 87),
+        ]
+        self.assertEqual(stats["horizontal_overlaps"], expected_h)
+        self.assertEqual(stats["vertical_overlaps"], expected_v)
+
+        bounds = tg._grid_boundary_overlaps(info, geom["regions"])
+        self.assertEqual(
+            bounds["directional"][0],
+            {"left": 0, "right": 85, "top": 0, "bottom": 85},
+        )
+        self.assertEqual(
+            bounds["directional"][4],
+            {"left": 85, "right": 87, "top": 85, "bottom": 87},
+        )
+        self.assertEqual(
+            bounds["directional"][8],
+            {"left": 87, "right": 0, "top": 87, "bottom": 0},
+        )
+
+    def test_touching_grid_reports_zero_boundaries(self):
+        info = _tile100_info(200, 200, [0, 100], [0, 100], 0)
+        geom = tg.resolve_output_geometry(info, 100, 100, "split")
+        stats = tg.actual_overlap_stats(info, geom["regions"])
+        self.assertFalse(stats["has_actual_overlap"])
+        self.assertTrue(stats["has_zero_overlap_boundary"])
+        self.assertFalse(stats["has_thin_overlap"])
+        self.assertEqual(stats["horizontal_overlaps"], [(0, 1, 0), (2, 3, 0)])
+        self.assertEqual(stats["vertical_overlaps"], [(0, 2, 0), (1, 3, 0)])
+
+    def test_1px_overlap_marks_thin(self):
+        info = tg.build_tile_info(
+            199, 100, 100, 100, 1,
+            [(0, 0, 100, 100), (99, 0, 199, 100)],
+        )
+        geom = tg.resolve_output_geometry(info, 100, 100, "split")
+        stats = tg.actual_overlap_stats(info, geom["regions"])
+        self.assertTrue(stats["has_actual_overlap"])
+        self.assertFalse(stats["has_zero_overlap_boundary"])
+        self.assertTrue(stats["has_thin_overlap"])
+        self.assertEqual(stats["horizontal_overlaps"], [(0, 1, 1)])
+        self.assertEqual(stats["vertical_overlaps"], [])
+
+    def test_2px_overlap_is_not_thin(self):
+        info = tg.build_tile_info(
+            198, 100, 100, 100, 2,
+            [(0, 0, 100, 100), (98, 0, 198, 100)],
+        )
+        geom = tg.resolve_output_geometry(info, 100, 100, "split")
+        stats = tg.actual_overlap_stats(info, geom["regions"])
+        self.assertTrue(stats["has_actual_overlap"])
+        self.assertFalse(stats["has_zero_overlap_boundary"])
+        self.assertFalse(stats["has_thin_overlap"])
+        self.assertEqual(stats["horizontal_overlaps"], [(0, 1, 2)])
+
+    def test_mapped_touching_reports_no_actual_overlap(self):
+        # 1px 重叠在 0.5x 映射后变为首尾相接
+        info = tg.build_tile_info(
+            199, 100, 100, 100, 1,
+            [(0, 0, 100, 100), (99, 0, 199, 100)],
+        )
+        geom = tg.resolve_output_geometry(info, 50, 50, "auto")
+        stats = tg.actual_overlap_stats(info, geom["regions"])
+        self.assertFalse(stats["has_actual_overlap"])
+        self.assertTrue(stats["has_zero_overlap_boundary"])
+        self.assertFalse(stats["has_thin_overlap"])
+        self.assertEqual(stats["horizontal_overlaps"], [(0, 1, 0)])
+
+    def test_single_tile_has_no_boundaries(self):
+        info = tg.build_tile_info(100, 100, 100, 100, 0, [(0, 0, 100, 100)])
+        geom = tg.resolve_output_geometry(info, 100, 100, "split")
+        stats = tg.actual_overlap_stats(info, geom["regions"])
+        self.assertFalse(stats["has_actual_overlap"])
+        self.assertFalse(stats["has_zero_overlap_boundary"])
+        self.assertFalse(stats["has_thin_overlap"])
+        self.assertEqual(stats["horizontal_overlaps"], [])
+        self.assertEqual(stats["vertical_overlaps"], [])
+
+    def test_mismatched_regions_count_rejected(self):
+        info = _sample_info()
+        geom = tg.resolve_output_geometry(info, 740, 740, "split")
+        with self.assertRaisesRegex(ValueError, "regions 数量"):
+            tg.actual_overlap_stats(info, geom["regions"][:-1])
+
+
 if __name__ == "__main__":
     unittest.main()

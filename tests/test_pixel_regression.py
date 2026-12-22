@@ -110,7 +110,8 @@ def _merge(tiles, tile_info, blend_mode="sine", feather_strength=1.0, output_sca
 
 
 def _merge_list(tiles, tile_info, blend_mode="sine", feather_strength=1.0):
-    return at.AdaptiveTileMergeList().merge_list(
+    # 统一后的 Merge 按 ComfyUI List 链路形态传入控件包装。
+    return at.AdaptiveTileMerge().merge(
         tiles, [tile_info], [blend_mode], [feather_strength]
     )
 
@@ -399,7 +400,7 @@ class TestPixelRegression(unittest.TestCase):
         up_b = at._scale_image(tiles_b, tiles_b.shape[2] * 2, tiles_b.shape[1] * 2, "bilinear")
         up_l = [at._scale_image(t, t.shape[2] * 2, t.shape[1] * 2, "bilinear") for t in tiles_l]
         merged_b, _ = _merge(up_b, info_b, "sine", 1.0, "auto")
-        merged_l, _ = at.AdaptiveTileMergeList().merge_list(
+        merged_l, _ = at.AdaptiveTileMerge().merge(
             up_l, [info_l], ["sine"], [1.0], ["auto"]
         )
         self.assertEqual(tuple(merged_b.shape), tuple(merged_l.shape))
@@ -686,7 +687,8 @@ class TestPixelRegression(unittest.TestCase):
         )
         self.assertEqual(tiles.shape[0], 2)
         flags = at._mask_edge_flags(
-            at._geometry.resolve_output_geometry(tile_info, 100, 100, "split")["regions"]
+            tile_info,
+            at._geometry.resolve_output_geometry(tile_info, 100, 100, "split")["regions"],
         )
         self.assertFalse(any(any(flag.values()) for flag in flags))
 
@@ -695,6 +697,7 @@ class TestPixelRegression(unittest.TestCase):
         self.assertTrue(torch.isfinite(merged).all())
         self.assertLess((merged - image).abs().max().item(), 1e-5)
         self.assertNotIn("overlap=0", info)
+        self.assertIn("映射后实际重叠不足 2px，接缝羽化已退化为均值融合", info)
 
     def test_merge_2px_overlap_roundtrip_is_safe(self):
         """重叠 >= 2px 时正弦羽化在重叠列上始终有正权重。"""
@@ -708,14 +711,37 @@ class TestPixelRegression(unittest.TestCase):
             dim=0,
         )
         flags = at._mask_edge_flags(
-            at._geometry.resolve_output_geometry(tile_info, 100, 100, "split")["regions"]
+            tile_info,
+            at._geometry.resolve_output_geometry(tile_info, 100, 100, "split")["regions"],
         )
         self.assertTrue(flags[0]["right"])
         self.assertTrue(flags[1]["left"])
-        merged, _ = _merge(tiles, tile_info, "sine", 1.0)
+        merged, info = _merge(tiles, tile_info, "sine", 1.0)
         self.assertEqual(tuple(merged.shape), tuple(image.shape))
         self.assertTrue(torch.isfinite(merged).all())
         self.assertLess((merged - image).abs().max().item(), 1e-5)
+        self.assertNotIn("映射后实际重叠不足 2px", info)
+        self.assertNotIn("映射后无实际重叠", info)
+
+    def test_merge_reports_mapped_no_actual_overlap(self):
+        """名义 overlap>0 但映射后首尾相接时，info 提示羽化未生效。"""
+        image = _gradient(199, 100)
+        tile_info = at.build_tile_info(
+            199, 100, 100, 100, 1,
+            [(0, 0, 100, 100), (99, 0, 199, 100)],
+        )
+        tiles = torch.cat(
+            [image[:, y0:y1, x0:x1, :] for x0, y0, x1, y1 in tile_info["coords"]],
+            dim=0,
+        )
+        small = at._scale_image(tiles, 50, 50, "bilinear")
+        merged, info = at.AdaptiveTileMerge().merge(
+            small, [tile_info], ["sine"], [1.0], ["auto"], ["bilinear"]
+        )
+        self.assertEqual(tuple(merged.shape), (1, 50, 100, 3))
+        self.assertTrue(torch.isfinite(merged).all())
+        self.assertIn("映射后无实际重叠，接缝羽化未生效", info)
+        self.assertNotIn("映射后实际重叠不足 2px", info)
 
     def test_merge_rejects_zero_weight_or_nonfinite_result(self):
         image = _gradient(128, 96)
@@ -752,7 +778,7 @@ class TestPixelRegression(unittest.TestCase):
         self.assertIn("bilinear", info)
 
         changed_l = [changed[i:i + 1] for i in range(changed.shape[0])]
-        merged_l, info_l = at.AdaptiveTileMergeList().merge_list(
+        merged_l, info_l = at.AdaptiveTileMerge().merge(
             changed_l, [tile_info], ["sine"], [1.0], ["split"], ["bilinear"]
         )
         self.assertEqual(info_l, info)
@@ -762,6 +788,51 @@ class TestPixelRegression(unittest.TestCase):
             at.AdaptiveTileMerge().merge(
                 changed, tile_info, "sine", 1.0, "split", "bogus"
             )
+
+    def test_unified_merge_accepts_raw_tensor_wrapped_batch_and_tile_list(self):
+        """统一 Merge：裸 batch 张量、[batch_tensor]、[tile1, ...] 三种形态结果一致。"""
+        image = _gradient(192, 160, batch=2)
+        tiles_b, info_b, _ = _split(image, base_tile=96, base_overlap=12, max_tiles=3)
+        tiles_l, info_l, _ = _split_list(image, base_tile=96, base_overlap=12, max_tiles=3)
+
+        direct, info_direct = _merge(tiles_b, info_b, "sine", 1.0)
+        wrapped, info_wrapped = at.AdaptiveTileMerge().merge(
+            [tiles_b], [info_b], ["sine"], [1.0], ["split"], ["lanczos"]
+        )
+        listed, info_listed = at.AdaptiveTileMerge().merge(
+            tiles_l, [info_l], ["sine"], [1.0], ["split"], ["lanczos"]
+        )
+        for output in (wrapped, listed):
+            self.assertEqual(tuple(output.shape), tuple(direct.shape))
+            self.assertEqual(output.dtype, direct.dtype)
+            self.assertEqual(output.device, direct.device)
+            self.assertTrue(torch.equal(output, direct))
+        self.assertEqual(info_wrapped, info_direct)
+        self.assertEqual(info_listed, info_direct)
+
+    def test_unified_merge_input_error_cases(self):
+        image = _gradient(160, 128)
+        tiles, tile_info, _ = _split(image)
+        node = at.AdaptiveTileMerge()
+
+        # 上游为空 list
+        with self.assertRaisesRegex(ValueError, "输入图像列表为空"):
+            node.merge([], [tile_info], ["sine"], [1.0])
+        # 块数量不匹配
+        with self.assertRaisesRegex(ValueError, "块数量不匹配"):
+            node.merge(tiles[:-1], [tile_info], ["sine"], [1.0])
+        # tile_info 的 batch_size 与 tiles 帧数不匹配
+        mismatched = dict(tile_info, batch_size=tile_info["batch_size"] + 1)
+        with self.assertRaisesRegex(ValueError, "块数量不匹配"):
+            node.merge([tiles], [mismatched], ["sine"], [1.0])
+        # List 中混入不同尺寸的块
+        bad_list = [tiles[i:i + 1] for i in range(tiles.shape[0])]
+        bad_list[0] = bad_list[0][:, :-1, :, :]
+        with self.assertRaisesRegex(ValueError, "尺寸不一致"):
+            node.merge(bad_list, [tile_info], ["sine"], [1.0])
+        # 1 元素 list 内的 batch 帧数不足
+        with self.assertRaisesRegex(ValueError, "块数量不匹配"):
+            node.merge([tiles[:-1]], [tile_info], ["sine"], [1.0])
 
 
 if __name__ == "__main__":

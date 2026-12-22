@@ -13,7 +13,7 @@
     不依赖块顺序，3x3 及以上网格也稳定；overlap=0 或单块时自动跳过。
 
 输出张量的数量、尺寸与输入完全一致（模型链改变了块分辨率也照常输出原尺寸），
-直接接 AdaptiveTileMerge / AdaptiveTileMergeList 即可。颜色匹配必须在拼图之前，
+直接接 unified 的 AdaptiveTileMerge 即可。颜色匹配必须在拼图之前，
 拼合后再调整只能改变整体色调，无法消除接缝。
 """
 
@@ -25,11 +25,21 @@ try:  # 作为包模块（ComfyUI 加载）时
         _as_image_tensor, _image_frames, _scale_image, validate_tile_info,
         UPSCALE_METHODS, OUTPUT_SCALES,
     )
+    from .node_utils import (
+        unwrap_single_input as _unwrap_single_input,
+        validate_option as _validate_option,
+        validate_unit_interval as _validate_unit_interval,
+    )
 except ImportError:  # 独立脚本 / 单文件测试时
     import tile_geometry as _geometry
     from adaptive_tile import (
         _as_image_tensor, _image_frames, _scale_image, validate_tile_info,
         UPSCALE_METHODS, OUTPUT_SCALES,
+    )
+    from node_utils import (
+        unwrap_single_input as _unwrap_single_input,
+        validate_option as _validate_option,
+        validate_unit_interval as _validate_unit_interval,
     )
 
 COLOR_MATCH_METHODS = ["auto", "reference", "overlap"]
@@ -240,30 +250,12 @@ def _color_match_core(
       - reference 缩放与 Region target 尺寸适配使用 resample_method（默认 lanczos）。
     """
     meta = validate_tile_info(tile_info)
-    if method not in COLOR_MATCH_METHODS:
-        raise ValueError(
-            f"method 必须是 {COLOR_MATCH_METHODS} 之一，收到 {method!r}。"
-        )
-    if resample_method not in UPSCALE_METHODS:
-        raise ValueError(
-            f"resample_method 必须是 {UPSCALE_METHODS} 之一，收到 {resample_method!r}。"
-        )
-    if isinstance(strength, bool):
-        raise ValueError(f"strength 必须是 0–1 之间的数字，收到 {strength!r}。")
-    try:
-        strength = float(strength)
-    except (TypeError, ValueError):
-        raise ValueError(
-            f"strength 必须是 0–1 之间的数字，收到 {strength!r}。"
-        ) from None
-    if not (0.0 <= strength <= 1.0):
-        raise ValueError(f"strength 必须在 0–1 之间，收到 {strength!r}。")
+    _validate_option(method, COLOR_MATCH_METHODS, "method")
+    _validate_option(resample_method, UPSCALE_METHODS, "resample_method")
+    strength = _validate_unit_interval(strength, "strength")
     if output_scale is None:
         output_scale = "split"
-    if output_scale not in OUTPUT_SCALES:
-        raise ValueError(
-            f"output_scale 必须是 {OUTPUT_SCALES} 之一，收到 {output_scale!r}。"
-        )
+    _validate_option(output_scale, OUTPUT_SCALES, "output_scale")
 
     frames, input_shape, device, dtype = _image_frames(tiles)
     count, in_h, in_w, channels = input_shape
@@ -455,13 +447,6 @@ def _color_match_core(
     return out_tiles, info
 
 
-def _unwrap(value, default):
-    """兼容 INPUT_IS_LIST 下 scalar 输入被包成单元素 list 的情况。"""
-    if isinstance(value, (list, tuple)):
-        return value[0] if value else default
-    return value
-
-
 class AdaptiveTileColorMatch:
     """分块颜色匹配（batch 链路）：采样之后、拼图之前逐块校正色差。"""
 
@@ -523,10 +508,12 @@ class AdaptiveTileColorMatch:
 
 
 class AdaptiveTileColorMatchList:
-    """分块颜色匹配（List / 逐块省显存链路），与 AdaptiveTileMergeList 配套。
+    """分块颜色匹配（List / 逐块省显存链路），与 unified 的 AdaptiveTileMerge 配套。
 
     声明 INPUT_IS_LIST / OUTPUT_IS_LIST：一次拿到整批块用于统计，
-    返回逐块 list；tiles / tile_info 等 scalar 输入兼容单元素 list 包装。
+    返回逐块 list；tile_info / method / strength / reference / output_scale /
+    resample_method 等单值输入与 AdaptiveTileMerge 共用严格解包（单元素
+    list 解包、空 list 用默认值、多元素报错），tiles 保留完整 list 不解包。
     """
 
     @classmethod
@@ -542,7 +529,7 @@ class AdaptiveTileColorMatchList:
     OUTPUT_IS_LIST = (True, False)
     DESCRIPTION = (
         "分块颜色匹配的 List 版本，与 AdaptiveTileColorMatch 参数相同，"
-        "输出逐块 list 供 AdaptiveTileMergeList 拼接。"
+        "输出逐块 list 供 AdaptiveTileMerge 拼接。"
     )
     SEARCH_ALIASES = ["color match list", "颜色匹配-逐块", "分块色差"]
 
@@ -550,13 +537,16 @@ class AdaptiveTileColorMatchList:
         self, tiles, tile_info, method="auto", strength=1.0, reference=None,
         output_scale="split", resample_method="lanczos",
     ):
-        tile_info = _unwrap(tile_info, None)
-        method = _unwrap(method, "auto")
-        strength = _unwrap(strength, 1.0)
-        output_scale = _unwrap(output_scale, "split")
-        resample_method = _unwrap(resample_method, "lanczos")
-        if isinstance(reference, (list, tuple)):
-            reference = reference[0] if reference else None
+        # 单值参数统一严格解包（与 AdaptiveTileMerge 共用 node_utils）；
+        # tiles 保留完整 list，由 _image_frames 区分 batch 帧与逐块 list。
+        tile_info = _unwrap_single_input(tile_info, "tile_info")
+        method = _unwrap_single_input(method, "method", "auto")
+        strength = _unwrap_single_input(strength, "strength", 1.0)
+        reference = _unwrap_single_input(reference, "reference", None)
+        output_scale = _unwrap_single_input(output_scale, "output_scale", "split")
+        resample_method = _unwrap_single_input(
+            resample_method, "resample_method", "lanczos"
+        )
         return _color_match_core(
             tiles, tile_info, method, strength, reference, as_list=True,
             output_scale=output_scale, resample_method=resample_method,

@@ -9,7 +9,7 @@ ComfyUI 的 List 机制（execution.py 的 map_node_over_list / merge_result_dat
 
 本文件用一个忠实的轻量执行器模拟上述规则，导入插件真实的 __init__.py
 注册表并跑通 batch / list 两条工作流，覆盖：
-  - 9 个节点注册、显示名、FUNCTION / RETURN_TYPES / List 声明一致性
+  - 8 个节点注册、显示名、FUNCTION / RETURN_TYPES / List 声明一致性
   - Batch / List 完整工作流（含模拟采样节点）：List 链路逐块调用采样器，
     输出与 Batch 链路逐像素一致
   - SplitList 的标量输出（tile_info / info）被包装/解包后仍只向下游提供
@@ -237,7 +237,7 @@ class TestComfyIntegration(unittest.TestCase):
             match_inputs["reference"] = loaded[0]
         matched = _run(mappings["AdaptiveTileColorMatchList"], **match_inputs)
         merged = _run(
-            mappings["AdaptiveTileMergeList"],
+            mappings["AdaptiveTileMerge"],
             tiles=matched[0],
             tile_info=split[1],
             blend_mode="sine",
@@ -249,7 +249,7 @@ class TestComfyIntegration(unittest.TestCase):
 
     def test_package_registration_contract(self):
         mappings = pkg.NODE_CLASS_MAPPINGS
-        self.assertEqual(len(mappings), 9)
+        self.assertEqual(len(mappings), 8)
         self.assertEqual(set(mappings), set(pkg.NODE_DISPLAY_NAME_MAPPINGS))
         self.assertEqual(pkg.WEB_DIRECTORY, "./web")
         for name, node_cls in mappings.items():
@@ -269,9 +269,12 @@ class TestComfyIntegration(unittest.TestCase):
         self.assertEqual(mappings["AdaptiveTileSplitList"].OUTPUT_IS_LIST, (True, False, False))
         self.assertEqual(mappings["AdaptiveTileColorMatchList"].OUTPUT_IS_LIST, (True, False))
         self.assertTrue(mappings["AdaptiveTileColorMatchList"].INPUT_IS_LIST)
-        self.assertTrue(mappings["AdaptiveTileMergeList"].INPUT_IS_LIST)
+        self.assertNotIn("AdaptiveTileMergeList", mappings)
+        self.assertNotIn("AdaptiveTileMergeList", pkg.NODE_DISPLAY_NAME_MAPPINGS)
         self.assertFalse(getattr(mappings["AdaptiveTileSplit"], "INPUT_IS_LIST", False))
-        self.assertFalse(getattr(mappings["AdaptiveTileMerge"], "INPUT_IS_LIST", False))
+        # Merge 统一入口：INPUT_IS_LIST=True，输出仍是单张图像（不设 OUTPUT_IS_LIST）
+        self.assertTrue(mappings["AdaptiveTileMerge"].INPUT_IS_LIST)
+        self.assertFalse(hasattr(mappings["AdaptiveTileMerge"], "OUTPUT_IS_LIST"))
 
     # ---------- Batch / List 完整工作流 ----------
 
@@ -354,7 +357,7 @@ class TestComfyIntegration(unittest.TestCase):
         results = {}
         for list_mode, split_name, match_name, merge_name in (
             (False, "AdaptiveTileSplit", "AdaptiveTileColorMatch", "AdaptiveTileMerge"),
-            (True, "AdaptiveTileSplitList", "AdaptiveTileColorMatchList", "AdaptiveTileMergeList"),
+            (True, "AdaptiveTileSplitList", "AdaptiveTileColorMatchList", "AdaptiveTileMerge"),
         ):
             loaded = _run(_FakeLoader, image=image)
             split = _run(mappings[split_name], image=loaded[0], **TILE_PARAMS)
@@ -393,7 +396,7 @@ class TestComfyIntegration(unittest.TestCase):
                 outputs = {}
                 for list_mode, split_name, match_name, merge_name in (
                     (False, "AdaptiveTileSplit", "AdaptiveTileColorMatch", "AdaptiveTileMerge"),
-                    (True, "AdaptiveTileSplitList", "AdaptiveTileColorMatchList", "AdaptiveTileMergeList"),
+                    (True, "AdaptiveTileSplitList", "AdaptiveTileColorMatchList", "AdaptiveTileMerge"),
                 ):
                     loaded = _run(_FakeLoader, image=image)
                     split = _run(mappings[split_name], image=loaded[0], **TILE_PARAMS)
@@ -418,6 +421,36 @@ class TestComfyIntegration(unittest.TestCase):
                     torch.allclose(merged_l, merged_b, atol=1e-6, rtol=0),
                     f"list vs batch max diff {(merged_l - merged_b).abs().max().item()}",
                 )
+
+    def test_unified_merge_outputs_single_image_for_batch_and_list_chains(self):
+        """统一 Merge 的 tiles 接收 Batch / List 两种输入，输出始终是单张 IMAGE。"""
+        mappings = pkg.NODE_CLASS_MAPPINGS
+        image = _gradient(96, 64)
+        loaded = _run(_FakeLoader, image=image)
+        for split_name in ("AdaptiveTileSplit", "AdaptiveTileSplitList"):
+            with self.subTest(split=split_name):
+                split = _run(mappings[split_name], image=loaded[0], **TILE_PARAMS)
+                merged = _run(
+                    mappings["AdaptiveTileMerge"],
+                    tiles=split[0],
+                    tile_info=split[1],
+                    blend_mode="sine",
+                    feather_strength=1.0,
+                    output_scale="split",
+                    resample_method="lanczos",
+                )
+                # 输出槽只有一次调用结果：下游普通节点只执行一次并收到整张 Tensor。
+                self.assertEqual(len(merged[0]), 1)
+                self.assertEqual(len(merged[1]), 1)
+                self.assertIsInstance(merged[0][0], torch.Tensor)
+                self.assertIsInstance(merged[1][0], str)
+                self.assertEqual(tuple(merged[0][0].shape), tuple(image.shape))
+                self.assertLess((merged[0][0] - image).abs().max().item(), 1e-4)
+                # 下游普通节点（INPUT_IS_LIST=False）只调用一次。
+                _CountingSampler.calls.clear()
+                downstream = _run(_CountingSampler, image=merged[0][0])
+                self.assertEqual(len(_CountingSampler.calls), 1)
+                self.assertTrue(torch.equal(downstream[0][0], merged[0][0]))
 
     # ---------- 旧工作流兼容 ----------
 
@@ -491,7 +524,6 @@ class TestComfyIntegration(unittest.TestCase):
         mappings = pkg.NODE_CLASS_MAPPINGS
         for name, function_name in (
             ("AdaptiveTileMerge", "merge"),
-            ("AdaptiveTileMergeList", "merge_list"),
             ("AdaptiveTileColorMatch", "match"),
             ("AdaptiveTileColorMatchList", "match_list"),
         ):

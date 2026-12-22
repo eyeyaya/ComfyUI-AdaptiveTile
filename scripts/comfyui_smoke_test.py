@@ -4,10 +4,10 @@
     python scripts/comfyui_smoke_test.py --url http://127.0.0.1:8188
 
 脚本会自动生成一张合成测试图并通过 /upload/image 上传，然后验证：
-  1. 插件 9 个节点都出现在 /object_info，且 2.0 节点接口（输入控件、输出槽位、
-     Params 弃用占位、resample_method）与代码定义一致；
-  2. Batch 链路（Split → ColorMatch(auto) → Merge）与 List 链路
-     （SplitList → ColorMatchList → MergeList）都能执行成功，且结果逐像素一致；
+  1. 插件 8 个节点都出现在 /object_info，且 2.1 节点接口（输入控件、输出槽位、
+     Params 弃用占位、resample_method、统一 Merge 的 INPUT_IS_LIST）与代码定义一致；
+  2. AdaptiveTileMerge 同时接收 Batch 与 List 链路输入，结果逐像素一致，
+     AdaptiveTileMergeList 已不再注册；
   3. 无参考图的 overlap 模式在两条链路上同样一致；
   4. Split → 2x 放大（ImageScaleBy）→ ColorMatch(auto) → Merge(auto) 在两条链路
      上都保留 2 倍分辨率（1280x960）且逐像素一致；
@@ -43,7 +43,6 @@ NODE_NAMES = [
     "AdaptiveTileSplit",
     "AdaptiveTileSplitList",
     "AdaptiveTileMerge",
-    "AdaptiveTileMergeList",
     "AdaptiveTileCompare",
     "AdaptiveTileColorMatch",
     "AdaptiveTileColorMatchList",
@@ -150,7 +149,7 @@ def _node_output_image(base_url, result, node_id):
 def _build_chain(image_name, list_mode, method, reference, params, prefix):
     split_type = "AdaptiveTileSplitList" if list_mode else "AdaptiveTileSplit"
     match_type = "AdaptiveTileColorMatchList" if list_mode else "AdaptiveTileColorMatch"
-    merge_type = "AdaptiveTileMergeList" if list_mode else "AdaptiveTileMerge"
+    merge_type = "AdaptiveTileMerge"
     match_inputs = {
         "tiles": ["2", 0],
         "tile_info": ["2", 1],
@@ -198,7 +197,7 @@ def _build_upscale_chain(image_name, list_mode, params, prefix):
     """Split → ImageScaleBy(2x) → ColorMatch(auto) → Merge(auto)。"""
     split_type = "AdaptiveTileSplitList" if list_mode else "AdaptiveTileSplit"
     match_type = "AdaptiveTileColorMatchList" if list_mode else "AdaptiveTileColorMatch"
-    merge_type = "AdaptiveTileMergeList" if list_mode else "AdaptiveTileMerge"
+    merge_type = "AdaptiveTileMerge"
     return {
         "1": {"class_type": "LoadImage", "inputs": {"image": image_name}},
         "2": {"class_type": split_type, "inputs": {"image": ["1", 0], **params}},
@@ -253,7 +252,7 @@ def main():
             print(f"FAIL  {label}: {error}")
 
     def check_interface():
-        """核对 /object_info 暴露的 2.0 节点接口。"""
+        """核对 /object_info 暴露的 2.1 节点接口。"""
         infos = {}
         for name in NODE_NAMES:
             data = _get_json(f"{base_url}/object_info/{name}")
@@ -268,7 +267,7 @@ def main():
             "overlap_div_x", "overlap_div_y",
         }
         if split_required != expected_split:
-            raise AssertionError(f"Split 输入不符合 2.0：{sorted(split_required)}")
+            raise AssertionError(f"Split 输入不符合 2.0 纯切片：{sorted(split_required)}")
         if split_cls["output_name"] != ["tiles", "tile_info", "info"]:
             raise AssertionError(f"Split 输出槽不符合 2.0：{split_cls['output_name']}")
         if "scaled_image" in split_cls["output_name"]:
@@ -283,7 +282,7 @@ def main():
             raise AssertionError(f"Params 旧槽位顺序被改动：{params_cls['output_name']}")
 
         for name in (
-            "AdaptiveTileMerge", "AdaptiveTileMergeList",
+            "AdaptiveTileMerge",
             "AdaptiveTileColorMatch", "AdaptiveTileColorMatchList",
         ):
             required = infos[name]["input"]["required"]
@@ -298,9 +297,25 @@ def main():
             tooltip = optional.get("reference", [None, {}])[1].get("tooltip", "")
             if "scaled_image" not in tooltip:
                 raise AssertionError(f"{name} reference 提示缺少不再提供 scaled_image 的说明")
-        return "输入/输出/弃用槽位/resample_method"
 
-    check("2.0 节点接口（/object_info）", check_interface)
+        merge_cls = infos["AdaptiveTileMerge"]
+        if merge_cls.get("is_input_list") is not True:
+            raise AssertionError("AdaptiveTileMerge 应声明 INPUT_IS_LIST = True")
+        if merge_cls.get("output_name") != ["image", "info"]:
+            raise AssertionError(f"AdaptiveTileMerge 输出槽不符：{merge_cls.get('output_name')}")
+        if infos["AdaptiveTileColorMatchList"].get("is_input_list") is not True:
+            raise AssertionError("AdaptiveTileColorMatchList 应声明 INPUT_IS_LIST = True")
+        try:
+            removed = _get_json(f"{base_url}/object_info/AdaptiveTileMergeList")
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+            removed = {}
+        if isinstance(removed, dict) and "AdaptiveTileMergeList" in removed:
+            raise AssertionError("AdaptiveTileMergeList 仍被注册")
+        return "输入/输出/弃用槽位/resample_method/统一 Merge"
+
+    check("2.1 节点接口（/object_info）", check_interface)
 
     def check_registration():
         missing = []

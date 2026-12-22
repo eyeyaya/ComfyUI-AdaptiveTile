@@ -354,7 +354,7 @@
     },
     {
       "id": 9,
-      "type": "AdaptiveTileMergeList",
+      "type": "AdaptiveTileMerge",
       "pos": [
         1600,
         380
@@ -393,7 +393,7 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "AdaptiveTileMergeList"
+        "Node name for S&R": "AdaptiveTileMerge"
       },
       "widgets_values": [
         "sine",

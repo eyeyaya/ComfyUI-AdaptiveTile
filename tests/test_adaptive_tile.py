@@ -202,73 +202,86 @@ class TestAdaptiveTile(unittest.TestCase):
         self.assertIsInstance(info, str)
         self.assertIn("共 1 块", info)
 
-    def test_merge_list_unwraps_inputs_and_reuses_merge(self):
-        node = at.AdaptiveTileMergeList()
-        self.assertEqual(node.INPUT_IS_LIST, True)
-        self.assertEqual(node.FUNCTION, "merge_list")
+    def test_merge_declares_input_is_list_and_has_no_list_variant(self):
+        node_cls = at.AdaptiveTileMerge
+        self.assertTrue(node_cls.INPUT_IS_LIST)
+        self.assertEqual(node_cls.FUNCTION, "merge")
+        self.assertFalse(hasattr(node_cls, "OUTPUT_IS_LIST"))
+        self.assertFalse(hasattr(at, "AdaptiveTileMergeList"))
+
+    def test_merge_unwraps_single_value_widgets_and_keeps_tiles(self):
+        node = at.AdaptiveTileMerge()
         sentinel = object()
+        tiles = ["tile1", "tile2"]
         with mock.patch.object(at, "_merge_impl", return_value=sentinel) as merge_mock:
-            result = node.merge_list(
-                tiles=["tile1", "tile2"],
+            result = node.merge(
+                tiles=tiles,
                 tile_info=[{"version": 2}],
                 blend_mode=["none"],
                 feather_strength=[0.5],
+                output_scale=["auto"],
                 resample_method=["bilinear"],
             )
         self.assertIs(result, sentinel)
         merge_mock.assert_called_once_with(
-            ["tile1", "tile2"], {"version": 2}, "none", 0.5, "split", "bilinear"
+            tiles, {"version": 2}, "none", 0.5, "auto", "bilinear"
         )
+        # tiles 保留为完整 list，不做单值解包。
+        self.assertIs(merge_mock.call_args.args[0], tiles)
 
-    def test_merge_list_accepts_unwrapped_scalars(self):
-        """模拟 widget 直传原值（未被包成 list）时也能兼容。"""
-        node = at.AdaptiveTileMergeList()
+    def test_merge_accepts_plain_python_values_and_defaults(self):
+        """直接 Python 调用传入原值（未包 list）时照常工作，缺省参数用签名默认值。"""
+        node = at.AdaptiveTileMerge()
         sentinel = object()
         with mock.patch.object(at, "_merge_impl", return_value=sentinel) as merge_mock:
-            result = node.merge_list(
-                tiles=[],
-                tile_info={"version": 2},
-                blend_mode="sine",
-                feather_strength=1.0,
+            result = node.merge("TILES", {"version": 2})
+        self.assertIs(result, sentinel)
+        merge_mock.assert_called_once_with(
+            "TILES", {"version": 2}, "sine", 1.0, "split", "lanczos"
+        )
+
+    def test_merge_rejects_wrapped_multi_value_scalars(self):
+        node = at.AdaptiveTileMerge()
+        values = {
+            "tile_info": [{"version": 2}, {"version": 2}],
+            "blend_mode": ["sine", "none"],
+            "feather_strength": [1.0, 0.5],
+            "output_scale": ["split", "auto"],
+            "resample_method": ["lanczos", "bilinear"],
+        }
+        for name, value in values.items():
+            with self.subTest(field=name):
+                kwargs = {"tiles": ["T"], "tile_info": {"version": 2}}
+                kwargs[name] = value
+                with self.assertRaisesRegex(ValueError, f"{name} 只接受单个输入值"):
+                    node.merge(**kwargs)
+
+    def test_merge_empty_wrapped_value_uses_default_or_errors(self):
+        node = at.AdaptiveTileMerge()
+        with self.assertRaisesRegex(ValueError, "tile_info 需要一个输入值"):
+            node.merge(["T"], [])
+        sentinel = object()
+        with mock.patch.object(at, "_merge_impl", return_value=sentinel) as merge_mock:
+            result = node.merge(
+                ["T"], {"version": 2},
+                blend_mode=[], feather_strength=[],
+                output_scale=[], resample_method=[],
             )
         self.assertIs(result, sentinel)
         merge_mock.assert_called_once_with(
-            [], {"version": 2}, "sine", 1.0, "split", "lanczos"
+            ["T"], {"version": 2}, "sine", 1.0, "split", "lanczos"
         )
 
-    def test_batch_and_list_merge_share_one_impl(self):
-        """batch 版与 list 版委托同一实现，保证数值等价。"""
-        batch_node = at.AdaptiveTileMerge()
-        list_node = at.AdaptiveTileMergeList()
-        sentinel = object()
-        with mock.patch.object(at, "_merge_impl", return_value=sentinel) as merge_mock:
-            batch_result = batch_node.merge("TILES", {"k": 1}, "sine", 1.0)
-            list_result = list_node.merge_list(
-                ["TILES"], [{"k": 1}], ["sine"], [1.0]
-            )
-        self.assertIs(batch_result, sentinel)
-        self.assertIs(list_result, sentinel)
-        self.assertEqual(merge_mock.call_count, 2)
-        call_batch = merge_mock.call_args_list[0]
-        call_list = merge_mock.call_args_list[1]
-        # 除 tiles 外的参数一致（tile_info / blend_mode / feather_strength）。
-        self.assertEqual(call_batch.args[1:], call_list.args[1:])
-        # tiles 形态不同是预期的：batch 版传 batch 张量，list 版传 list，
-        # 二者在 _merge_impl 内经 _as_image_tensor 归一为同样的 batch，
-        # 因此从同一实现出发，数值结果等价。
-        self.assertEqual(call_batch.args[0], "TILES")
-        self.assertEqual(call_list.args[0], ["TILES"])
-
-    def test_registration_includes_merge_list(self):
+    def test_registration_no_longer_exposes_merge_list(self):
         spec = importlib.util.spec_from_file_location(
             "adaptive_tile_pkg_init",
             os.path.join(ROOT, "__init__.py"),
         )
-        # 直接读源码文本断言，避免包内相对导入在无 ComfyUI 环境失败。
         with open(spec.origin, encoding="utf-8") as f:
             source = f.read()
-        self.assertIn('"AdaptiveTileMergeList": AdaptiveTileMergeList', source)
-        self.assertIn('"AdaptiveTileMergeList": "自适应分块拼图-逐块版', source)
+        self.assertIn('"AdaptiveTileMerge": AdaptiveTileMerge', source)
+        self.assertNotIn("AdaptiveTileMergeList", source)
+        self.assertNotIn("merge_list", source)
 
 
 def _make_tile_info(width=2048, height=2048, **overrides):
@@ -372,34 +385,58 @@ class TestTileInfoValidation(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "feather_strength"):
                     at._merge_impl(None, info, "sine", bad_feather)
 
-    def test_merge_nodes_expose_resample_method_last(self):
-        for node_cls in (at.AdaptiveTileMerge, at.AdaptiveTileMergeList):
-            with self.subTest(node=node_cls.__name__):
-                spec = node_cls.INPUT_TYPES()["required"]
-                self.assertEqual(
-                    list(spec),
-                    [
-                        "tiles", "tile_info", "blend_mode",
-                        "feather_strength", "output_scale", "resample_method",
-                    ],
+    def test_merge_node_exposes_resample_method_last(self):
+        spec = at.AdaptiveTileMerge.INPUT_TYPES()["required"]
+        self.assertEqual(
+            list(spec),
+            [
+                "tiles", "tile_info", "blend_mode",
+                "feather_strength", "output_scale", "resample_method",
+            ],
+        )
+        self.assertEqual(spec["resample_method"][0], at.UPSCALE_METHODS)
+        self.assertEqual(spec["resample_method"][1]["default"], "lanczos")
+
+    def test_describe_warns_when_nominal_overlap_is_narrow(self):
+        def describe(overlap):
+            params = {
+                "source_width": 100, "source_height": 100,
+                "cols": 2, "rows": 1,
+                "tile_width": 60, "tile_height": 100,
+                "overlap": overlap,
+                "stride_x": 40, "stride_y": 100,
+            }
+            coords = [(0, 0, 60, 100), (40, 0, 100, 100)]
+            return at._describe(params, coords, 1)
+
+        self.assertEqual(at.OVERLAP_HINT_PX, 4)
+        for overlap in (1, 2, 3):
+            with self.subTest(overlap=overlap):
+                text = describe(overlap)
+                self.assertIn(
+                    f"重叠区域较窄（{overlap}px），接缝羽化可能受限。"
+                    "建议增大 base_overlap，或减小 overlap_div_x / overlap_div_y。",
+                    text,
                 )
-                self.assertEqual(spec["resample_method"][0], at.UPSCALE_METHODS)
-                self.assertEqual(spec["resample_method"][1]["default"], "lanczos")
+        # 0 走原有提示；>= 4px 不提示
+        self.assertNotIn("重叠区域较窄", describe(0))
+        self.assertNotIn("重叠区域较窄", describe(4))
+        self.assertNotIn("重叠区域较窄", describe(8))
 
     def test_mask_edge_flags_suppress_1px_overlap(self):
         """实际重叠 < 2px 的边不启用羽化；>= 2px 的邻接边保留。"""
+        info_1px = {
+            "version": 2, "source_width": 199, "source_height": 100,
+            "tile_width": 100, "tile_height": 100, "overlap": 1,
+            "batch_size": 1, "actual_cols": 2, "actual_rows": 1,
+            "tile_count": 2,
+            "coords": [(0, 0, 100, 100), (99, 0, 199, 100)],
+        }
         geom = at._geometry.resolve_output_geometry(
-            {
-                "version": 2, "source_width": 199, "source_height": 100,
-                "tile_width": 100, "tile_height": 100, "overlap": 1,
-                "batch_size": 1, "actual_cols": 2, "actual_rows": 1,
-                "tile_count": 2,
-                "coords": [(0, 0, 100, 100), (99, 0, 199, 100)],
-            },
-            100, 100, "split",
+            info_1px, 100, 100, "split",
         )
         self.assertTrue(geom["has_actual_overlap"])
-        flags = at._mask_edge_flags(geom["regions"])
+        flags = at._mask_edge_flags(info_1px, geom["regions"])
         self.assertEqual(flags[0], {
             "left": False, "right": False, "top": False, "bottom": False,
         })
@@ -407,17 +444,17 @@ class TestTileInfoValidation(unittest.TestCase):
             "left": False, "right": False, "top": False, "bottom": False,
         })
 
+        info_2px = {
+            "version": 2, "source_width": 198, "source_height": 100,
+            "tile_width": 100, "tile_height": 100, "overlap": 2,
+            "batch_size": 1, "actual_cols": 2, "actual_rows": 1,
+            "tile_count": 2,
+            "coords": [(0, 0, 100, 100), (98, 0, 198, 100)],
+        }
         geom2 = at._geometry.resolve_output_geometry(
-            {
-                "version": 2, "source_width": 198, "source_height": 100,
-                "tile_width": 100, "tile_height": 100, "overlap": 2,
-                "batch_size": 1, "actual_cols": 2, "actual_rows": 1,
-                "tile_count": 2,
-                "coords": [(0, 0, 100, 100), (98, 0, 198, 100)],
-            },
-            100, 100, "split",
+            info_2px, 100, 100, "split",
         )
-        flags2 = at._mask_edge_flags(geom2["regions"])
+        flags2 = at._mask_edge_flags(info_2px, geom2["regions"])
         self.assertTrue(flags2[0]["right"])
         self.assertFalse(flags2[0]["left"])
         self.assertTrue(flags2[1]["left"])

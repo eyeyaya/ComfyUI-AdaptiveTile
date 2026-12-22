@@ -24,6 +24,9 @@ OUTPUT_SCALES = ["split", "auto"]
 # 仅用于判断输出尺寸是否符合某个统一倍率，不代表模型内容几何未被改变。
 SCALE_TOLERANCE_PX = 2.0
 
+# 接缝羽化所需的最小实际重叠像素：< 2px 时正弦权重两端为 0 会退化，按均值融合处理。
+MIN_FEATHER_OVERLAP_PX = 2
+
 _TILE_INFO_HINT = (
     "请把 AdaptiveTileSplit / AdaptiveTileSplitList 的 tile_info 输出原样接入，"
     "不要手工构造或修改。"
@@ -452,6 +455,107 @@ def _compute_neighbors(out_coords):
                 neighbor_flags[i]["bottom"] = True
                 neighbor_flags[j]["top"] = True
     return neighbor_flags, has_overlap
+
+
+def _grid_boundary_overlaps(tile_info, regions):
+    """按 tile_info 的行列网格邻接关系计算相邻 Region 的接缝重叠像素。
+
+    与 regions[i]["neighbors"] 不同，这里只把网格中同一行相邻列（水平边界）
+    或同一列相邻行（垂直边界）视为接缝：
+      - 水平边界只统计 X 方向重叠 max(0, min(x1a,x1b)-max(x0a,x0b))；
+      - 垂直边界只统计 Y 方向重叠 max(0, min(y1a,y1b)-max(y0a,y0b))。
+    actual_overlap_stats() 与羽化边判定共用本函数，保证提示与 Mask 行为同源。
+
+    返回 dict：
+      directional[i] = {"left","right","top","bottom"} 各方向最大重叠像素；
+      horizontal / vertical = [(前块索引, 后块索引, 重叠像素), ...]，
+      水平方向前块在左、垂直方向前块在上。
+    """
+    meta = validate_tile_info(tile_info)
+    coords = meta["coords"]
+    if len(regions) != len(coords):
+        raise ValueError(
+            f"regions 数量 {len(regions)} 与 tile_info 块数 {len(coords)} 不一致。"
+        )
+    index_by_pos = {
+        (x0, y0): index
+        for index, (x0, y0, _, _) in enumerate(coords)
+    }
+    xs = sorted({x0 for (x0, _, _, _) in coords})
+    ys = sorted({y0 for (_, y0, _, _) in coords})
+    directional = [
+        {"left": 0, "right": 0, "top": 0, "bottom": 0}
+        for _ in regions
+    ]
+    horizontal = []
+    vertical = []
+    for y in ys:
+        for col in range(len(xs) - 1):
+            i = index_by_pos[(xs[col], y)]
+            j = index_by_pos[(xs[col + 1], y)]
+            a = regions[i]
+            b = regions[j]
+            overlap = max(0, min(a["x1"], b["x1"]) - max(a["x0"], b["x0"]))
+            horizontal.append((i, j, overlap))
+            directional[i]["right"] = max(directional[i]["right"], overlap)
+            directional[j]["left"] = max(directional[j]["left"], overlap)
+    for x in xs:
+        for row in range(len(ys) - 1):
+            i = index_by_pos[(x, ys[row])]
+            j = index_by_pos[(x, ys[row + 1])]
+            a = regions[i]
+            b = regions[j]
+            overlap = max(0, min(a["y1"], b["y1"]) - max(a["y0"], b["y0"]))
+            vertical.append((i, j, overlap))
+            directional[i]["bottom"] = max(directional[i]["bottom"], overlap)
+            directional[j]["top"] = max(directional[j]["top"], overlap)
+    return {
+        "directional": directional,
+        "horizontal": horizontal,
+        "vertical": vertical,
+    }
+
+
+def actual_overlap_stats(tile_info, regions):
+    """统计映射后网格边界的实际重叠情况，供 Merge info 提示使用。
+
+    返回 dict：
+      - has_actual_overlap：任意两块（含对角）存在正面积重叠；
+      - horizontal_overlaps / vertical_overlaps：网格邻接边的 (前块, 后块, 重叠)；
+      - has_zero_overlap_boundary：存在重叠为 0 的网格边界；
+      - has_thin_overlap：存在 0 < 重叠 < 2px 的网格边界（羽化退化为均值融合）。
+    """
+    bounds = _grid_boundary_overlaps(tile_info, regions)
+    horizontal = bounds["horizontal"]
+    vertical = bounds["vertical"]
+    boundary_values = [ov for _, _, ov in horizontal] + [
+        ov for _, _, ov in vertical
+    ]
+
+    has_actual_overlap = False
+    count = len(regions)
+    for i in range(count):
+        a = regions[i]
+        for j in range(i + 1, count):
+            b = regions[j]
+            if (
+                min(a["x1"], b["x1"]) > max(a["x0"], b["x0"])
+                and min(a["y1"], b["y1"]) > max(a["y0"], b["y0"])
+            ):
+                has_actual_overlap = True
+                break
+        if has_actual_overlap:
+            break
+
+    return {
+        "has_actual_overlap": has_actual_overlap,
+        "horizontal_overlaps": horizontal,
+        "vertical_overlaps": vertical,
+        "has_zero_overlap_boundary": any(ov == 0 for ov in boundary_values),
+        "has_thin_overlap": any(
+            0 < ov < MIN_FEATHER_OVERLAP_PX for ov in boundary_values
+        ),
+    }
 
 
 def _check_mapped_coords(meta, out_coords, out_w, out_h, scale):

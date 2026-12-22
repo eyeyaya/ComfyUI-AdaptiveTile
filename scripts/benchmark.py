@@ -267,8 +267,10 @@ def _case_merge_batch(image, base_tile, base_overlap, max_tiles):
 
 
 def _case_merge_list(image, base_tile, base_overlap, max_tiles):
+    # 统一后的 AdaptiveTileMerge 同时接收 List 输入；这里按 ComfyUI 真实
+    # List 链路传入 tiles 列表，并模拟 widget 被包成单元素 list 的形态。
     tiles, tile_info, _ = _split_list(image, base_tile, base_overlap, max_tiles)
-    merged, _ = at.AdaptiveTileMergeList().merge_list(
+    merged, _ = at.AdaptiveTileMerge().merge(
         tiles, [tile_info], ["sine"], [1.0],
     )
     return merged
@@ -322,7 +324,7 @@ def _case_pipeline_list(image, base_tile, base_overlap, max_tiles):
     corrected, _ = cm.AdaptiveTileColorMatchList().match_list(
         sampled, [tile_info], ["reference"], [1.0], [image],
     )
-    merged, _ = at.AdaptiveTileMergeList().merge_list(
+    merged, _ = at.AdaptiveTileMerge().merge(
         corrected, [tile_info], ["sine"], [1.0],
     )
     return merged
