@@ -87,6 +87,18 @@ import tile_color_match as cm  # noqa: E402
 # 平台显存 / 内存读取
 # ---------------------------------------------------------------------------
 
+def _clamp_rss_peak(current, peak):
+    """保证峰值不小于当前常驻集。
+
+    Linux 的 ru_maxrss 由内核延迟更新，进程刚分配内存后立即快照时，
+    从 /proc/self/statm 读到的当前值可能略高于 ru_maxrss（实测差几十 KB）。
+    当前值本身就是峰值的一个下界，因此取两者较大值作为峰值。
+    """
+    if current is not None and peak is not None and current > peak:
+        return current
+    return peak
+
+
 def _rss_snapshot():
     """返回 (当前常驻集, 峰值常驻集) 字节数；平台不支持时返回 (None, None)。"""
     if sys.platform == "win32":
@@ -120,7 +132,9 @@ def _rss_snapshot():
             handle = kernel32.GetCurrentProcess()
             if not psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
                 return None, None
-            return int(counters.WorkingSetSize), int(counters.PeakWorkingSetSize)
+            current = int(counters.WorkingSetSize)
+            peak = int(counters.PeakWorkingSetSize)
+            return current, _clamp_rss_peak(current, peak)
         except Exception:
             return None, None
 
@@ -137,7 +151,7 @@ def _rss_snapshot():
             peak = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
         except Exception:
             pass
-        return current, peak
+        return current, _clamp_rss_peak(current, peak)
 
     if sys.platform == "darwin":
         peak = None
@@ -152,7 +166,7 @@ def _rss_snapshot():
             current = int(psutil.Process().memory_info().rss)
         except Exception:
             pass
-        return current, peak
+        return current, _clamp_rss_peak(current, peak)
 
     return None, None
 

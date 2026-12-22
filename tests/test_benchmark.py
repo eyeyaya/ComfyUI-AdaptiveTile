@@ -111,6 +111,15 @@ class TestBenchmarkScript(unittest.TestCase):
             self.assertGreater(current, 0)
             self.assertGreaterEqual(peak, current)
 
+    def test_rss_peak_never_below_current(self):
+        """Linux ru_maxrss 更新滞后时，当前值可能略高于内核高水位，峰值需取两者较大值。"""
+        clamp = self.bench._clamp_rss_peak
+        self.assertEqual(clamp(100, 120), 120)
+        self.assertEqual(clamp(130, 120), 130)
+        self.assertEqual(clamp(None, 120), 120)
+        self.assertEqual(clamp(100, None), None)
+        self.assertEqual(clamp(None, None), None)
+
     def test_format_helpers(self):
         b = self.bench
         self.assertEqual(b._fmt_mb(None), "—")
