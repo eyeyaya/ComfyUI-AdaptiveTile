@@ -3,7 +3,8 @@
 与 test_color_match / test_image_color_match 互补：这里用真实张量跑通
 AdaptiveTileSplit → AdaptiveTileMerge 的切块、羽化与拼接，而不是只验证
 参数与坐标，覆盖：
-  - Split → Merge 像素往返误差（无缩放精确还原；proc 对齐缩放后误差上界）
+  - Split 纯切片：每个 tile 与原图对应坐标区域逐像素一致（无插值误差）
+  - Split → Merge 像素往返误差（无缩放精确还原）
   - 多 batch、极端宽高比、overlap=0、blend_mode=none、feather_strength
   - Batch 与 List 两条路径逐元素一致（Split / Merge / ColorMatch）
   - 模型链改变块分辨率后仍按真实块尺寸拼接
@@ -84,17 +85,13 @@ def _gradient(width=128, height=96, batch=1):
 
 
 def _params(**overrides):
-    """小图参数：默认 align=1、min_tile_size=0，proc 尺寸等于真实块尺寸（无缩放）。"""
+    """小图分块参数（2.0 的 Split 只接受 5 个纯几何参数）。"""
     values = dict(
         base_tile=64,
         base_overlap=8,
         max_tiles=3,
         overlap_div_x=8,
         overlap_div_y=8,
-        align=1,
-        min_tile_size=0,
-        target_megapixels=0.0,
-        upscale_method="lanczos",
     )
     values.update(overrides)
     return values
@@ -135,16 +132,80 @@ def _corrupt_tiles(tiles, batch_size, positions):
 @unittest.skipIf(torch is None, "需要 torch（ComfyUI 自带依赖）")
 class TestPixelRegression(unittest.TestCase):
 
+    # ---------- Split 纯切片 ----------
+
+    def test_split_tiles_are_exact_source_slices(self):
+        """2.0 核心契约：每个 tile 与原图对应坐标区域逐像素一致，无插值误差。"""
+        for width, height in ((128, 96), (127, 95), (200, 150), (65, 33)):
+            with self.subTest(size=(width, height)):
+                image = _gradient(width, height)
+                tiles, tile_info, _ = _split(image, max_tiles=3)
+                self.assertEqual(tile_info["version"], 2)
+                self.assertEqual(tile_info["source_width"], width)
+                self.assertEqual(tile_info["source_height"], height)
+                self.assertEqual(tiles.shape[0], tile_info["tile_count"])
+                self.assertEqual(
+                    tuple(tiles.shape[1:3]),
+                    (tile_info["tile_height"], tile_info["tile_width"]),
+                )
+                for index, (x0, y0, x1, y1) in enumerate(tile_info["coords"]):
+                    expected = image[:, y0:y1, x0:x1, :]
+                    self.assertTrue(
+                        torch.equal(tiles[index:index + 1], expected),
+                        f"tile {index} 与原图 {(x0, y0, x1, y1)} 不一致",
+                    )
+
+    def test_split_list_tiles_are_exact_source_slices(self):
+        image = _gradient(160, 128, batch=2)
+        tiles_l, tile_info, _ = _split_list(image, max_tiles=3)
+        self.assertIsInstance(tiles_l, list)
+        coords = tile_info["coords"]
+        self.assertEqual(len(tiles_l), tile_info["batch_size"] * len(coords))
+        index = 0
+        for batch_index in range(tile_info["batch_size"]):
+            source = image[batch_index:batch_index + 1]
+            for x0, y0, x1, y1 in coords:
+                self.assertTrue(
+                    torch.equal(tiles_l[index], source[:, y0:y1, x0:x1, :]),
+                    f"list tile {index} 与原图不一致",
+                )
+                index += 1
+
+    def test_split_no_align_padding_even_for_odd_sizes(self):
+        """不再做 16 倍数对齐：奇数/非 16 倍数尺寸的块保持真实切片尺寸。"""
+        for width, height in ((127, 95), (61, 37)):
+            with self.subTest(size=(width, height)):
+                image = _gradient(width, height)
+                tiles, tile_info, text = _split(
+                    image, base_tile=64, base_overlap=8, max_tiles=2
+                )
+                tw, th = tile_info["tile_width"], tile_info["tile_height"]
+                self.assertEqual(tuple(tiles.shape[1:3]), (th, tw))
+                # coords 的每块尺寸严格等于 tile 尺寸
+                self.assertTrue(all(x1 - x0 == tw and y1 - y0 == th
+                                    for x0, y0, x1, y1 in tile_info["coords"]))
+                self.assertIn(f"实际块 {tw}x{th}", text)
+                self.assertNotIn("对齐", text)
+                self.assertNotIn("处理块", text)
+
     # ---------- Split → Merge 像素往返 ----------
 
     def test_split_merge_roundtrip_exact_without_scaling(self):
-        """proc 尺寸等于真实块尺寸时，切块再拼接应逐像素还原原图。"""
+        """纯切片 + 原尺寸拼接应逐像素还原原图。"""
         image = _gradient(128, 96)
-        tiles, tile_info, text, scaled = _split(image)
-        self.assertEqual(tile_info["proc_width"], tile_info["tile_width"])
-        self.assertEqual(tile_info["proc_height"], tile_info["tile_height"])
-        self.assertEqual(tile_info["actual_tile_count"], 6)
-        self.assertTrue(torch.equal(scaled, image))
+        tiles, tile_info, text = _split(image)
+        self.assertEqual(tile_info["tile_count"], 6)
+        self.assertEqual(tile_info["batch_size"], 1)
+        self.assertEqual(tiles.shape[1:3],
+                         (tile_info["tile_height"], tile_info["tile_width"]))
+        self.assertEqual(
+            list(tile_info.keys()),
+            [
+                "version", "source_width", "source_height", "tile_width", "tile_height",
+                "overlap", "batch_size", "actual_cols", "actual_rows", "tile_count",
+                "coords",
+            ],
+        )
 
         merged, merge_info = _merge(tiles, tile_info, "sine", 1.0)
         self.assertEqual(tuple(merged.shape), tuple(image.shape))
@@ -156,33 +217,13 @@ class TestPixelRegression(unittest.TestCase):
         self.assertIn("输入块 6", merge_info)
         self.assertIn("共 6 块", text)
 
-    def test_roundtrip_with_proc_resampling(self):
-        """有 proc 缩放（真实块 58 → 处理块 64）时几何仍对齐，平滑图误差有上界。"""
-        image = _gradient(160, 160)
-        tiles, tile_info, _, _ = _split(image, align=16)
-        self.assertTrue(
-            tile_info["proc_width"] != tile_info["tile_width"]
-            or tile_info["proc_height"] != tile_info["tile_height"]
-        )
-        self.assertEqual(tiles.shape[0], tile_info["actual_tile_count"])
-        self.assertEqual(tiles.shape[1:3], (tile_info["proc_height"], tile_info["proc_width"]))
-        self.assertEqual(tiles.shape[-1], 3)
-
-        merged, _ = _merge(tiles, tile_info, "sine", 1.0)
-        self.assertEqual(tuple(merged.shape), tuple(image.shape))
-        self.assertTrue(torch.isfinite(merged).all())
-        error = (merged - image).abs()
-        self.assertLess(error.mean().item(), 2e-3)
-        self.assertLess(error.max().item(), 3e-2)
-
     def test_multibatch_roundtrip_keeps_frame_order(self):
         """回归：_merge_impl 曾用 canvas[:, ...] += tile_crop 把单块广播到所有 batch，
         导致 batch>1 时各帧被混成同一份平均结果；这里锁定逐帧写入与帧顺序。"""
         image = _gradient(96, 80, batch=3)
-        tiles, tile_info, _, scaled = _split(image, base_tile=40, base_overlap=6, max_tiles=2)
+        tiles, tile_info, _ = _split(image, base_tile=40, base_overlap=6, max_tiles=2)
         self.assertEqual(tile_info["batch_size"], 3)
-        self.assertEqual(tile_info["actual_tile_count"] * 3, tiles.shape[0])
-        self.assertEqual(tuple(scaled.shape), tuple(image.shape))
+        self.assertEqual(tile_info["tile_count"] * 3, tiles.shape[0])
 
         merged, _ = _merge(tiles, tile_info, "sine", 1.0)
         self.assertEqual(tuple(merged.shape), (3, 80, 96, 3))
@@ -194,7 +235,7 @@ class TestPixelRegression(unittest.TestCase):
             )
 
         # List 链路走同一个 _merge_impl，多 batch 同样必须逐帧还原。
-        tiles_l, info_l, _, _ = _split_list(
+        tiles_l, info_l, _ = _split_list(
             image, base_tile=40, base_overlap=6, max_tiles=2
         )
         self.assertEqual(info_l, tile_info)
@@ -211,13 +252,13 @@ class TestPixelRegression(unittest.TestCase):
         for width, height in ((1200, 40), (40, 1200), (1, 500), (500, 1)):
             with self.subTest(size=(width, height)):
                 image = _gradient(width, height)
-                tiles, tile_info, _, _ = _split(
+                tiles, tile_info, _ = _split(
                     image, base_tile=64, base_overlap=8, max_tiles=3
                 )
                 self.assertEqual(
                     tuple(tiles.shape),
-                    (tile_info["actual_tile_count"], tile_info["proc_height"],
-                     tile_info["proc_width"], 3),
+                    (tile_info["tile_count"], tile_info["tile_height"],
+                     tile_info["tile_width"], 3),
                 )
                 merged, _ = _merge(tiles, tile_info, "sine", 1.0)
                 self.assertEqual(tuple(merged.shape), (1, height, width, 3))
@@ -227,18 +268,18 @@ class TestPixelRegression(unittest.TestCase):
     def test_overlap_zero_and_blend_variants_roundtrip(self):
         image = _gradient(96, 96)
         # overlap_div 大于边长/网格 → overlap=0，块间无重叠。
-        tiles, tile_info, _, _ = _split(
+        tiles, tile_info, _ = _split(
             image, base_tile=48, base_overlap=0, max_tiles=3,
             overlap_div_x=64, overlap_div_y=64,
         )
         self.assertEqual(tile_info["overlap"], 0)
-        self.assertEqual(tile_info["actual_tile_count"], 4)
+        self.assertEqual(tile_info["tile_count"], 4)
         merged, info = _merge(tiles, tile_info, "sine", 1.0)
         self.assertIn("overlap=0", info)
         self.assertLess((merged - image).abs().max().item(), 1e-5)
 
         # 有重叠时：sine 羽化强度 0、blend_mode=none 都应退化为归一化平均并还原原图。
-        tiles, tile_info, _, _ = _split(image, base_tile=48, base_overlap=8, max_tiles=3)
+        tiles, tile_info, _ = _split(image, base_tile=48, base_overlap=8, max_tiles=3)
         self.assertGreater(tile_info["overlap"], 0)
         for blend_mode, feather in (("sine", 0.5), ("sine", 0.0), ("none", 1.0)):
             with self.subTest(blend_mode=blend_mode, feather=feather):
@@ -249,15 +290,14 @@ class TestPixelRegression(unittest.TestCase):
 
     def test_batch_and_list_split_merge_are_equivalent(self):
         image = _gradient(160, 128, batch=2)
-        tiles_b, info_b, text_b, scaled_b = _split(image, align=16)
-        tiles_l, info_l, text_l, scaled_l = _split_list(image, align=16)
+        tiles_b, info_b, text_b = _split(image)
+        tiles_l, info_l, text_l = _split_list(image)
 
         self.assertIsInstance(tiles_l, list)
         self.assertEqual(len(tiles_l), tiles_b.shape[0])
         self.assertTrue(all(tuple(t.shape) == (1,) + tuple(tiles_b.shape[1:]) for t in tiles_l))
         self.assertEqual(info_b, info_l)
         self.assertEqual(text_b, text_l)
-        self.assertTrue(torch.equal(scaled_l, scaled_b))
 
         stacked = torch.cat(tiles_l, dim=0)
         self.assertTrue(torch.allclose(stacked, tiles_b, atol=1e-6, rtol=0),
@@ -273,11 +313,12 @@ class TestPixelRegression(unittest.TestCase):
 
     def test_color_match_batch_and_list_are_equivalent(self):
         image = _gradient(160, 128, batch=2)
-        tiles, tile_info, _, _ = _split(image, align=16)
-        positions = tile_info["actual_tile_count"]
+        tiles, tile_info, _ = _split(image)
+        positions = tile_info["tile_count"]
         corrupt = _corrupt_tiles(tiles, tile_info["batch_size"], positions)
         corrupt_list = [corrupt[i:i + 1] for i in range(corrupt.shape[0])]
 
+        out_b = None
         for method, reference in (("auto", image), ("overlap", None)):
             with self.subTest(method=method):
                 out_b, info_b = cm.AdaptiveTileColorMatch().match(
@@ -311,10 +352,10 @@ class TestPixelRegression(unittest.TestCase):
 
     def test_merge_rescales_model_changed_tile_resolution(self):
         image = _gradient(160, 160)
-        tiles, tile_info, _, _ = _split(image, align=16)
-        # 模拟模型链把块改成了第三种分辨率（既不是 proc 也不是 tile）。
-        changed_h = max(1, tile_info["proc_height"] * 3 // 4)
-        changed_w = max(1, tile_info["proc_width"] * 3 // 4)
+        tiles, tile_info, _ = _split(image)
+        # 模拟模型链把块改成了第三种分辨率（既不是原始块尺寸也不是 2x）。
+        changed_h = max(1, tile_info["tile_height"] * 3 // 4)
+        changed_w = max(1, tile_info["tile_width"] * 3 // 4)
         changed = at._scale_image(tiles, changed_w, changed_h, "bilinear")
         self.assertEqual(tuple(changed.shape[1:3]), (changed_h, changed_w))
 
@@ -326,7 +367,7 @@ class TestPixelRegression(unittest.TestCase):
 
     def test_merge_rejects_wrong_tile_count(self):
         image = _gradient(128, 96)
-        tiles, tile_info, _, _ = _split(image)
+        tiles, tile_info, _ = _split(image)
         with self.assertRaisesRegex(ValueError, "块数量不匹配"):
             _merge(tiles[:-1], tile_info, "sine", 1.0)
 
@@ -335,7 +376,7 @@ class TestPixelRegression(unittest.TestCase):
     def test_merge_output_scale_split_is_default_backcompat(self):
         """默认 output_scale='split' 行为与历史版本一致：块缩放回 tile 尺寸。"""
         image = _gradient(160, 160)
-        tiles, tile_info, _, _ = _split(image, align=16)
+        tiles, tile_info, _ = _split(image)
         upscaled = at._scale_image(tiles, tiles.shape[2] * 2, tiles.shape[1] * 2, "bilinear")
         merged, info = _merge(upscaled, tile_info, "sine", 1.0)
         self.assertEqual(tuple(merged.shape), tuple(image.shape))
@@ -344,41 +385,21 @@ class TestPixelRegression(unittest.TestCase):
     def test_merge_output_scale_auto_preserves_model_upscale(self):
         """auto：块被放大模型 2x 放大后，合并输出 2x 分辨率而非缩回原尺寸。"""
         image = _gradient(256, 256)
-        tiles, tile_info, _, _ = _split(image, base_tile=128, base_overlap=16,
-                                        max_tiles=3, align=1, min_tile_size=0)
+        tiles, tile_info, _ = _split(image, base_tile=128, base_overlap=16, max_tiles=3)
         upscaled = at._scale_image(tiles, tiles.shape[2] * 2, tiles.shape[1] * 2, "bilinear")
         merged, info = _merge(upscaled, tile_info, "sine", 1.0, "auto")
         self.assertEqual(tuple(merged.shape), (1, 512, 512, 3))
         self.assertIn("保留放大模型分辨率", info)
 
-    def test_merge_output_scale_auto_with_target_tile(self):
-        """auto 应以「送模型的块尺寸 proc」为基准推导比例，而非真实块 tile。
-
-        场景：split 时 target_tile=768 把块缩到 768 送模型，模型再 2x 放大到
-        1536。真实块 tile=425，若用 in_w/tile_w 会得到 3.6x（错），
-        用 in_w/proc_w=1536/768 得到 2x（对）。
-        """
-        image = _gradient(800, 800)
-        tiles, tile_info, _, _ = _split(image, base_tile=512, base_overlap=64,
-                                        max_tiles=2, align=1, min_tile_size=0,
-                                        target_tile=768)
-        self.assertEqual(tile_info["proc_width"], 768)
-        upscaled = at._scale_image(tiles, tiles.shape[2] * 2, tiles.shape[1] * 2, "bilinear")
-        merged, info = _merge(upscaled, tile_info, "sine", 1.0, "auto")
-        self.assertEqual(tuple(merged.shape), (1, 1600, 1600, 3))
-        self.assertIn("2x2", info)
-
     def test_merge_output_scale_batch_and_list_equivalent(self):
         """放大模式下 batch 与 list 两条链路输出逐元素一致。"""
         image = _gradient(256, 256)
-        tiles_b, info_b, _, _ = _split(image, base_tile=128, base_overlap=16,
-                                       max_tiles=3, align=1, min_tile_size=0)
-        tiles_l, info_l, _, _ = _split_list(image, base_tile=128, base_overlap=16,
-                                            max_tiles=3, align=1, min_tile_size=0)
+        tiles_b, info_b, _ = _split(image, base_tile=128, base_overlap=16, max_tiles=3)
+        tiles_l, info_l, _ = _split_list(image, base_tile=128, base_overlap=16, max_tiles=3)
         up_b = at._scale_image(tiles_b, tiles_b.shape[2] * 2, tiles_b.shape[1] * 2, "bilinear")
         up_l = [at._scale_image(t, t.shape[2] * 2, t.shape[1] * 2, "bilinear") for t in tiles_l]
-        merged_b, info_b2 = _merge(up_b, info_b, "sine", 1.0, "auto")
-        merged_l, info_l2 = at.AdaptiveTileMergeList().merge_list(
+        merged_b, _ = _merge(up_b, info_b, "sine", 1.0, "auto")
+        merged_l, _ = at.AdaptiveTileMergeList().merge_list(
             up_l, [info_l], ["sine"], [1.0], ["auto"]
         )
         self.assertEqual(tuple(merged_b.shape), tuple(merged_l.shape))
@@ -386,7 +407,7 @@ class TestPixelRegression(unittest.TestCase):
 
     def test_merge_output_scale_invalid_rejected(self):
         image = _gradient(128, 96)
-        tiles, tile_info, _, _ = _split(image)
+        tiles, tile_info, _ = _split(image)
         with self.assertRaisesRegex(ValueError, "output_scale"):
             _merge(tiles, tile_info, "sine", 1.0, "bogus")
         with self.assertRaisesRegex(ValueError, "output_scale"):
@@ -397,39 +418,26 @@ class TestPixelRegression(unittest.TestCase):
     def test_merge_output_scale_auto_rejects_nonuniform_scale(self):
         """auto：模型把横纵放大成不同倍率（改变宽高比）时应明确报错。"""
         image = _gradient(160, 160)
-        tiles, tile_info, _, _ = _split(image)
+        tiles, tile_info, _ = _split(image)
         nonuniform = at._scale_image(
             tiles, tiles.shape[2] * 2, int(tiles.shape[1] * 1.5), "bilinear"
         )
-        with self.assertRaisesRegex(ValueError, "横纵放大比例不一致"):
+        with self.assertRaisesRegex(ValueError, "统一倍率不一致"):
             _merge(nonuniform, tile_info, "sine", 1.0, "auto")
 
     def test_merge_output_scale_auto_tolerates_pixel_rounding(self):
         """auto：模型输出尺寸取整造成 1 像素差异（在容差内）时仍正常拼接。"""
         image = _gradient(160, 160)
-        tiles, tile_info, _, _ = _split(image)
+        tiles, tile_info, _ = _split(image)
         upscaled = at._scale_image(tiles, tiles.shape[2] * 2, tiles.shape[1] * 2, "bilinear")
         rounded = upscaled[:, :-1, :, :]  # 高度少 1 像素，模拟输出取整
         merged, info = _merge(rounded, tile_info, "sine", 1.0, "auto")
-        # 高度按实际推导比例 (2*tile_h-1)/tile_h 取整：160 * 115/58 ≈ 317
-        self.assertEqual(tuple(merged.shape), (1, 317, 320, 3))
+        # 统一倍率 S = (58*116 + 58*115) / (2*58^2) = 115.5/58
+        # 画布 160 * S = 318.62 → map_coord half-up 为 319。
+        self.assertEqual(tuple(merged.shape), (1, 319, 319, 3))
         self.assertIn("保留放大模型分辨率", info)
-
-    def test_merge_output_scale_auto_non_square_target_tile(self):
-        """target_tile 把非正方形块拉伸为正方形送模型后，auto 仍按 2x 还原几何。"""
-        image = _gradient(800, 600)
-        tiles, tile_info, text, _ = _split(
-            image, base_tile=512, base_overlap=64, max_tiles=2,
-            align=1, min_tile_size=0, target_tile=768,
-        )
-        self.assertEqual(tile_info["proc_width"], 768)
-        self.assertEqual(tile_info["proc_height"], 768)
-        self.assertNotEqual(tile_info["tile_width"], tile_info["tile_height"])
-        self.assertIn("拉伸", text)
-        upscaled = at._scale_image(tiles, tiles.shape[2] * 2, tiles.shape[1] * 2, "bilinear")
-        merged, info = _merge(upscaled, tile_info, "sine", 1.0, "auto")
-        self.assertEqual(tuple(merged.shape), (1, 1200, 1600, 3))
-        self.assertIn("2x2", info)
+        self.assertIn("已按 Region 尺寸缩放", info)
+        self.assertTrue(torch.isfinite(merged).all())
 
     # ---------- 输入校验 ----------
 
@@ -437,7 +445,7 @@ class TestPixelRegression(unittest.TestCase):
         image = _gradient(64, 64)
         with self.assertRaisesRegex(TypeError, "浮点"):
             _split(image.mul(255).to(torch.uint8))
-        tiles, tile_info, _, _ = _split(image)
+        tiles, tile_info, _ = _split(image)
         with self.assertRaisesRegex(TypeError, "浮点"):
             _merge(tiles.to(torch.uint8), tile_info, "sine", 1.0)
 
@@ -458,9 +466,9 @@ class TestPixelRegression(unittest.TestCase):
 
     def test_merge_rejects_invalid_tile_info_and_blend_params(self):
         image = _gradient(128, 96)
-        tiles, tile_info, _, _ = _split(image)
-        bad = {k: v for k, v in tile_info.items() if k != "final_width"}
-        with self.assertRaisesRegex(ValueError, "final_width"):
+        tiles, tile_info, _ = _split(image)
+        bad = {k: v for k, v in tile_info.items() if k != "source_width"}
+        with self.assertRaisesRegex(ValueError, "source_width"):
             _merge(tiles, bad)
         with self.assertRaisesRegex(ValueError, "blend_mode"):
             _merge(tiles, tile_info, "average", 1.0)
@@ -471,7 +479,7 @@ class TestPixelRegression(unittest.TestCase):
 
     def test_bf16_roundtrip(self):
         image = _gradient(128, 96).to(torch.bfloat16)
-        tiles, tile_info, _, _ = _split(image)
+        tiles, tile_info, _ = _split(image)
         self.assertEqual(tiles.dtype, torch.bfloat16)
         merged, _ = _merge(tiles, tile_info, "sine", 1.0)
         self.assertEqual(merged.dtype, torch.bfloat16)
@@ -481,7 +489,7 @@ class TestPixelRegression(unittest.TestCase):
 
     def test_fp16_roundtrip_interior_accuracy(self):
         image = _gradient(128, 96).to(torch.float16)
-        tiles, tile_info, _, _ = _split(image)
+        tiles, tile_info, _ = _split(image)
         self.assertEqual(tiles.dtype, torch.float16)
         merged, _ = _merge(tiles, tile_info, "sine", 1.0)
         self.assertEqual(merged.dtype, torch.float16)
@@ -496,17 +504,9 @@ class TestPixelRegression(unittest.TestCase):
         """回归：fp16 下 sine 权重在四角乘积（约 1e-10）曾下溢为 0，weights 兜底成 1
         后角落像素变黑；改为 FP32 生成权重并累加后，全图都在误差界内。"""
         image = _gradient(128, 96).to(torch.float16)
-        tiles, tile_info, _, _ = _split(image)
+        tiles, tile_info, _ = _split(image)
         merged, _ = _merge(tiles, tile_info, "sine", 1.0)
         self.assertLess((merged.float() - image.float()).abs().max().item(), 2e-2)
-
-    def test_fp16_scaled_roundtrip_is_finite(self):
-        image = _gradient(160, 160).to(torch.float16)
-        tiles, tile_info, _, _ = _split(image, align=16)
-        self.assertEqual(tiles.dtype, torch.float16)
-        merged, _ = _merge(tiles, tile_info, "sine", 1.0)
-        self.assertEqual(tuple(merged.shape), tuple(image.shape))
-        self.assertTrue(torch.isfinite(merged).all())
 
     # ---------- List 链路内存优化：不整批 cat / clone ----------
 
@@ -533,22 +533,19 @@ class TestPixelRegression(unittest.TestCase):
             return original(tensors, *args, **kwargs)
         return guarded
 
-    def test_split_list_without_scaling_returns_views(self):
-        """无需缩放时 List 分块是原图的切片视图，不额外分配整图副本。"""
+    def test_split_list_returns_source_views(self):
+        """List 分块是原图的切片视图，不额外分配整图副本。"""
         image = _gradient(128, 96)
-        tiles_l, tile_info, _, _ = _split_list(image)
-        self.assertEqual(tile_info["proc_width"], tile_info["tile_width"])
-        self.assertEqual(tile_info["proc_height"], tile_info["tile_height"])
+        tiles_l, tile_info, _ = _split_list(image)
+        self.assertEqual(tiles_l[0].shape[1], tile_info["tile_height"])
         base_ptr = image.untyped_storage().data_ptr()
         for tile in tiles_l:
             self.assertEqual(tile.untyped_storage().data_ptr(), base_ptr)
 
     def test_list_merge_does_not_concatenate_tiles(self):
         image = _gradient(160, 128, batch=2)
-        tiles_b, info_b, _, _ = _split(image, align=16)
-        tiles_l, info_l, _, _ = _split_list(image, align=16)
-        self.assertTrue(info_b["proc_width"] != info_b["tile_width"]
-                        or info_b["proc_height"] != info_b["tile_height"])
+        tiles_b, info_b, _ = _split(image)
+        tiles_l, info_l, _ = _split_list(image)
 
         original_cat = torch.cat
         with mock.patch.object(
@@ -564,10 +561,10 @@ class TestPixelRegression(unittest.TestCase):
 
     def test_list_merge_resizes_per_tile_without_cat(self):
         image = _gradient(160, 160)
-        tiles_b, tile_info, _, _ = _split(image, align=16)
+        tiles_b, tile_info, _ = _split(image)
         tiles_l = [tiles_b[i:i + 1] for i in range(tiles_b.shape[0])]
-        changed_h = max(1, tile_info["proc_height"] * 3 // 4)
-        changed_w = max(1, tile_info["proc_width"] * 3 // 4)
+        changed_h = max(1, tile_info["tile_height"] * 3 // 4)
+        changed_w = max(1, tile_info["tile_width"] * 3 // 4)
         changed_b = at._scale_image(tiles_b, changed_w, changed_h, "bilinear")
         changed_l = [at._scale_image(t, changed_w, changed_h, "bilinear") for t in tiles_l]
 
@@ -587,8 +584,8 @@ class TestPixelRegression(unittest.TestCase):
 
     def test_list_color_match_does_not_concatenate_tiles(self):
         image = _gradient(160, 128, batch=2)
-        tiles, tile_info, _, _ = _split(image, align=16)
-        positions = tile_info["actual_tile_count"]
+        tiles, tile_info, _ = _split(image)
+        positions = tile_info["tile_count"]
         corrupt = _corrupt_tiles(tiles, tile_info["batch_size"], positions)
         corrupt_list = [corrupt[i:i + 1] for i in range(corrupt.shape[0])]
 
@@ -625,13 +622,146 @@ class TestPixelRegression(unittest.TestCase):
     def test_list_color_match_single_tile_reuses_input_views(self):
         """单块（overlap 无约束）时 List 颜色匹配原样返回视图，不复制整批。"""
         image = _gradient(64, 64)
-        tiles_l, tile_info, _, _ = _split_list(image, base_tile=128)
-        self.assertEqual(tile_info["actual_tile_count"], 1)
+        tiles_l, tile_info, _ = _split_list(image, base_tile=128)
+        self.assertEqual(tile_info["tile_count"], 1)
         out_l, info = cm.AdaptiveTileColorMatchList().match_list(
             tiles_l, [tile_info], ["overlap"], [1.0]
         )
         self.assertIn("没有可用的重叠区域", info)
         self.assertEqual(out_l[0].data_ptr(), tiles_l[0].data_ptr())
+
+    # ---------- 阶段 3：Region 级 Mask 与 1px 重叠安全 ----------
+
+    def test_region_mask_feathers_only_adjacent_edges_and_caches(self):
+        device = torch.device("cpu")
+        dtype = torch.float32
+        cache = {}
+        ones = at._get_region_mask(
+            4, 5, False, False, False, False, "sine", 1.0, device, dtype, cache
+        )
+        self.assertTrue(torch.equal(ones, torch.ones_like(ones)))
+
+        left = at._get_region_mask(
+            4, 4, True, False, False, False, "sine", 1.0, device, dtype, cache
+        )
+        x_left = left[0, 0, :, 0]
+        self.assertAlmostEqual(x_left[0].item(), 0.0, places=6)
+        self.assertAlmostEqual(x_left[-1].item(), 1.0, places=6)
+        self.assertTrue(bool((x_left[1:] > x_left[:-1]).all()))
+
+        right = at._get_region_mask(
+            4, 4, False, True, False, False, "sine", 1.0, device, dtype, cache
+        )
+        x_right = right[0, 0, :, 0]
+        self.assertAlmostEqual(x_right[0].item(), 1.0, places=6)
+        self.assertAlmostEqual(x_right[-1].item(), 0.0, places=6)
+        self.assertTrue(bool((x_right[:-1] > x_right[1:]).all()))
+
+        both = at._get_region_mask(
+            4, 4, True, True, True, True, "sine", 1.0, device, dtype, cache
+        )
+        self.assertAlmostEqual(both[0, 0, 0, 0].item(), 0.0, places=6)
+        self.assertTrue(bool((both[:, 1:-1, 1:-1, :] > 0).all()))
+        cached = at._get_region_mask(
+            4, 4, True, True, True, True, "sine", 1.0, device, dtype, cache
+        )
+        self.assertIs(cached, both)
+        self.assertEqual(len(cache), 4)
+
+        none_blend = at._get_region_mask(
+            4, 4, True, True, True, True, "none", 1.0, device, dtype, cache
+        )
+        self.assertTrue(torch.equal(none_blend, torch.ones_like(none_blend)))
+
+    def test_merge_1px_overlap_roundtrip_is_safe(self):
+        """实际重叠 1px 的边界不启用正弦羽化，不会产生 0 权重。"""
+        image = _gradient(199, 100)
+        tile_info = at.build_tile_info(
+            199, 100, 100, 100, 1,
+            [(0, 0, 100, 100), (99, 0, 199, 100)],
+        )
+        tiles = torch.cat(
+            [image[:, y0:y1, x0:x1, :] for x0, y0, x1, y1 in tile_info["coords"]],
+            dim=0,
+        )
+        self.assertEqual(tiles.shape[0], 2)
+        flags = at._mask_edge_flags(
+            at._geometry.resolve_output_geometry(tile_info, 100, 100, "split")["regions"]
+        )
+        self.assertFalse(any(any(flag.values()) for flag in flags))
+
+        merged, info = _merge(tiles, tile_info, "sine", 1.0)
+        self.assertEqual(tuple(merged.shape), tuple(image.shape))
+        self.assertTrue(torch.isfinite(merged).all())
+        self.assertLess((merged - image).abs().max().item(), 1e-5)
+        self.assertNotIn("overlap=0", info)
+
+    def test_merge_2px_overlap_roundtrip_is_safe(self):
+        """重叠 >= 2px 时正弦羽化在重叠列上始终有正权重。"""
+        image = _gradient(198, 100)
+        tile_info = at.build_tile_info(
+            198, 100, 100, 100, 2,
+            [(0, 0, 100, 100), (98, 0, 198, 100)],
+        )
+        tiles = torch.cat(
+            [image[:, y0:y1, x0:x1, :] for x0, y0, x1, y1 in tile_info["coords"]],
+            dim=0,
+        )
+        flags = at._mask_edge_flags(
+            at._geometry.resolve_output_geometry(tile_info, 100, 100, "split")["regions"]
+        )
+        self.assertTrue(flags[0]["right"])
+        self.assertTrue(flags[1]["left"])
+        merged, _ = _merge(tiles, tile_info, "sine", 1.0)
+        self.assertEqual(tuple(merged.shape), tuple(image.shape))
+        self.assertTrue(torch.isfinite(merged).all())
+        self.assertLess((merged - image).abs().max().item(), 1e-5)
+
+    def test_merge_rejects_zero_weight_or_nonfinite_result(self):
+        image = _gradient(128, 96)
+        tiles, tile_info, _ = _split(image)
+        with mock.patch.object(
+            at, "_get_region_mask",
+            side_effect=lambda rh, rw, *args, **kwargs: torch.zeros(
+                (1, rh, rw, 1), dtype=torch.float32
+            ),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                _merge(tiles, tile_info, "sine", 1.0)
+        message = str(ctx.exception)
+        self.assertIn("权重无效", message)
+        self.assertIn("包围盒", message)
+        self.assertIn(f"{96 * 128} 个输出像素", message)
+
+        nan_tiles = tiles.clone()
+        nan_tiles[0, 0, 0, 0] = float("nan")
+        with self.assertRaisesRegex(ValueError, "权重无效|非有限"):
+            _merge(nan_tiles, tile_info, "sine", 1.0)
+
+    def test_merge_resample_method_controls_region_scaling(self):
+        image = _gradient(160, 160)
+        tiles, tile_info, _ = _split(image)
+        changed_h = max(1, tile_info["tile_height"] * 3 // 4)
+        changed_w = max(1, tile_info["tile_width"] * 3 // 4)
+        changed = at._scale_image(tiles, changed_w, changed_h, "bilinear")
+        merged, info = at.AdaptiveTileMerge().merge(
+            changed, tile_info, "sine", 1.0, "split", "bilinear"
+        )
+        self.assertEqual(tuple(merged.shape), tuple(image.shape))
+        self.assertTrue(torch.isfinite(merged).all())
+        self.assertIn("bilinear", info)
+
+        changed_l = [changed[i:i + 1] for i in range(changed.shape[0])]
+        merged_l, info_l = at.AdaptiveTileMergeList().merge_list(
+            changed_l, [tile_info], ["sine"], [1.0], ["split"], ["bilinear"]
+        )
+        self.assertEqual(info_l, info)
+        self.assertTrue(torch.allclose(merged_l, merged, atol=1e-6, rtol=0))
+
+        with self.assertRaisesRegex(ValueError, "resample_method"):
+            at.AdaptiveTileMerge().merge(
+                changed, tile_info, "sine", 1.0, "split", "bogus"
+            )
 
 
 if __name__ == "__main__":

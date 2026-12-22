@@ -1,18 +1,40 @@
 # ComfyUI-AdaptiveTile
 
-从分块放大工作流中提取出来的自适应分块插件。输入一张图，自动推算分块网格、重叠与块尺寸，把图切成适合送模型的块，采样后再羽化拼回整图。
+从分块放大工作流中提取出来的自适应分块插件。输入一张图，自动推算分块网格、重叠与块尺寸，按原始几何切出真实切片送模型；模型输出后按统一几何与 Region 级羽化重建整图。
 
-> Adaptive image tiling for ComfyUI: automatic grid/overlap calculation, aligned tiles, sine-feathered merge, tile / single-image color matching, batch and low-VRAM list modes, and an in-node A/B image compare viewer.
+> Adaptive image tiling for ComfyUI: automatic grid/overlap calculation, pure tile slicing, unified geometry with scalar scaling, sine-feathered region reconstruction, tile / single-image color matching, batch and low-VRAM list modes, and an in-node A/B image compare viewer.
 
-> 详细操作说明（Alt+滚轮缩放、左键平移、复位判定、颜色匹配选型与 FAQ）见 **[docs/USAGE.md](docs/USAGE.md)**。
+> 详细操作说明（Alt+滚轮缩放、左键平移、复位判定、颜色匹配选型、2.0 迁移与 FAQ）见 **[docs/USAGE.md](docs/USAGE.md)**。
 
 [![ComfyUI Registry](https://img.shields.io/badge/Registry-eyeya--adaptive--tile-2f6fed)](https://registry.comfy.org/nodes/eyeya-adaptive-tile)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-1.3.1-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
+[![Version](https://img.shields.io/badge/Version-2.0.0-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
 
 ## 更新日志
 
-### v1.3.1（当前版本）
+### v2.0.0（当前版本）
+
+2.0 是一次架构重构：**AdaptiveTile 只负责分块几何、分块元数据（`tile_info`）与图像重建**，不再负责模型输入尺寸适配。Split 只做纯切片，Merge 只根据原始块几何与模型输出尺寸做几何重建；Resize / Pad / 模型 / 几何恢复等「模型适配器」由外部节点负责。
+
+**破坏性变更与迁移**
+
+- **Split / SplitList 改为纯切片**：删除 `align`、`min_tile_size`、`target_tile`、`target_megapixels`、`upscale_method` 与 `scaled_image` 输出。输出固定为 3 个槽位：`tiles`、`tile_info`、`info`。每个切片与原图对应坐标区域逐像素一致，不再对齐、缩放或输出整图。
+- **`tile_info` 升级到 v2**：只保留纯几何白名单字段（`version`、`source_width`、`source_height`、`tile_width`、`tile_height`、`overlap`、`batch_size`、`actual_cols`、`actual_rows`、`tile_count`、`coords`）；`proc_*`、`target_tile`、`upscale_method` 等字段移除。旧 v1 元数据会被直接拒绝并提示重新运行 Split。
+- **Params 删除 `align` / `min_tile_size`**：输出仍保留 10 个槽位，索引 3/4 改名为 `deprecated_proc_width` / `deprecated_proc_height`（恒返回 0），`cols` / `rows` / `tile_count` / `planned_grid_cells` / `info` 槽位与顺序不变，旧连线不会错位。
+- **Merge / MergeList / ColorMatch / ColorMatchList 新增 `resample_method`**（默认 `lanczos`，追加在参数末尾）；`output_scale` 保留 `split` / `auto`，改为共享统一几何入口（`tile_geometry.resolve_output_geometry`）：统一标量倍率、half-up 全局坐标映射、按 Region 独立缩放。
+- **旧工作流迁移**：
+  - Split 的 `scaled_image` 连线请改接原图（`LoadImage` 输出）；`examples/05` 已改写。
+  - 需要对齐 / 缩放 / 固定输入分辨率时，在 Split 与模型之间接外部适配器（如 `ImageScale` / `Pad` / 模型专用适配器），并在模型之后把输出恢复到与原始块几何对应的尺寸再接入 Merge。
+  - UI 格式旧工作流的旧控件前缀位置不变，前端会为新增尾部控件补默认值；API 格式旧 prompt 需补上新增的必填控件 `resample_method`（旧版可能也未带 `output_scale`），否则 ComfyUI 在提交阶段报 `required_input_missing`。
+
+**主要改进**
+
+- 新增纯 Python 几何模块 `tile_geometry.py`：`map_coord()` 全局唯一 half-up 取整入口、`resolve_uniform_scale()` 最小二乘统一标量倍率（2px 容差，超差明确报错）、两层 `tile_info` 校验（结构字段 + 逐行逐列覆盖扫描）、`resolve_output_geometry()` 统一输出 `mode / scale / out_w / out_h / out_coords / regions / has_actual_overlap`。
+- **Merge 重构**：按每块自己的 Region 尺寸缩放（不再先缩到统一 `out_tile` 再裁剪，消除映射取整造成的 1px 空隙）；Mask 按 Region 生成并缓存，只为**实际邻接**的边羽化（图像外边界权重 1；实际重叠 < 2px 的边界不羽化，避免两端权重为 0 的正弦衰减）；移除 `clamp(min=1e-5)`；FP32 累加后严格检查权重 `> 0` 且有限，失败时报告无效像素数与包围盒并抛 `ValueError`。
+- **ColorMatch 重构**：与 Merge 共用同一几何入口，不再自行计算倍率与坐标；输出块尺寸恒等于输入块尺寸；`resample_method` 用于参考图缩放与 Region 目标尺寸适配。
+- 测试扩充到 **174 项**（新增 `tests/test_tile_geometry.py` 43 项，重写像素回归与集成测试）；真实 ComfyUI 0.49.0 冒烟测试 9 项全部通过；CUDA 基准覆盖 2048×2048 fp32/fp16 与 4096×4096 fp16。
+
+### v1.3.1
 
 配合放大模型的校验与提示增强：
 
@@ -86,11 +108,11 @@ git clone https://github.com/eyeyaya/ComfyUI-AdaptiveTile
 
 | 节点 | 显示名 | 作用 |
 |---|---|---|
-| `AdaptiveTileParams` | 自适应分块参数 | 只算参数，不接触图像 |
-| `AdaptiveTileSplit` | 自适应分块切图 | batch 切图，块一次性输出 |
-| `AdaptiveTileSplitList` | 自适应分块切图-逐块省显存 | list 切图，下游逐块推理 |
-| `AdaptiveTileMerge` | 自适应分块拼图 | 拼回 batch 链路的结果 |
-| `AdaptiveTileMergeList` | 自适应分块拼图-逐块版 | 拼回 list 链路的结果 |
+| `AdaptiveTileParams` | 自适应分块参数 | 只算几何参数（网格、块尺寸、重叠、坐标摘要），不接触图像 |
+| `AdaptiveTileSplit` | 自适应分块切图 | batch 纯切片，块一次性输出（不缩放、不对齐） |
+| `AdaptiveTileSplitList` | 自适应分块切图-逐块省显存 | list 纯切片（原图切片视图），下游逐块推理 |
+| `AdaptiveTileMerge` | 自适应分块拼图 | 按 `tile_info` 与统一几何重建 batch 链路结果 |
+| `AdaptiveTileMergeList` | 自适应分块拼图-逐块版 | 按 `tile_info` 重建 list 链路结果 |
 | `AdaptiveTileColorMatch` | 分块颜色匹配 | 拼图前逐块校正色差（参考图对齐 / 重叠区自洽），batch 链路 |
 | `AdaptiveTileColorMatchList` | 分块颜色匹配-逐块版 | 分块颜色匹配的 list 版本，配合 `AdaptiveTileMergeList` |
 | `AdaptiveTileImageColorMatch` | 图像颜色匹配 | 单张 / 批量整图向参考图调色（不经过分块），支持均值/标准差与直方图匹配 |
@@ -99,19 +121,20 @@ git clone https://github.com/eyeyaya/ComfyUI-AdaptiveTile
 ## 快速上手（Batch 链路，5 步）
 
 1. 添加 `Load Image` 和 `AdaptiveTileSplit`，把 `Load Image` 的 `IMAGE` 接到 `AdaptiveTileSplit` 的 `image`。
-2. `AdaptiveTileSplit` 的 4 个输出按顺序是 `tiles / tile_info / info / scaled_image`：
-   - `tiles` → `VAE Encode` 的 `pixels`
+2. `AdaptiveTileSplit` 的 3 个输出按顺序是 `tiles / tile_info / info`：
+   - `tiles` → 模型链（VAE Encode / 采样器 / 放大模型等）；若模型要求固定输入尺寸或块边长对齐，在 `tiles` 后接外部适配器（Resize / Pad 等）
    - `tile_info` 先留着，第 4 步接给拼图节点（`TILE_INFO` 是专用类型，不会误连到 IMAGE）
    - `info` 可接 `Preview Any`（或任意文本显示节点）查看参数摘要
-   - `scaled_image` 先留着，做原图细节融合时用
-3. 接 `VAE Encode → KSampler（或带 ControlNet 的采样链）→ VAE Decode`。
+3. 接模型链，例如 `VAE Encode → KSampler（或带 ControlNet 的采样链）→ VAE Decode`。
 4. 添加 `AdaptiveTileMerge`：
-   - `tiles` ← `VAE Decode` 的 `IMAGE`
+   - `tiles` ← 模型链输出（若模型改变了块分辨率，按需选择 `output_scale` 与 `resample_method`）
    - `tile_info` ← 第 1 步那个 `AdaptiveTileSplit` 的 `tile_info`
-   - `blend_mode`、`feather_strength` 保持默认（`sine` / `1.0`）
+   - `blend_mode`、`feather_strength` 保持默认（`sine` / `1.0`）；`output_scale` 默认 `split`（输出原图分辨率）；`resample_method` 默认 `lanczos`
 5. `AdaptiveTileMerge` 的 `image` → `Save Image` / `Preview Image`。
 
-**原图细节/颜色融合**：把 `scaled_image` 与拼图结果一起接 `ImageBlend`（或 `ColorMatch`）。`target_megapixels=0` 时 `scaled_image` 就是原图，尺寸与拼图结果天然一致；`>0` 时它是缩放后的控制底图，也正好和拼图结果同尺寸。
+> **2.0 注意**：Split 不再做对齐 / 缩放。如果下游 VAE 或模型要求块边长为 8 的倍数、固定分辨率（如 Qwen / 放大模型），请在 Split 与模型之间插入外部适配器；并确保模型输出恢复到与原始块几何对应的尺寸再接入 Merge（详见下文「配合放大模型」）。
+
+**原图细节/颜色融合**：2.0 起不再输出 `scaled_image`。直接把 `Load Image` 的 `IMAGE`（或 Split 输入端分支的原图）接到 `ImageBlend` 或 `ColorMatch` 的 `reference` 即可。`output_scale=split` 时拼图结果与原图同尺寸，可直接混合；`auto` 模式下 `ColorMatch` 会按统一几何把参考图缩放到映射后的画布尺寸后裁切。
 
 **低显存链路**只换两个节点：`AdaptiveTileSplit` → `AdaptiveTileSplitList`，`AdaptiveTileMerge` → `AdaptiveTileMergeList`，参数完全相同。请成对连接，不要跨链路混接。List 模式降低的是**推理阶段**的峰值显存，拼图阶段仍需整图画布，详见下文 List 节点说明。
 
@@ -124,32 +147,33 @@ git clone https://github.com/eyeyaya/ComfyUI-AdaptiveTile
 **接入位置**
 
 ```text
-AdaptiveTileSplit ─ tiles ─→ 采样链 ─→ AdaptiveTileColorMatch ─ tiles ─→ AdaptiveTileMerge
-        └─ tile_info ──────────────────────────→ tile_info ────────────────↗
-        └─ scaled_image ────────→ reference（可选，img2img 时推荐接上）
+AdaptiveTileSplit ─ tiles ─→ 模型链 ─→ AdaptiveTileColorMatch ─ tiles ─→ AdaptiveTileMerge
+        ├─ tile_info ──────────────────────────→ tile_info ────────────────↗
+        └─（原图分支）Load Image ──────→ reference（可选，img2img 时推荐接上）
 ```
 
-List 链路同理：`AdaptiveTileSplitList → 采样链 → AdaptiveTileColorMatchList → AdaptiveTileMergeList`。
+List 链路同理：`AdaptiveTileSplitList → 模型链 → AdaptiveTileColorMatchList → AdaptiveTileMergeList`。
 
 **输入 / 输出**
 
-- 输入：`tiles`（来自采样链的 IMAGE）、`tile_info`（来自同一次 split）、`reference`（可选 IMAGE，可直接接 split 的 `scaled_image` 或原图）。
-- 参数：`method`（`auto` / `reference` / `overlap`，默认 `auto`）、`strength`（0–1，默认 1.0，0 即关闭）、`output_scale`（`split` / `auto`，默认 `split`）。
+- 输入：`tiles`（来自模型链的 IMAGE）、`tile_info`（来自同一次 split）、`reference`（可选 IMAGE，可直接接 `Load Image` 原图；Split 2.0 不再输出 `scaled_image`）。
+- 参数：`method`（`auto` / `reference` / `overlap`，默认 `auto`）、`strength`（0–1，默认 1.0，0 即关闭）、`output_scale`（`split` / `auto`，默认 `split`）、`resample_method`（`nearest-exact` / `bilinear` / `area` / `bicubic` / `lanczos`，默认 `lanczos`）。
 - 输出：`tiles`（与输入同结构、同数量的块）与 `info`（方法、增益 / 偏置范围、是否跳过等摘要）。
-- 不改变块的数量、尺寸与顺序；模型链改变了块分辨率也会按实际尺寸处理，再交给拼图节点还原。
+- 颜色匹配的输出块尺寸**恒等于输入块尺寸**，不缩放归位；几何解析与 Merge 共用 `tile_geometry.resolve_output_geometry()`，保证两者对倍率、画布、坐标、Region 的理解完全一致。
 
 **两种校正方式**
 
 | 方法 | 原理 | 适用场景 |
 |---|---|---|
-| `reference` 参考图对齐 | 每块按 `tile_info` 的 `coords` 在参考图上裁出对应区域（自动缩放到块尺寸），逐通道做均值 / 标准差匹配（Reinhard 式仿射） | 有原图 / 低降噪 img2img 放大时最稳，不受邻块影响、无累积误差 |
+| `reference` 参考图对齐 | 按 `tile_info` 的 `coords`（`auto` 下为映射后的坐标）在参考图上裁出对应 Region（自动缩放到目标尺寸），逐通道做均值 / 标准差匹配（Reinhard 式仿射） | 有原图 / 低降噪 img2img 放大时最稳，不受邻块影响、无累积误差 |
 | `overlap` 重叠区自洽 | 用已知 `coords` / `overlap` 找相邻块重叠区，约束「校正后重叠区均值与标准差一致」，再以「整体均值 / 对比度不漂移」定标，全局最小二乘一次解出每块的 gain / bias | 没有参考图（纯 txt2img 或只有采样结果）时使用；与块顺序无关，3×3 及以上网格稳定 |
 
 - `auto`：接入 `reference` 时用参考图对齐，否则用重叠区自洽。`method=reference` 但未接参考图时会自动回退到 `overlap` 并在 `info` 说明。
 - 保护范围：增益限制在 `1/1.6–1.6`；纯色块只调偏置不加增益；`overlap` 单块或无有效重叠时原样输出并在 `info` 说明；校正后数值截断到 `[0,1]`（发生截断时 `info` 会提示）。
 - `strength` 线性混合：`0` 原样输出，`0.5` 取一半校正量，可通过 `info` 里的增益 / 偏置范围判断是否需要调低。
 - 参考图 batch 为 1 时自动广播到所有 batch；batch 不一致（既不是 1 也不等于分块 batch）时按序号循环取参考帧并在 `info` 说明。
-- `output_scale`：配合放大模型时设为 `auto`，颜色匹配会保留放大模型放大后的块尺寸（并据此放大参考图裁切坐标）；默认 `split` 按原始分块坐标 / 分辨率裁切参考图。颜色匹配始终「输出尺寸 = 输入块尺寸」，不做缩放归位，归位交给拼图节点。
+- `output_scale`：与 Merge 的统一几何一致。`split`（默认）按原图分辨率裁切参考图；`auto` 根据输入块尺寸与原始块尺寸求统一标量倍率，把参考图缩放到映射后的画布尺寸并按映射后的 Region 裁切，保留放大模型的块尺寸。
+- `resample_method`：参考图缩放与 Region target 尺寸适配（target 尺寸与输入块尺寸不一致时）使用的插值方法，默认 `lanczos`。
 
 ## 图像颜色匹配（AdaptiveTileImageColorMatch）
 
@@ -231,11 +255,11 @@ LoadImage B ─┴─→ AdaptiveTileCompare.image_b ──→ image_b（可继�
 
 | 文件 | 链路 | 说明 |
 |---|---|---|
-| `01_split_merge_roundtrip.json` | LoadImage → AdaptiveTileSplit → AdaptiveTileMerge → SaveImage | 不加载模型，直接验证切块/拼接几何，输出与输入同尺寸 |
+| `01_split_merge_roundtrip.json` | LoadImage → AdaptiveTileSplit → AdaptiveTileMerge → SaveImage | 不加载模型，直接验证切块/拼接几何，输出与输入同尺寸、逐像素一致 |
 | `02_tiling_img2img.json` | LoadImage → AdaptiveTileSplit → VAEEncode → KSampler → VAEDecode → AdaptiveTileMerge → SaveImage | 图生图分块放大（batch 链路） |
 | `03_tiling_img2img_lowvram.json` | 同上，换成 AdaptiveTileSplitList / AdaptiveTileMergeList | 逐块推理省显存链路 |
 | `04_image_compare.json` | 两张 LoadImage → AdaptiveTileCompare | 直接体验图像对比查看、三种对比模式、图像缩放/平移与当前帧下载（把两张图换成自己的即可） |
-| `05_tile_color_match.json` | LoadImage → AdaptiveTileSplit → VAEEncode → KSampler → VAEDecode → **AdaptiveTileColorMatch**（`reference` 接 split 的 `scaled_image`）→ AdaptiveTileMerge → SaveImage | 分块图生图 + 拼前色差校正；默认 `method=auto` 走参考图对齐，断开 `reference` 并改 `overlap` 可体验无参考图自洽校正 |
+| `05_tile_color_match.json` | LoadImage → AdaptiveTileSplit → VAEEncode → KSampler → VAEDecode → **AdaptiveTileColorMatch**（`reference` 接 LoadImage 原图）→ AdaptiveTileMerge → SaveImage | 分块图生图 + 拼前色差校正；默认 `method=auto` 走参考图对齐，断开 `reference` 并改 `overlap` 可体验无参考图自洽校正 |
 | `06_image_color_match.json` | 两张 LoadImage → **AdaptiveTileImageColorMatch** → SaveImage，结果与参考图同时接 AdaptiveTileCompare | 单图整体调色；默认 `mean_std`，改 `histogram` 可对比直方图匹配效果 |
 
 使用前只需：
@@ -244,16 +268,22 @@ LoadImage B ─┴─→ AdaptiveTileCompare.image_b ──→ image_b（可继�
 2. 把 `CheckpointLoaderSimple` 里的模型名换成你机器上任意带 VAE 的 SD / SDXL 模型（示例 01 / 04 / 06 不需要模型）；
 3. 图生图建议 `denoise` 保持 0.25–0.45：太低细节不变，太高会改变画面内容；提示词按需要修改。
 
-示例的详细说明与颜色匹配参数调法见 [docs/USAGE.md §4](docs/USAGE.md#4-示例工作流说明)。
+示例的详细说明、2.0 迁移要点与颜色匹配参数调法见 [docs/USAGE.md §4](docs/USAGE.md#4-示例工作流说明) 与 [§6](docs/USAGE.md#6-20-迁移指南)。
 
-## 核心概念：真实块 vs 处理块
+## 核心概念：原始块几何、统一倍率与 Region
 
-这是理解所有参数的钥匙：
+2.0 移除了「处理块（proc）」概念，所有节点只围绕一个统一的几何体系工作：
 
-- **真实块** `tile_width × tile_height`：按目标图宽高反推，恰好 `cols × rows` 块盖满整图。切块坐标和拼图还原都用它。
-- **处理块** `proc_width × proc_height`：真实块按 `align` 和 `min_tile_size` 调整后、**实际送进 VAE 的尺寸**。它可能与真实块差几像素（例如 740 → 736），拼图前会缩放回真实块尺寸。
-
-拼图用的坐标始终是真实块的坐标，所以处理块的缩放不会影响最终拼接几何。
+- **原始块几何** `tile_width × tile_height`：按目标图宽高反推，恰好 `actual_cols × actual_rows` 个位置盖满整图。Split 切出的每个 tile 就是原图对应坐标区域的**真实切片**，与原图逐像素一致；Merge 用同一份几何重建。
+- **`tile_info` v2**：只保存纯几何信息，字段白名单为 `version`（=2）、`source_width`、`source_height`、`tile_width`、`tile_height`、`overlap`、`batch_size`、`actual_cols`、`actual_rows`、`tile_count`（单图位置数；总块数 = `batch_size × tile_count`）、`coords`（行优先 `[x0, y0, x1, y1]`）。
+  - **结构校验**：字段齐全且类型 / 范围合法；`x1 - x0 == tile_width`、`y1 - y0 == tile_height`；坐标唯一、行优先；网格完整（`tile_count == actual_cols × actual_rows == len(coords)`，无缺格）。
+  - **覆盖校验**：逐行按 `x0` 排序扫描、逐列按 `y0` 排序扫描，要求从 `0` 到 `source` 无空洞。
+  - 不要求实际重叠与名义 `overlap` 完全相等（贴边回退会让实际重叠略有差异）；v1 元数据直接拒绝并提示重新运行 Split。
+- **统一输出几何**（`output_scale`）：
+  - `split`（默认）：`scale = 1`，输出画布 `source_width × source_height`，使用原始 `coords`。若模型链改变了块分辨率，每块按自己的 Region 尺寸缩放（`resample_method`）后再拼接。
+  - `auto`：由输入块尺寸 `(in_w, in_h)` 与原始块尺寸 `(tile_w, tile_h)` 用最小二乘求**统一标量倍率** `S = (Wt·Wo + Ht·Ho) / (Wt² + Ht²)`；用全局唯一的 half-up `map_coord(v, S) = floor(v·S + 0.5)` 映射所有坐标，输出画布 `map(source_w, S) × map(source_h, S)`。要求 `|Wo - map(Wt, S)| ≤ 2px` 且 `|Ho - map(Ht, S)| ≤ 2px`，否则报错（含期望 / 实际输出尺寸、推导倍率、宽高误差与容差）。
+  - 映射后每个 Region 的尺寸可能因取整相差 1px：每块按自己的 Region 尺寸缩放，消除「先缩到统一块尺寸再裁剪」造成的 1px 空隙。
+- **外部适配器职责**：模型要求固定输入分辨率 / 对齐时在 Split 后做输入适配（Resize / Pad）；模型输出后恢复到「每块尺寸 = 原始块尺寸 × 统一倍率」的几何对应关系再接入 Merge / ColorMatch。Merge 与 ColorMatch 都通过 `tile_geometry.resolve_output_geometry()` 解释几何，不允许非等比缩放、不允许混合块尺寸。
 
 推导公式（与参考工作流一致）：
 
@@ -265,12 +295,11 @@ overlap     = max((W // cols) // overlap_div_x, (H // rows) // overlap_div_y)
 overlap     = min(overlap, min(W, H) - 1)          # 防止极端宽高比越界
 tile_width  = ceil((W + overlap * (cols - 1)) / cols)
 tile_height = ceil((H + overlap * (rows - 1)) / rows)
-proc        = max(align, min_tile_size, round(tile / align) * align)
 ```
 
 ## 通用参数
 
-`AdaptiveTileParams`、`AdaptiveTileSplit`、`AdaptiveTileSplitList` 共有以下 7 个参数：
+`AdaptiveTileParams`、`AdaptiveTileSplit`、`AdaptiveTileSplitList` 共有以下 5 个几何参数（`AdaptiveTileParams` 另需 `width` / `height`）：
 
 | 参数 | 默认值（范围） | 说明 |
 |---|---|---|
@@ -279,24 +308,22 @@ proc        = max(align, min_tile_size, round(tile / align) * align)
 | `max_tiles` | 3（1–16） | 单边最大块数，是 `cols`/`rows` 的上限。3 表示最多 3×3=9 块 |
 | `overlap_div_x` | 8（2–64） | 决定横向重叠：`overlap = (W//cols)//div_x`。8 ≈ 12.5% 重叠；显存吃紧改 12 ≈ 8.3% |
 | `overlap_div_y` | 8（2–64） | 同上，纵向。注意 overlap 取横纵两者的 **max**，是共用值 |
-| `align` | 16（1–128） | 送模型前把块边长对齐到它的倍数。16 对应潜空间 8× 下采样的 2 个像素，一般别动 |
-| `min_tile_size` | 64（0–8192） | 处理块的最小边长，防止极小块触发 VAE 最小边长限制。只影响送模型的尺寸，拼图时会还原；0 表示只按 align 对齐 |
 
 ### 典型尺寸参考（默认参数）
 
-| 输入尺寸 | 实际网格 | 真实块 | 处理块 | 重叠 | 块数 |
-|---|---|---|---|---|---|
-| 512×512 | 1×1 | 512×512 | 512×512 | 64 | 1（不切） |
-| 1024×1024 | 1×1 | 1024×1024 | 1024×1024 | 128 | 1（不切） |
-| 1280×720 | 2×1 | 685×720 | 688×720 | 90 | 2 |
-| 2048×2048 | 3×3 | 740×740 | 736×736 | 85 | 9 |
-| 3840×2160 | 3×3 | 1387×827 | 1392×832 | 160 | 9 |
-| 4096×4096 | 3×3 | 1479×1479 | 1472×1472 | 170 | 9 |
-| 7000×5000 | 3×3 | 2528×1861 | 2528×1856 | 291 | 9 |
+| 输入尺寸 | 实际网格 | 原始块（切片尺寸） | 重叠 | 位置数（单图） |
+|---|---|---|---|---|
+| 512×512 | 1×1 | 512×512 | 64 | 1（不切） |
+| 1024×1024 | 1×1 | 1024×1024 | 128 | 1（不切） |
+| 1280×720 | 2×1 | 685×720 | 90 | 2 |
+| 2048×2048 | 3×3 | 740×740 | 85 | 9 |
+| 3840×2160 | 3×3 | 1387×827 | 160 | 9 |
+| 4096×4096 | 3×3 | 1479×1479 | 170 | 9 |
+| 7000×5000 | 3×3 | 2528×1861 | 291 | 9 |
 
 7000×5000 调参对比：
 
-| 改动 | 网格 | 真实块 | 块数 |
+| 改动 | 网格 | 原始块 | 位置数 |
 |---|---|---|---|
 | 默认 | 3×3 | 2528×1861 | 9 |
 | `max_tiles=4` | 4×4 | 1914×1414 | 16 |
@@ -310,15 +337,7 @@ proc        = max(align, min_tile_size, round(tile / align) * align)
 - `base_tile` / `base_overlap` 只影响网格估算；若网格数已被 `max_tiles` 封顶，再改可能看不到变化（例如 7000×5000、`max_tiles=3` 时 `base_tile=1536` 与默认结果相同）。
 - 想降显存又不动块数 → `overlap_div` 8→12（重叠变小，接缝风险略增）。
 - 接缝明显 → `overlap_div` 改小（6 或 4），并保持 `blend_mode=sine`、`feather_strength=1.0`。
-- 图很大但只想按 4MP 处理 → `target_megapixels=4`，拼完后按 `info` 提示再缩回原尺寸。
-
-`AdaptiveTileSplit` / `AdaptiveTileSplitList` 另外还有：
-
-| 参数 | 默认值（范围） | 说明 |
-|---|---|---|
-| `target_tile` | 0（0–8192） | 0=不缩放；>0 时把每块缩放到该边长再送模型（配合 Kandinsky ImageSR2 / VOSR2 等要求固定输入分辨率的放大模型） |
-| `target_megapixels` | 0.0（0–256） | 0=不缩放；>0 时按 `mp × 1024 × 1024` 缩放控制图（对应原工作流 ResizeImageMaskNode）。缩放后的整图从 `scaled_image` 输出 |
-| `upscale_method` | lanczos | `nearest-exact / bilinear / area / bicubic / lanczos` |
+- 图很大但想先缩到较小控制底图再切 → 在 `AdaptiveTileSplit` 之前接原生 `ImageScale` / `ResizeImageMaskNode` 缩放输入图（Split 只按输入图切片）；要还原原图尺寸，在拼图后再缩放回去。
 
 拼图节点（`AdaptiveTileMerge` / `AdaptiveTileMergeList`）的参数：
 
@@ -326,19 +345,26 @@ proc        = max(align, min_tile_size, round(tile / align) * align)
 |---|---|---|
 | `blend_mode` | sine | `sine`（正弦羽化）或 `none`（直接平均） |
 | `feather_strength` | 1.0（0–1） | 羽化强度插值。1=完整正弦权重，0=平坦平均（等效 none） |
-| `output_scale` | split | `split`=输出原始分块分辨率；`auto`=从块实际尺寸自动推导放大比例，保留放大模型输出分辨率 |
+| `output_scale` | split | `split`=输出原图分辨率（块缩回原始块尺寸）；`auto`=从输入块尺寸与原始块尺寸推导统一标量倍率，输出放大后的分辨率 |
+| `resample_method` | lanczos | 块尺寸与 Region 尺寸不一致时的重采样方法：`nearest-exact / bilinear / area / bicubic / lanczos` |
 
 ### 配合放大模型（Kandinsky ImageSR2 / VOSR2 等）
 
-当分块送入**放大模型**（而非图生图采样器）时，模型会把每块放大到更高的分辨率。默认的 `output_scale=split` 会在合并时把块缩回原始分块尺寸，从而丢失放大后的分辨率。正确做法：
+2.0 把「模型输入适配」交给外部适配器，把「输出几何重建」交给 Merge 的统一几何。放大模型链路的完整流程：
 
-1. **split 端**：若放大模型要求固定输入分辨率，设 `target_tile` 为模型要求的边长（如 ImageSR2 常用 768、VOSR2 常用 1024），让每块先缩放到该尺寸再送模型；不要求固定尺寸则保持 0。注意：实际块不是正方形时会被拉伸为 `target_tile × target_tile` 的正方形送入模型，`info` 输出会给出提示；merge 端 `output_scale=auto` 拼回时会恢复原宽高比，但拉伸对纹理 / 物体形状的影响需自行用实际图像验证。
-2. **merge 端**：把 `output_scale` 设为 `auto`（推荐），合并节点会以「送模型的块尺寸」为基准推导放大比例，输出放大模型的真实分辨率。`auto` 要求横纵放大比例一致（允许模型输出取整造成的 2 像素以内误差）；若模型把块输出成不同宽高比，会明确报错而不是静默拼接出被拉伸的图。
-3. **颜色匹配端（可选）**：若在放大模型之后还要做分块颜色匹配（消除块间色差），把颜色匹配节点的 `output_scale` 也设为 `auto`，它会保留放大后的块尺寸并据此裁切参考图，避免「缩回原始尺寸再放大」的插值损失。
+1. **输入适配（外部）**：Split 输出的是原图真实切片（例如 2048×2048 → 3×3 块 740×740），可能不满足放大模型要求的固定输入分辨率（ImageSR2 常用 768、VOSR2 常用 1024）或对齐要求。在 Split 与放大模型之间接 Resize / Pad 适配器，把每块调整为模型要求的输入尺寸。请保持等比缩放或 pad，不要非等比拉伸单块。
+2. **模型输出几何恢复（外部）**：模型输出后，用适配器把结果恢复到与原始块几何对应的尺寸。要求**每块输出尺寸 = 原始块尺寸 × 统一放大倍率**：例如原始块 740、2× 放大的目标几何就是每块 1480×1480；若模型内部以 768 输入产出 1536，适配器需要把它恢复到 1480×1480（或裁切 / 缩放到该尺寸）。
+3. **Merge 端**：
+   - `output_scale=auto`（推荐，保留放大分辨率）：Merge 以「输入块尺寸 ÷ 原始块尺寸」推导统一标量倍率 `S`，重建放大后的画布、坐标与 Region，输出放大后的分辨率（如 2048 → 4096）。`auto` 要求横纵倍率一致（允许取整 2px 误差），且所有输入块尺寸一致；否则明确报错。
+   - `output_scale=split`（默认）：把每块按自己的 Region 尺寸缩放回原始块尺寸后拼回原图分辨率；若模型放大了块，相当于丢弃放大后的分辨率。适合「模型只做中间处理、最终仍要原尺寸」的场景。
+   - 块尺寸与 Region 不一致时使用节点的 `resample_method`（默认 `lanczos`）重采样。
+4. **颜色匹配端（可选）**：若在放大模型之后还要做分块颜色匹配（消除块间色差），把颜色匹配节点的 `output_scale` 也设为 `auto`。它与 Merge 共用同一几何入口，会保留放大后的块尺寸，把参考图缩放到映射后的画布尺寸并按映射后的 Region 裁切；`resample_method` 控制参考图缩放与 Region target 适配的插值方法。
 
-`auto` 的推导基准是 `proc` 尺寸（真正送模型的块尺寸，含 `target_tile` 与 `align` 缩放），因此「先按 `target_tile=768` 缩到 768 送模型、模型再 2× 放大到 1536」时，`auto` 正确得到 2×，而非用真实块尺寸除出来的错误比例。
+示例：2048×2048 原图 → Split 3×3 块 740×740 → 外部适配器送入放大模型并恢复每块为 1480×1480 → ColorMatch(`output_scale=auto`) 保持 1480 块 → Merge(`output_scale=auto`) 输出 4096×4096。
 
-拼接在 FP32 精度下生成 sine 权重并累加画布，最后再转回输入 dtype（FP16 / BF16 输入也会得到 FP32 的融合结果再转回，避免低精度累加误差与角落权重下溢）；多个 batch 帧逐帧独立写入画布，互不影响。
+> 如果模型输出没有恢复几何（例如仍为 1536×1536），`auto` 会按 1536/740 ≈ 2.076× 推导并输出对应尺寸（≈4250×4250），而不是 2×。请务必用适配器恢复几何；`split` 模式下未恢复则会被整体缩回 740×740，导致内容被压缩。
+
+拼接在 FP32（至少）精度下生成 Region 权重并累加画布，最后再转回输入 dtype（FP16 / BF16 输入也会得到 FP32 的融合结果再转回）；多个 batch 帧逐帧独立写入画布，互不影响。
 
 ## 节点详解
 
@@ -346,101 +372,124 @@ proc        = max(align, min_tile_size, round(tile / align) * align)
 
 纯计算，**不接触图像**，用于预先看参数或接回原生节点。
 
-输入：`width`、`height` + 7 个通用参数。
+输入：`width`、`height` + 5 个通用几何参数。
 
-输出 10 个：
+输出 10 个槽位（顺序与 1.x 完全一致，旧工作流连线不会错位）：
 
 | 输出 | 说明 |
 |---|---|
-| `tile_width` / `tile_height` | 真实块尺寸 |
-| `overlap` | 真实重叠像素（已钳制到短边以内） |
-| `proc_width` / `proc_height` | 送模型的处理块尺寸 |
+| `tile_width` / `tile_height` | 原始块（切片）尺寸 |
+| `overlap` | 名义重叠像素（已钳制到短边以内） |
+| `deprecated_proc_width` / `deprecated_proc_height` | 2.0 保留的弃用占位（原 `proc_width` / `proc_height`），恒返回 0；模型输入尺寸适配改在外部完成 |
 | `cols` / `rows` | **实际**网格行列数 |
-| `tile_count` | **实际**块数 = `len(coords)` |
+| `tile_count` | 单图位置数 = `len(coords)`（总块数 = batch × tile_count） |
 | `planned_grid_cells` | 规划网格数 `cols × rows`，可能因边缘贴边回退而与 `tile_count` 不同 |
-| `info` | 可读摘要，含重叠、步长、对齐倍数及各类提示 |
+| `info` | 可读摘要：目标尺寸、规划 / 实际网格、实际块、重叠、规划步长、总块数及各类提示 |
 
 ### AdaptiveTileSplit
 
-输入：`image` + 7 个通用参数 + `target_tile` + `target_megapixels` + `upscale_method`。
+输入：`image` + 5 个通用几何参数（不再有 `align` / `min_tile_size` / `target_tile` / `target_megapixels` / `upscale_method`）。
 
-输出 4 个：
+输出 3 个：
 
-- `tiles`：`[N,H,W,C]` batch 张量，N 块一起输出
-- `tile_info`：元数据字典（坐标、尺寸、batch 等，带 `version` 字段），**必须传给对应的 merge / 颜色匹配节点**；节点会校验版本与字段（缺失、类型错误、坐标越界都会报错并指出字段名）
-- `info`：摘要
-- `scaled_image`：缩放后的整图；`target_megapixels=0` 时原样透传，可直接接 ImageBlend / ColorMatch
+- `tiles`：`[N,H,W,C]` batch 张量，N 块一起输出；每块是原图对应坐标区域的**真实切片**，与原图逐像素一致
+- `tile_info`：`tile_info` v2 元数据字典（字段见「核心概念」），**必须传给对应的 Merge / ColorMatch 节点**；节点会严格校验结构与覆盖，缺字段、类型错误、坐标越界、网格不完整都会报错并指出字段名；v1 元数据会被拒绝并提示重新运行 Split
+- `info`：参数摘要
+
+Split 不做任何对齐、缩放或整图预处理，也不再输出 `scaled_image`；原图可直接从 `Load Image`（或 Split 输入端分支）取用。
 
 ### AdaptiveTileSplitList
 
 输入参数与 `AdaptiveTileSplit` 完全相同，唯一区别是 `tiles` 输出为 **Image List**（N 个 `[1,H,W,C]`）。下游 VAE Encode / Sampler / VAE Decode 会被 ComfyUI 逐块自动迭代，**推理阶段**的显存峰值只取决于单块大小。
 
-分块列表本身仍要占内存：无需缩放时各块是原图的切片视图，不额外分配；需要对齐缩放时才会为每块生成新张量（合计约一份整图）。
-
-其余三个输出（`tile_info`、`info`、`scaled_image`）对下游仍是单个值，`scaled_image` 可直接接 ImageBlend。
-
-**拼图必须接 `AdaptiveTileMergeList`**，原因见下方"不要接原生节点"。
+分块列表本身仍要占内存：各块是原图的切片视图，不额外分配（Batch 版会 `torch.cat` 成整批）。其余两个输出 `tile_info`、`info` 对下游仍是单个值。**拼图必须接 `AdaptiveTileMergeList`**，原因见下方「不要接原生节点」。
 
 ### AdaptiveTileMerge
 
-输入：`tiles`（接 `AdaptiveTileSplit`）、`tile_info`（同一次 split 的输出）、`blend_mode`、`feather_strength`、`output_scale`。
+输入：`tiles`（接 `AdaptiveTileSplit` 或模型链输出）、`tile_info`（同一次 split 的输出）、`blend_mode`、`feather_strength`、`output_scale`、`resample_method`。
 
 输出：`image`（拼好的单张图）、`info`（摘要）。
 
-内部会校验块数量，不符时明确报错。块尺寸若被模型链改变（例如 Qwen Image 2.1 的 `TextEncodeQwenImage21` 会把参考图按 `resolution` 缩放，1728×1312 的块解码回来是 1184×896），会自动缩放回真实块尺寸再融合，并在 `info` 里说明。
+内部处理：
 
-`output_scale` 用于配合放大模型保留输出分辨率（见上文「配合放大模型」一节）：默认 `split` 输出原始分块分辨率；`auto` 自动推导放大比例。配合 Kandinsky ImageSR2 / VOSR2 等放大模型时用 `auto`，避免合并时把块缩回原始尺寸丢失放大后的分辨率。
+- 校验块数量（应为 `batch_size × tile_count`），不符时明确报错。
+- 调用 `tile_geometry.resolve_output_geometry()` 得到 `mode / scale / out_w / out_h / out_coords / regions / has_actual_overlap`。
+- 按每块自己的 Region 尺寸缩放（仅当输入块尺寸与 Region 不一致时，使用 `resample_method`），再逐块累加到各自帧的画布槽位。
+- **Region 级 Mask**：只为实际邻接（有正面积重叠）的边生成羽化权重；图像外边界权重恒为 1；实际重叠宽度 / 高度小于 2px 的边界不羽化（权重 1），避免 1px 重叠时正弦两端权重为 0 导致该像素无有效权重。双边邻接沿用 `sin(π·t)`，单边邻接使用 `sin(π/2·t)` 或其反向；权重在 float64 下计算后转累加精度，Mask 按 `(region_h, region_w, 四边邻接标记, blend_mode, feather_strength, device, dtype)` 缓存复用。
+- **严格结果校验**：FP32 累加后逐像素检查权重严格 `> 0` 且有限、累加结果有限；失败时统计无效像素数与包围盒并抛 `ValueError`，不再用 `weights == 0 → 1` 掩盖问题。
+- 多 batch 时各帧独立写入各自槽位，不会串帧。
 
-sine 权重与画布 / 权重累加至少用 FP32（最后转回输入 dtype），避免 FP16 下四角权重下溢变黑和低精度累加误差；多 batch 时各帧独立写入各自槽位，不会串帧。
+`output_scale` / `resample_method` 见上文「配合放大模型」一节。
 
 ### AdaptiveTileMergeList
 
-输入输出与 `AdaptiveTileMerge` 完全相同，区别是声明 `INPUT_IS_LIST = True`，ComfyUI 会把整批 tiles 一次性传入而非逐项调用。`tiles` 接 `AdaptiveTileSplitList` 的 `tiles`。
+输入输出与 `AdaptiveTileMerge` 完全相同，区别是声明 `INPUT_IS_LIST = True`，ComfyUI 会把整批 tiles 一次性传入而非逐项调用。`tiles` 接 `AdaptiveTileSplitList`（或 List 链路的模型输出）。
 
-合并逻辑与 `AdaptiveTileMerge` 共用同一个 `_merge_impl`，按 `tile_info` 的真实坐标还原，不受处理块缩放影响；数值结果与 batch 链路等价。List 输入按块视图逐块累加，**不会先把整批块 `cat` 成一个大张量**，比 Batch 链路少一份整图大小的峰值副本；需要缩放时逐块缩放，画布外只多一块临时张量。拼图阶段仍需要整图画布（FP32，含 1 通道权重画布）。
+合并逻辑与 `AdaptiveTileMerge` 共用同一个 `_merge_impl`，按 `tile_info` 的真实坐标与统一几何还原，数值结果与 Batch 链路等价。List 输入按块视图逐块累加，**不会先把整批块 `cat` 成一个大张量**，比 Batch 链路少一份整批副本；需要缩放时逐块缩放，画布外只多一块临时张量。拼图阶段仍需要整图画布（FP32，含 1 通道权重画布）。
 
 ## 推荐接法
 
 ```text
 常规 / 吞吐优先:
-  LoadImage → AdaptiveTileSplit → VAE Encode → Sampler → VAE Decode
-            → AdaptiveTileMerge → Save Image
-  如需保留原图色彩: scaled_image → ImageBlend（与拼图结果混合）
+  LoadImage → AdaptiveTileSplit → [外部输入适配器（可选）] → VAE Encode → Sampler → VAE Decode
+            → [外部几何恢复适配器（可选）] → AdaptiveTileMerge → Save Image
+  如需保留原图色彩: LoadImage IMAGE → ImageBlend（与拼图结果混合）
+  如需拼前色差校正: LoadImage IMAGE → AdaptiveTileColorMatch.reference
 
 超大图 / 显存紧张:
-  LoadImage → AdaptiveTileSplitList → VAE Encode → Sampler → VAE Decode
-            → AdaptiveTileMergeList → Save Image
+  LoadImage → AdaptiveTileSplitList → [外部适配器] → 模型链 → AdaptiveTileMergeList → Save Image
 ```
 
-**在已有工作流里替换**：从原工作流中删掉那一长串 MathExpression / GetNode / SetNode、原生 `SplitImageToTileList` 和 `ImageMergeTileList`，在同样的位置换成 `AdaptiveTileSplit`（控制图进来）与 `AdaptiveTileMerge`（采样解码后出去）。`tile_info` 必须和 `tiles` 来自同一次 split。若原来把缩放后的控制图另存了一份给 `ImageBlend`，直接用 `AdaptiveTileSplit` 的 `scaled_image` 即可。
+**在已有工作流里替换**：从原工作流中删掉那一长串 MathExpression / GetNode / SetNode、原生 `SplitImageToTileList` 和 `ImageMergeTileList`，在同样的位置换成 `AdaptiveTileSplit`（原图进来）与 `AdaptiveTileMerge`（模型输出出去）。`tile_info` 必须和 `tiles` 来自同一次 split。原来的 `scaled_image` 用途（原图融合 / 颜色匹配参考）改为直接接 `LoadImage` 原图。若模型需要固定输入尺寸或对齐，在 Split 后、模型前插入外部适配器，并在模型后恢复几何。
 
 **查看 `info`**：`info` 是 STRING，接 ComfyUI 的 `Preview Any`（或任意文本显示节点）即可在运行后看到摘要、实际块数和各类提示。
 
 ## 不要接原生 ImageMergeTileList
 
-原生 `ImageMergeTileList` 从**采样后第一块的实际尺寸**反推坐标网格。本插件的块被缩放到 `proc` 尺寸（如 740 → 736），而 `overlap` 按真实块尺寸计算，两者反推出的网格会不一致。
+原生 `ImageMergeTileList` 从**第一块的实际尺寸**反推坐标网格，无法获知 `tile_info` 里记录的真实几何。2.0 中在以下情况会直接错位：
 
-以 2048×2048、真实块 740、proc 块 736、overlap 85 为例：原生节点用 736 反推得到 `stride = 651`，整张图被切成 4×4=16 个坐标位，而 split 实际只切了 3×3=9 块 —— 数量与位置都会错位。请使用配套的 `AdaptiveTileMergeList`。
+- 模型链改变了块分辨率（split 模式需要按 Region 缩放回原始块尺寸）；
+- `output_scale=auto` 需要把原始 coords 按统一倍率映射并重建放大后的画布；
+- 网格存在贴边回退（实际 `coords` 与按第一块反推的规则网格不一致）。
+
+请始终使用配套的 `AdaptiveTileMergeList`（List 链路）或 `AdaptiveTileMerge`（Batch 链路）。
 
 ## 常见提示的含义
 
-`info` 输出里可能出现以下提示，均为预期行为：
+`info` 输出里可能出现以下提示，均为预期行为；违规输入会在校验阶段直接报错。
 
-- `处理块/真实块存在缩放误差，按 align=N 计算 round(a/N)*N`：真实块不是 align 的整数倍，处理块被 round 到邻近倍数（复刻原工作流行为）。提示里的 N 是当前 align 值，改 align 后提示会跟着变。
+Split / Params：
+
 - `overlap=0，羽化已禁用`：图像短边为 1 或 overlap 除数极大，没有重叠区域，直接平均。
-- `处理块远大于真实块，内容可能插值失真`：`min_tile_size` 把极小的真实块放大了很多，内容会插值模糊。
 - `宽高比极端，实际网格 AxB 偏离规划`：极端宽高比下 overlap 溢出到短轴，实际网格数远超规划，建议调整 `max_tiles` 或 `base_tile`。
-- `输入块 AxB 已缩放回 CxD（模型链改变了块分辨率）`：采样链把块改成了别的尺寸（如 Qwen Image 2.1 按 `resolution` 缩放参考图），merge 自动缩回真实块尺寸后拼接。结果尺寸不受影响；如果模型输出分辨率明显低于真实块，细节会受模型本身限制。
-- `如需还原缩放前尺寸，请在后续缩放到 XxY`：用了 `target_megapixels` 时，拼图结果是缩放后的尺寸。
+
+Merge：
+
+- `已按统一倍率 Nx 输出 WxH，保留放大模型分辨率`：`output_scale=auto` 按统一倍率映射并输出了放大后的画布。
+- `输入块 AxB 已缩放回 CxD（模型链改变了块分辨率，重采样 X）`：`split` 模式下输入块尺寸与原始块不符，已用 `resample_method` 缩放回对应 Region 尺寸后拼接；输出尺寸为原图分辨率。
+- `输入块 AxB 已按 Region 尺寸缩放（重采样 X）`：`auto` 模式下映射取整使相邻 Region 尺寸不同（或输入块与 Region 不符），已逐块缩放到各自 Region 尺寸。
+- `映射后无实际重叠，未启用羽化`：`overlap>0` 但映射后的 Region 之间没有正面积重叠（例如倍率很小导致取整后不重叠），按无羽化直接平均处理。
+- `合并失败：K 个输出像素权重无效（<= 0 或非有限值）或结果非有限，包围盒 x=[..)、y=[..)`：严格校验发现无效权重或非有限结果，报错并给出像素数与包围盒；请检查 `tile_info` 块几何与 `output_scale` / `resample_method`。
+- `overlap=0，无羽化`：名义无重叠，直接加权平均。
+
+ColorMatch：
+
+- `已按统一倍率 Nx 保留放大模型块尺寸`：`output_scale=auto` 下参考图按映射后的画布 / 坐标处理，输出块尺寸保持输入块尺寸。
+- `未接入 reference，已回退到 overlap`：`method=reference` 或 `auto` 未接参考图。
+- `没有可用的重叠区域（overlap=0 或单块），未做校正；可接入 reference 使用参考图对齐`：`overlap` 方法没有可用约束。
+- `超出 [0,1] 的数值已截断`、`参考图 batch N 与分块 batch M 不一致，按序号循环取参考帧`、`跳过 K 块（无重叠约束）` 等。
 
 ## 易踩的坑
 
 - **split 与 merge 必须成对**：`tile_info` 必须来自产生 `tiles` 的那次 split，采样不能改变 batch 大小，否则报错。
-- **`tile_info` 字段校验**：split 生成的 `tile_info` 带 `version` 字段；拼图与颜色匹配共用同一套校验，缺少必填字段、类型不对、坐标超出最终图 / 块尺寸、或 `version` 高于当前插件支持的版本时直接报错并指出具体字段（不再抛出裸 `KeyError`）。没有 `version` 的旧字典按版本 1 兼容。
+- **`tile_info` 升到 v2**：`tile_info` 只含几何白名单字段，拼图与颜色匹配共用同一套两层校验（结构 + 逐行逐列覆盖）；缺少必填字段、类型不对、坐标超出、网格不完整或 `version` 高于当前支持版本时直接报错并指出具体字段。**2.0 不再兼容 v1 元数据**，请重新运行 Split 生成新 `tile_info`。
 - **颜色匹配要接在采样链与拼图之间**：`tile_info` 同样要来自同一次 split；接在拼图之后再调色只能改变整体色调，无法消除接缝色差。List 链路请用 `AdaptiveTileColorMatchList`。
 - **两条链路不能混接**：`Split → MergeList` 或 `SplitList → Merge` 都会因块形态不符报错。
+- **外部适配器必须恢复几何**：模型链改变块分辨率或做放大时，输入块尺寸应满足「每块 = 原始块尺寸 × 统一倍率」（`auto` 会校验统一倍率与 2px 取整容差、并拒绝非等比缩放 / 混合块尺寸）；否则要么 `auto` 报错，要么 `split` 下内容被缩放变形。
+- **旧工作流升级 2.0**：`scaled_image` 输出已删除，原连线改接原图；`align` / `min_tile_size` / `target_tile` / `target_megapixels` / `upscale_method` 已删除，旧 UI 工作流里被删除的控件都在尾部、保留控件位置不变；新增的 `resample_method` 在 Merge / ColorMatch 参数末尾（默认 `lanczos`）。API 格式旧 prompt 需补上新必填控件。
+- **Split 切片不再对齐**：块尺寸可能不是 8 的倍数或模型要求的固定尺寸；若 VAE / 模型要求对齐，请在 Split 后接 Resize / Pad 适配器，并在模型输出后恢复几何。
+- **1px 实际重叠不羽化**：映射取整后相邻 Region 实际重叠仅 1px 时，该边权重恒为 1（避免两端为 0 的正弦衰减）；需要平滑过渡请保证 overlap 不小于 2px。
 - **`overlap_div` 调太大**（如 64）重叠接近 0，接缝可能可见。
-- **改 `align` 后 `info` 的处理块尺寸不变**：可能是数值巧合。例如真实块 604×1020 在 align=16 和 32 下都算出 608×1024。现在 `info` 会显式标出 `(对齐 N)` 方便确认。
 
 ## 测试
 
@@ -448,6 +497,7 @@ sine 权重与画布 / 权重累加至少用 FP32（最后转回输入 dtype）�
 
 ```bash
 python tests/test_adaptive_tile.py
+python tests/test_tile_geometry.py
 python tests/test_compare_viewer.py
 python tests/test_color_match.py
 python tests/test_image_color_match.py
@@ -459,13 +509,16 @@ python tests/test_benchmark.py
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-- `tests/test_adaptive_tile.py`：用 stub 模拟 torch / ComfyUI，验证公式、坐标、参数节点、List 节点解包、`tile_info` 的 `version` 字段与字段校验（缺字段 / 类型 / 几何 / 版本 / 参数范围）等 23 项逻辑，无需安装 ComfyUI。
-- `tests/test_compare_viewer.py`：验证对比节点输入输出定义、双侧透传、临时 PNG 保存、批次截断、单通道 / RGBA 及注册信息；用 ComfyUI 环境的 Python 运行可执行全部 7 项，缺少 numpy / Pillow 时自动跳过。
-- `tests/test_color_match.py`：用真实 torch 验证参考图对齐、重叠区自洽、强度混合、增益限幅、单块 / 无重叠跳过、多 batch 与参考图广播、模型改分辨率后的块尺寸保持、List / batch 数值等价、`tile_info` 缺字段 / 越界坐标 / 未来版本 / 非法 method 与 strength 的明确报错及注册信息，共 26 项；缺少 torch 时自动跳过。
-- `tests/test_image_color_match.py`：用真实 torch 验证单图均值/标准差匹配、直方图分布匹配、参考图缩放、batch 广播与循环取帧、通道保持、强度线性混合、缺少参考图报错及注册信息，共 12 项；缺少 torch 时自动跳过。
-- `tests/test_pixel_regression.py`：用真实 torch 验证 Split → Merge 的像素级往返（无缩放精确还原、proc 缩放误差上界）、多 batch、极端宽高比、overlap=0 与混合模式、Split / Merge / ColorMatch 的 Batch 与 List 两条链路逐元素一致、模型链改变块分辨率后的尺寸还原、错误块数 / 非法参数 / 非浮点输入报错、fp32 / fp16 / bf16 精度行为，以及 List 链路不做整批 `cat`、跳过块复用输入视图、无缩放分块为原图视图等内存特性，共 21 项；缺少 torch 时自动跳过。
-- `tests/test_comfy_integration.py`：用模拟 ComfyUI `map_node_over_list` / `merge_result_data` 规则的轻量执行器导入插件真实 `__init__.py`，验证 9 个节点注册与 List 声明、Batch / List 完整工作流（List 链路逐块调用采样器且输出与 Batch 逐像素一致）、`SplitList` 标量输出的包装/解包，以及 6 个示例工作流的节点、端口与控件数量一致性，共 6 项；缺少 torch / numpy / Pillow 时自动跳过。
-- `tests/test_benchmark.py`：验证基准脚本 `scripts/benchmark.py` 的用例表 Batch / List 成对、12 个用例都能在真实张量上跑通并产出指标、独立子进程 worker 返回合法 JSON、`main()` 输出 Markdown 表格与 List vs Batch 对比并可写 JSON、非法参数报错及内存读取 / 格式化辅助函数，共 9 项；缺少 torch 时自动跳过（含子进程用例，约耗时 10 秒）。
+当前全量 **174 项**（0 skipped）：
+
+- `tests/test_adaptive_tile.py`（27 项）：用 stub 模拟 torch / ComfyUI，验证公式、坐标、Params 输出槽位与弃用占位、Split / SplitList 纯切片与 v2 `tile_info`、List 节点解包、契约校验与参数报错等，无需安装 ComfyUI。
+- `tests/test_tile_geometry.py`（43 项）：纯 Python 验证 `map_coord` half-up、`resolve_uniform_scale` 最小二乘与 2px 容差、画布尺寸、`build_tile_info` / `validate_tile_info` 的结构与覆盖两层校验、`resolve_output_geometry` 的 split / auto / 取整 Region / 邻接标记 / 零尺寸与越界拒绝。
+- `tests/test_compare_viewer.py`（7 项）：对比节点输入输出定义、双侧透传、临时 PNG 保存、批次截断、单通道 / RGBA 及注册信息；缺少 numpy / Pillow 时跳过。
+- `tests/test_color_match.py`（31 项）：参考图对齐、重叠区自洽、强度混合、增益限幅、单块 / 无重叠跳过、多 batch 与参考图广播、List / batch 等价、`resample_method` 校验与透传、与 Merge 共用同一几何入口的跨节点一致性、v1 元数据拒绝、非法参数报错与注册信息。
+- `tests/test_image_color_match.py`（12 项）：单图均值/标准差匹配、直方图分布匹配、参考图缩放、batch 广播与循环取帧、通道保持、强度线性混合、缺少参考图报错及注册信息。
+- `tests/test_pixel_regression.py`（33 项）：Split 纯切片与原图逐像素一致、Split → Merge 像素级往返、多 batch、极端宽高比、overlap=0 与混合模式、Batch / List 逐元素一致、Region 级 Mask（只羽化邻接边 / 1px 重叠安全 / 缓存）、模型改变块分辨率后的 `resample_method` 缩放、无效权重 / NaN 结果报错与包围盒统计、v2 元数据校验报错、fp32 / fp16 / bf16 行为以及 List 链路不做整批 `cat` 等内存特性。
+- `tests/test_comfy_integration.py`（12 项）：用模拟 ComfyUI `map_node_over_list` / `merge_result_data` 规则的轻量执行器导入插件真实 `__init__.py`，验证 9 个节点注册与 List 声明、Batch / List 完整工作流逐像素一致、2x 放大链路 auto / split 重采样、旧工作流槽位与控件顺序兼容、基线示例仅 `scaled_image` 断链，以及 6 个示例工作流的节点、端口与控件数量一致性。
+- `tests/test_benchmark.py`（9 项）：基准脚本用例成对、12 个用例真实张量跑通、子进程 worker JSON、`main()` 表格与 Batch/List 对比、非法参数报错及内存读取 / 格式化辅助函数。
 
 ### 基准测试脚本（`scripts/benchmark.py`）
 
@@ -480,9 +533,11 @@ python scripts/benchmark.py --cases infer_batch,infer_list --json bench.json
 
 - 用例：`split_*`（只切块）、`infer_*`（切块 + 用 2× 块大小的临时工作区模拟模型前向，Batch 整批持有、List 逐块持有）、`merge_*`（切块 + 拼图）、`color_reference_*` / `color_overlap_*`（切块 + 偏色 + 颜色匹配）、`pipeline_*`（完整链路）。`*_batch` 与 `*_list` 成对，脚本会自动输出 List 相对 Batch 的峰值与耗时变化。
 - 没有 ComfyUI 环境时，缩放用 `F.interpolate` 替身（`lanczos` 映射为 `bicubic`），输出会注明，数值仅作近似参考；在 ComfyUI 的 Python 环境中运行则使用真实的 `comfy.utils.common_upscale`。
-- 本机 CUDA 环境 2048×2048、`repeats=1` 的示例量级（`stand-in` 缩放）：`infer_batch → infer_list` 峰值 fp32 271.8 → 172.0 MB（−36.7%）、fp16 135.9 → 87.0 MB（−36.0%）；`split_batch → split_list` 峰值 fp32 160.4 → 103.8 MB；`color_reference_batch → color_reference_list` 约 −5%。`merge_*` 与 `pipeline_*` 两者接近——拼图阶段仍然需要整批块 + 整图画布，`pipeline_*` 的模拟"采样"没有真实模型激活，List 的收益主要体现在 `infer_*` 所代表的推理阶段。
+- 2.0 实测参考（RTX 5060 Ti 8GB，真实 `comfy.utils.common_upscale`）：
+  - 4096×4096 fp16：`split` 208.6 → 96.0 MB（List −54.0%）、`infer` 546.6 → 233.7 MB（−57.2%）、`merge` 916.8 → 807.0 MB（−12.0%）、`color_reference` 496.5 → 358.9 MB（−27.7%）、`pipeline` 1142.1 → 1034.3 MB（−9.4%）。
+  - 2048×2048 fp16：`infer` 136.8 → 59.1 MB、`merge` 229.3 → 201.1 MB、`color_reference` 124.6 → 90.5 MB、`pipeline` 285.7 → 259.3 MB。List 峰值始终不高于 Batch，无显存回归。
 
-可选的真实 ComfyUI 冒烟测试（不参与 CI）：启动 ComfyUI 后运行 `python scripts/comfyui_smoke_test.py --url http://127.0.0.1:8188`，脚本会自动生成并上传测试图，验证节点注册、Batch / List 链路的 auto（参考图）与 overlap 模式逐像素一致，以及无缩放 Split → Merge 往返还原。
+可选的真实 ComfyUI 冒烟测试（不参与 CI）：启动 ComfyUI 后运行 `python scripts/comfyui_smoke_test.py --url http://127.0.0.1:8188`。脚本会自动生成并上传测试图，验证 2.0 节点接口（`/object_info`）、9 个节点注册、Batch/List 链路的 auto + 参考图与 overlap 模式逐像素一致、Split → 2x 放大 → ColorMatch(auto) → Merge(auto) 保留 2 倍分辨率且逐像素一致、旧 1.x 多余输入参数被忽略、旧 `scaled_image` 槽位 3 连线被校验拒绝，以及无缩放 Split → Merge 往返还原。
 
 GitHub Actions 的 `Tests` 工作流会在 push 到 `main`、PR 时安装 CPU 版 torch 与 numpy / Pillow，用单进程 `unittest discover` 跑完全部测试；若有任何用例被跳过会直接判定失败（防止假 torch 导致测试静默失效）。
 

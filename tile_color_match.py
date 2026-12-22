@@ -5,8 +5,8 @@
 按块做仿射校正 y = gain * x + bias（逐通道增益 + 偏置），选择两种方式之一：
 
   - reference：向参考图对齐。每块按 tile_info 里的真实 coords 在参考图上裁出
-    对应区域，逐通道做均值 / 标准差匹配（Reinhard 式）。有原图（如 img2img
-    低降噪放大时的 scaled_image）时最稳，不受邻块影响、无累积误差。
+    对应区域，逐通道做均值 / 标准差匹配（Reinhard 式）。接原图作为参考图
+    时最稳，不受邻块影响、无累积误差。
   - overlap：重叠区自洽。利用已知 coords / overlap 找出相邻块的重叠区域，
     以「变换后两块在重叠区的均值与标准差一致」为约束，加正则项把增益拉回 1、
     偏置拉回 0（防止整图整体漂移），全局最小二乘一次解出每块的 gain / bias。
@@ -17,19 +17,19 @@
 拼合后再调整只能改变整体色调，无法消除接缝。
 """
 
-import math
-
 import torch
 
 try:  # 作为包模块（ComfyUI 加载）时
+    from . import tile_geometry as _geometry
     from .adaptive_tile import (
         _as_image_tensor, _image_frames, _scale_image, validate_tile_info,
-        _resolve_output_scale, OUTPUT_SCALES,
+        UPSCALE_METHODS, OUTPUT_SCALES,
     )
 except ImportError:  # 独立脚本 / 单文件测试时
+    import tile_geometry as _geometry
     from adaptive_tile import (
         _as_image_tensor, _image_frames, _scale_image, validate_tile_info,
-        _resolve_output_scale, OUTPUT_SCALES,
+        UPSCALE_METHODS, OUTPUT_SCALES,
     )
 
 COLOR_MATCH_METHODS = ["auto", "reference", "overlap"]
@@ -225,22 +225,28 @@ def _format_ranges(gains, biases):
 
 def _color_match_core(
     tiles, tile_info, method="auto", strength=1.0, reference=None,
-    as_list=False, output_scale="split",
+    as_list=False, output_scale="split", resample_method="lanczos",
 ):
     """颜色匹配核心实现，batch 与 list 两个节点共用。
 
     List 输入按块视图直接处理：不再先 torch.cat 成整批再 clone 一份输出，
     只给实际校正过的块分配新张量，跳过的块复用原视图，降低拼图前的峰值显存。
 
-    output_scale 与 merge 节点一致：
-      - "split"（默认）：输出块缩放回原始 tile_w x tile_h（配合采样偏色校正）；
-      - "auto"：保留放大模型放大后的块尺寸，按放大比例重建参考图裁切坐标与
-        输出块尺寸（配合 Split→放大模型→ColorMatch→Merge 链路）。
+    几何解析与 Merge 共用 tile_geometry.resolve_output_geometry()：
+      - "split"（默认）：参考图按原图分辨率裁切；
+      - "auto"：按输入块尺寸与原始块尺寸求统一标量倍率，保留放大模型块尺寸，
+        参考图缩放到映射后的画布尺寸并按映射后的 Region 裁切；
+      - 输出块尺寸恒等于输入块尺寸 in_w x in_h；
+      - reference 缩放与 Region target 尺寸适配使用 resample_method（默认 lanczos）。
     """
     meta = validate_tile_info(tile_info)
     if method not in COLOR_MATCH_METHODS:
         raise ValueError(
             f"method 必须是 {COLOR_MATCH_METHODS} 之一，收到 {method!r}。"
+        )
+    if resample_method not in UPSCALE_METHODS:
+        raise ValueError(
+            f"resample_method 必须是 {UPSCALE_METHODS} 之一，收到 {resample_method!r}。"
         )
     if isinstance(strength, bool):
         raise ValueError(f"strength 必须是 0–1 之间的数字，收到 {strength!r}。")
@@ -252,17 +258,18 @@ def _color_match_core(
         ) from None
     if not (0.0 <= strength <= 1.0):
         raise ValueError(f"strength 必须在 0–1 之间，收到 {strength!r}。")
+    if output_scale is None:
+        output_scale = "split"
+    if output_scale not in OUTPUT_SCALES:
+        raise ValueError(
+            f"output_scale 必须是 {OUTPUT_SCALES} 之一，收到 {output_scale!r}。"
+        )
 
     frames, input_shape, device, dtype = _image_frames(tiles)
     count, in_h, in_w, channels = input_shape
 
-    final_w = meta["final_width"]
-    final_h = meta["final_height"]
     batch_size = meta["batch_size"]
     coords = meta["coords"]
-    scale_method = meta["upscale_method"]
-    proc_w = meta["proc_width"]
-    proc_h = meta["proc_height"]
 
     expected = batch_size * len(coords)
     if count != expected:
@@ -273,37 +280,20 @@ def _color_match_core(
             "List 链路请使用 AdaptiveTileColorMatchList。"
         )
 
-    # 解析输出尺寸策略，与 merge 一致。颜色匹配本质是「输出尺寸 = 输入块尺寸」，
-    # 不负责把块缩放归位，因此输出块尺寸恒等于输入块实际尺寸 (in_w x in_h)。
-    # output_scale 只影响两件事：参考图应缩放到哪个分辨率、裁切坐标用原始还是
-    # 放大后的。
-    scale_x, scale_y = _resolve_output_scale(output_scale, proc_w, proc_h, in_h, in_w)
-    if not (math.isfinite(scale_x) and math.isfinite(scale_y)):
-        raise ValueError(
-            f"output_scale 推导出的放大比例必须是有限数，收到 ({scale_x}, {scale_y})。"
-        )
-    if scale_x <= 0 or scale_y <= 0:
-        raise ValueError(
-            f"output_scale 放大比例必须 > 0，收到 ({scale_x}, {scale_y})。"
-        )
-    upscale_output = scale_x != 1.0 or scale_y != 1.0
-    # 输出块尺寸：始终跟随输入块实际尺寸，不缩放归位。
+    geometry = _geometry.resolve_output_geometry(meta, in_h, in_w, output_scale)
+    mode = geometry["mode"]
+    scale = geometry["scale"]
+    out_final_w = geometry["out_w"]
+    out_final_h = geometry["out_h"]
+    out_coords = geometry["out_coords"]
+    regions = geometry["regions"]
+    scale_method = resample_method
+
+    # 颜色匹配本质是「输出尺寸 = 输入块尺寸」，不负责把块缩放归位，
+    # 因此输出块尺寸恒等于输入块实际尺寸 (in_w x in_h)。
     out_tile_w = in_w
     out_tile_h = in_h
-    # 参考图裁切坐标：split 模式用原始 coords；auto 模式按比例放大。
-    out_coords = coords
-    if upscale_output:
-        out_coords = [
-            (
-                int(round(x0 * scale_x)), int(round(y0 * scale_y)),
-                int(round(x1 * scale_x)), int(round(y1 * scale_y)),
-            )
-            for (x0, y0, x1, y1) in coords
-        ]
-    # 参考图应缩放到与输出一致的分辨率（split 为 final_w x final_h，
-    # auto 为放大后的 final_w*scale_x x final_h*scale_y）。
-    out_final_w = max(1, int(round(final_w * scale_x)))
-    out_final_h = max(1, int(round(final_h * scale_y)))
+    upscale_output = scale != 1.0
 
     resolved = method
     notes = []
@@ -360,10 +350,15 @@ def _color_match_core(
                     ref_index = b
                 else:
                     ref_index = b % ref_batch
-                for p, (x0, y0, x1, y1) in enumerate(out_coords):
+                for p, region in enumerate(regions):
                     index = b * positions + p
                     tile = frames[index]
-                    target = ref_tensor[ref_index:ref_index + 1, y0:y1, x0:x1, :]
+                    target = ref_tensor[
+                        ref_index:ref_index + 1,
+                        region["y0"]:region["y1"],
+                        region["x0"]:region["x1"],
+                        :,
+                    ]
                     if target.shape[1] != out_tile_h or target.shape[2] != out_tile_w:
                         target = _scale_image(target, out_tile_w, out_tile_h, scale_method)
                     corrected, gain, bias = _match_frame(tile, target, strength)
@@ -449,7 +444,7 @@ def _color_match_core(
         + _format_ranges(gains, biases)
     )
     if upscale_output:
-        info += f" | 已按放大比例 {scale_x:.3g}x{scale_y:.3g} 保留放大模型块尺寸"
+        info += f" | 已按统一倍率 {scale:.4g}x 保留放大模型块尺寸"
     if notes:
         info += " | " + "；".join(notes)
 
@@ -493,11 +488,16 @@ class AdaptiveTileColorMatch:
                      "tooltip": "校正强度：0=关闭，1=完全校正，中间值线性混合"},
                 ),
                 "output_scale": (OUTPUT_SCALES, {"default": "split"}),
+                "resample_method": (
+                    UPSCALE_METHODS,
+                    {"default": "lanczos",
+                     "tooltip": "参考图缩放 / Region 目标尺寸适配所用的重采样方法，默认 lanczos"},
+                ),
             },
             "optional": {
                 "reference": (
                     "IMAGE",
-                    {"tooltip": "参考图，可直接接 AdaptiveTileSplit 的 scaled_image 或原图"},
+                    {"tooltip": "参考图，可直接接原图（Split 只输出真实切片，不再提供 scaled_image）"},
                 ),
             },
         }
@@ -512,10 +512,13 @@ class AdaptiveTileColorMatch:
     )
     SEARCH_ALIASES = ["color match", "tile color", "颜色匹配", "分块色差", "接缝色差"]
 
-    def match(self, tiles, tile_info, method="auto", strength=1.0, reference=None, output_scale="split"):
+    def match(
+        self, tiles, tile_info, method="auto", strength=1.0, reference=None,
+        output_scale="split", resample_method="lanczos",
+    ):
         return _color_match_core(
             tiles, tile_info, method, strength, reference, as_list=False,
-            output_scale=output_scale,
+            output_scale=output_scale, resample_method=resample_method,
         )
 
 
@@ -543,14 +546,18 @@ class AdaptiveTileColorMatchList:
     )
     SEARCH_ALIASES = ["color match list", "颜色匹配-逐块", "分块色差"]
 
-    def match_list(self, tiles, tile_info, method="auto", strength=1.0, reference=None, output_scale="split"):
+    def match_list(
+        self, tiles, tile_info, method="auto", strength=1.0, reference=None,
+        output_scale="split", resample_method="lanczos",
+    ):
         tile_info = _unwrap(tile_info, None)
         method = _unwrap(method, "auto")
         strength = _unwrap(strength, 1.0)
         output_scale = _unwrap(output_scale, "split")
+        resample_method = _unwrap(resample_method, "lanczos")
         if isinstance(reference, (list, tuple)):
             reference = reference[0] if reference else None
         return _color_match_core(
             tiles, tile_info, method, strength, reference, as_list=True,
-            output_scale=output_scale,
+            output_scale=output_scale, resample_method=resample_method,
         )

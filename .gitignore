@@ -17,3 +17,6 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Local refactor baseline artifacts (not published)
+tests/refactor_2_0_baseline/

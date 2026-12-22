@@ -6,6 +6,7 @@ import os
 import sys
 import types
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -74,12 +75,11 @@ def _make_base(width=192, height=192):
 def _split(image, **overrides):
     kwargs = dict(
         base_tile=96, base_overlap=16, max_tiles=2,
-        overlap_div_x=8, overlap_div_y=8, align=1, min_tile_size=0,
-        target_megapixels=0.0, upscale_method="lanczos",
+        overlap_div_x=8, overlap_div_y=8,
     )
     kwargs.update(overrides)
     node = at.AdaptiveTileSplit()
-    tiles, tile_info, _, _ = node.split(image, **kwargs)
+    tiles, tile_info, _ = node.split(image, **kwargs)
     return tiles, tile_info
 
 
@@ -363,6 +363,131 @@ class TestTileColorMatch(unittest.TestCase):
         self.assertEqual(batch_info, list_info)
         self.assertTrue(torch.allclose(torch.cat(list_out, dim=0), batch_out))
 
+    # ---------- 阶段 4：统一几何入口与 resample_method ----------
+
+    def test_resample_method_validation_and_forwarding(self):
+        with self.assertRaisesRegex(ValueError, "resample_method"):
+            cm._color_match_core(
+                self.corrupt, self.tile_info, "overlap", 1.0, None,
+                False, "split", "bogus",
+            )
+
+        small_ref = F.interpolate(
+            self.base.movedim(-1, 1), size=(96, 96), mode="bilinear", align_corners=False,
+        ).movedim(1, -1)
+        real_scale = cm._scale_image
+        seen = []
+
+        def spy(image, width, height, method):
+            seen.append(method)
+            return real_scale(image, width, height, method)
+
+        with mock.patch.object(cm, "_scale_image", side_effect=spy):
+            cm.AdaptiveTileColorMatch().match(
+                self.corrupt, self.tile_info, "reference", 1.0, small_ref,
+                "split", "nearest-exact",
+            )
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {"nearest-exact"})
+
+        # auto 取整场景：参考图缩放与 Region 目标尺寸适配都应使用指定方法。
+        up = F.interpolate(
+            self.corrupt.movedim(-1, 1), scale_factor=2.0, mode="bilinear",
+            align_corners=False,
+        ).movedim(1, -1)
+        rounded = up[:, :-1, :, :]
+        ref_up = F.interpolate(
+            self.base.movedim(-1, 1), scale_factor=2.0, mode="bilinear",
+            align_corners=False,
+        ).movedim(1, -1)
+        seen.clear()
+        with mock.patch.object(cm, "_scale_image", side_effect=spy):
+            cm.AdaptiveTileColorMatch().match(
+                rounded, self.tile_info, "reference", 1.0, ref_up,
+                "auto", "area",
+            )
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {"area"})
+
+    def test_merge_and_color_match_share_resolve_output_geometry(self):
+        """Merge 与 ColorMatch 必须使用同一 geometry 结果（字段逐一相等）。"""
+        changed = F.interpolate(
+            self.corrupt.movedim(-1, 1), size=(64, 64), mode="bilinear",
+            align_corners=False,
+        ).movedim(1, -1)
+        up = F.interpolate(
+            self.corrupt.movedim(-1, 1), scale_factor=2.0, mode="bilinear",
+            align_corners=False,
+        ).movedim(1, -1)
+        ref_up = F.interpolate(
+            self.base.movedim(-1, 1), scale_factor=2.0, mode="bilinear",
+            align_corners=False,
+        ).movedim(1, -1)
+        rounded = up[:, :-1, :, :]
+        cases = [
+            ("split_changed", changed, self.base, "split"),
+            ("auto_2x", up, ref_up, "auto"),
+            ("auto_rounding", rounded, ref_up, "auto"),
+        ]
+        real_resolve = cm._geometry.resolve_output_geometry
+        for name, tiles, ref, output_scale in cases:
+            with self.subTest(case=name):
+                calls = []
+
+                def spy(tile_info, in_h, in_w, scale_mode):
+                    geom = real_resolve(tile_info, in_h, in_w, scale_mode)
+                    calls.append((tile_info, in_h, in_w, scale_mode, geom))
+                    return geom
+
+                with mock.patch.object(
+                    cm._geometry, "resolve_output_geometry", side_effect=spy
+                ):
+                    merged, _ = at.AdaptiveTileMerge().merge(
+                        tiles, self.tile_info, "sine", 1.0, output_scale
+                    )
+                    matched, _ = cm.AdaptiveTileColorMatch().match(
+                        tiles, self.tile_info, "reference", 1.0, ref, output_scale
+                    )
+                self.assertEqual(len(calls), 2)
+                merge_call, match_call = calls
+                self.assertEqual(merge_call[:4], match_call[:4])
+                for key in (
+                    "scale", "out_w", "out_h", "out_coords", "regions",
+                    "has_actual_overlap",
+                ):
+                    self.assertEqual(
+                        merge_call[4][key], match_call[4][key], (name, key)
+                    )
+                geom = merge_call[4]
+                self.assertEqual(
+                    tuple(merged.shape),
+                    (1, geom["out_h"], geom["out_w"], 3),
+                )
+                self.assertEqual(tuple(matched.shape), tuple(tiles.shape))
+
+    def test_output_scale_auto_rounding_batch_list_equivalent_with_resample(self):
+        up = F.interpolate(
+            self.corrupt.movedim(-1, 1), scale_factor=2.0, mode="bilinear",
+            align_corners=False,
+        ).movedim(1, -1)
+        rounded = up[:, :-1, :, :]
+        ref_up = F.interpolate(
+            self.base.movedim(-1, 1), scale_factor=2.0, mode="bilinear",
+            align_corners=False,
+        ).movedim(1, -1)
+        batch_out, batch_info = cm.AdaptiveTileColorMatch().match(
+            rounded, self.tile_info, "reference", 1.0, ref_up, "auto", "bilinear",
+        )
+        list_tiles = [rounded[i:i + 1] for i in range(rounded.shape[0])]
+        list_out, list_info = cm.AdaptiveTileColorMatchList().match_list(
+            list_tiles, [self.tile_info], ["reference"], [1.0], [ref_up],
+            ["auto"], ["bilinear"],
+        )
+        self.assertEqual(batch_info, list_info)
+        self.assertEqual(tuple(batch_out.shape), tuple(rounded.shape))
+        self.assertIn("保留放大模型块尺寸", batch_info)
+        self.assertTrue(torch.allclose(torch.cat(list_out, dim=0), batch_out))
+
     # ---------- List 版与 batch 版等价 ----------
 
     def test_list_node_matches_batch_node_and_feeds_merge_list(self):
@@ -411,11 +536,11 @@ class TestTileColorMatch(unittest.TestCase):
     # ---------- tile_info 校验 ----------
 
     def test_tile_info_carries_version(self):
-        self.assertEqual(at.TILE_INFO_VERSION, 1)
+        self.assertEqual(at.TILE_INFO_VERSION, 2)
         self.assertEqual(self.tile_info["version"], at.TILE_INFO_VERSION)
 
     def test_missing_tile_info_field_raises_friendly_error(self):
-        for key in ("final_width", "coords", "tile_width"):
+        for key in ("source_width", "coords", "tile_width"):
             with self.subTest(key=key):
                 bad = dict(self.tile_info)
                 bad.pop(key)
@@ -431,24 +556,22 @@ class TestTileColorMatch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "高于当前插件支持的版本"):
             at._merge_impl(self.corrupt, bad, "sine", 1.0)
 
-    def test_tile_info_without_version_is_still_accepted(self):
-        legacy = dict(self.tile_info)
-        legacy.pop("version")
-        corrected, info = cm._color_match_core(self.corrupt, legacy, "overlap", 1.0, None)
-        reference, ref_info = cm._color_match_core(
-            self.corrupt, self.tile_info, "overlap", 1.0, None
-        )
-        self.assertEqual(info, ref_info)
-        self.assertTrue(torch.equal(corrected, reference))
+    def test_v1_tile_info_rejected(self):
+        """2.0 只接受 v2 纯几何元数据；v1 需重新运行 Split。"""
+        legacy = dict(self.tile_info, version=1)
+        with self.assertRaisesRegex(ValueError, "重新运行 AdaptiveTileSplit"):
+            cm._color_match_core(self.corrupt, legacy, "overlap", 1.0, None)
+        with self.assertRaisesRegex(ValueError, "重新运行 AdaptiveTileSplit"):
+            at._merge_impl(self.corrupt, legacy, "sine", 1.0)
 
     def test_corrupted_coords_rejected(self):
         coords = list(self.tile_info["coords"])
         x0, y0, x1, y1 = coords[0]
         coords[0] = (x0, y0, x1 + 100000, y1)
         bad = dict(self.tile_info, coords=coords)
-        with self.assertRaisesRegex(ValueError, "超出最终图"):
+        with self.assertRaisesRegex(ValueError, "超出原图"):
             cm._color_match_core(self.corrupt, bad, "overlap", 1.0, None)
-        with self.assertRaisesRegex(ValueError, "超出最终图"):
+        with self.assertRaisesRegex(ValueError, "超出原图"):
             at._merge_impl(self.corrupt, bad, "sine", 1.0)
 
     def test_invalid_method_and_strength_raise(self):
@@ -467,7 +590,13 @@ class TestTileColorMatch(unittest.TestCase):
         self.assertEqual(batch.RETURN_NAMES, ("tiles", "info"))
         self.assertEqual(batch.FUNCTION, "match")
         inputs = batch.INPUT_TYPES()
-        self.assertEqual(set(inputs["required"]), {"tiles", "tile_info", "method", "strength", "output_scale"})
+        self.assertEqual(
+            set(inputs["required"]),
+            {"tiles", "tile_info", "method", "strength", "output_scale", "resample_method"},
+        )
+        self.assertEqual(list(inputs["required"])[-1], "resample_method")
+        self.assertEqual(inputs["required"]["resample_method"][0], at.UPSCALE_METHODS)
+        self.assertEqual(inputs["required"]["resample_method"][1]["default"], "lanczos")
         self.assertEqual(inputs["required"]["method"][0], ["auto", "reference", "overlap"])
         self.assertEqual(inputs["optional"]["reference"][0], "IMAGE")
         self.assertNotIn("INPUT_IS_LIST", vars(batch))

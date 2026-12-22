@@ -220,25 +220,25 @@ def _corrupt_list(tiles):
 
 
 def _case_split_batch(image, base_tile, base_overlap, max_tiles):
-    tiles, _, _, _ = _split_batch(image, base_tile, base_overlap, max_tiles)
+    tiles, _, _ = _split_batch(image, base_tile, base_overlap, max_tiles)
     return tiles
 
 
 def _case_split_list(image, base_tile, base_overlap, max_tiles):
-    tiles, _, _, _ = _split_list(image, base_tile, base_overlap, max_tiles)
+    tiles, _, _ = _split_list(image, base_tile, base_overlap, max_tiles)
     return tiles
 
 
 def _case_infer_batch(image, base_tile, base_overlap, max_tiles):
     """模拟模型前向：Batch 模式一次性为整批块分配 2× 临时工作区。"""
-    tiles, _, _, _ = _split_batch(image, base_tile, base_overlap, max_tiles)
+    tiles, _, _ = _split_batch(image, base_tile, base_overlap, max_tiles)
     workspace = tiles * 2.0
     return workspace * 0.5 + 0.1
 
 
 def _case_infer_list(image, base_tile, base_overlap, max_tiles):
     """模拟模型前向：List 模式逐块处理，只持有一块 2× 临时工作区。"""
-    tiles, _, _, _ = _split_list(image, base_tile, base_overlap, max_tiles)
+    tiles, _, _ = _split_list(image, base_tile, base_overlap, max_tiles)
     outputs = []
     for tile in tiles:
         workspace = tile * 2.0
@@ -247,13 +247,13 @@ def _case_infer_list(image, base_tile, base_overlap, max_tiles):
 
 
 def _case_merge_batch(image, base_tile, base_overlap, max_tiles):
-    tiles, tile_info, _, _ = _split_batch(image, base_tile, base_overlap, max_tiles)
+    tiles, tile_info, _ = _split_batch(image, base_tile, base_overlap, max_tiles)
     merged, _ = at.AdaptiveTileMerge().merge(tiles, tile_info, "sine", 1.0)
     return merged
 
 
 def _case_merge_list(image, base_tile, base_overlap, max_tiles):
-    tiles, tile_info, _, _ = _split_list(image, base_tile, base_overlap, max_tiles)
+    tiles, tile_info, _ = _split_list(image, base_tile, base_overlap, max_tiles)
     merged, _ = at.AdaptiveTileMergeList().merge_list(
         tiles, [tile_info], ["sine"], [1.0],
     )
@@ -261,14 +261,14 @@ def _case_merge_list(image, base_tile, base_overlap, max_tiles):
 
 
 def _case_color_reference_batch(image, base_tile, base_overlap, max_tiles):
-    tiles, tile_info, _, _ = _split_batch(image, base_tile, base_overlap, max_tiles)
+    tiles, tile_info, _ = _split_batch(image, base_tile, base_overlap, max_tiles)
     sampled = _corrupt_batch(tiles)
     out, _ = cm.AdaptiveTileColorMatch().match(sampled, tile_info, "reference", 1.0, image)
     return out
 
 
 def _case_color_reference_list(image, base_tile, base_overlap, max_tiles):
-    tiles, tile_info, _, _ = _split_list(image, base_tile, base_overlap, max_tiles)
+    tiles, tile_info, _ = _split_list(image, base_tile, base_overlap, max_tiles)
     sampled = _corrupt_list(tiles)
     out, _ = cm.AdaptiveTileColorMatchList().match_list(
         sampled, [tile_info], ["reference"], [1.0], [image],
@@ -277,14 +277,14 @@ def _case_color_reference_list(image, base_tile, base_overlap, max_tiles):
 
 
 def _case_color_overlap_batch(image, base_tile, base_overlap, max_tiles):
-    tiles, tile_info, _, _ = _split_batch(image, base_tile, base_overlap, max_tiles)
+    tiles, tile_info, _ = _split_batch(image, base_tile, base_overlap, max_tiles)
     sampled = _corrupt_batch(tiles)
     out, _ = cm.AdaptiveTileColorMatch().match(sampled, tile_info, "overlap", 1.0, None)
     return out
 
 
 def _case_color_overlap_list(image, base_tile, base_overlap, max_tiles):
-    tiles, tile_info, _, _ = _split_list(image, base_tile, base_overlap, max_tiles)
+    tiles, tile_info, _ = _split_list(image, base_tile, base_overlap, max_tiles)
     sampled = _corrupt_list(tiles)
     out, _ = cm.AdaptiveTileColorMatchList().match_list(
         sampled, [tile_info], ["overlap"], [1.0], None,
@@ -293,7 +293,7 @@ def _case_color_overlap_list(image, base_tile, base_overlap, max_tiles):
 
 
 def _case_pipeline_batch(image, base_tile, base_overlap, max_tiles):
-    tiles, tile_info, _, _ = _split_batch(image, base_tile, base_overlap, max_tiles)
+    tiles, tile_info, _ = _split_batch(image, base_tile, base_overlap, max_tiles)
     sampled = _corrupt_batch(tiles)
     corrected, _ = cm.AdaptiveTileColorMatch().match(
         sampled, tile_info, "reference", 1.0, image,
@@ -303,7 +303,7 @@ def _case_pipeline_batch(image, base_tile, base_overlap, max_tiles):
 
 
 def _case_pipeline_list(image, base_tile, base_overlap, max_tiles):
-    tiles, tile_info, _, _ = _split_list(image, base_tile, base_overlap, max_tiles)
+    tiles, tile_info, _ = _split_list(image, base_tile, base_overlap, max_tiles)
     sampled = _corrupt_list(tiles)
     corrected, _ = cm.AdaptiveTileColorMatchList().match_list(
         sampled, [tile_info], ["reference"], [1.0], [image],

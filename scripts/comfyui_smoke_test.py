@@ -4,11 +4,16 @@
     python scripts/comfyui_smoke_test.py --url http://127.0.0.1:8188
 
 脚本会自动生成一张合成测试图并通过 /upload/image 上传，然后验证：
-  1. 插件 9 个节点都出现在 /object_info；
+  1. 插件 9 个节点都出现在 /object_info，且 2.0 节点接口（输入控件、输出槽位、
+     Params 弃用占位、resample_method）与代码定义一致；
   2. Batch 链路（Split → ColorMatch(auto) → Merge）与 List 链路
      （SplitList → ColorMatchList → MergeList）都能执行成功，且结果逐像素一致；
   3. 无参考图的 overlap 模式在两条链路上同样一致；
-  4. proc 尺寸等于真实块尺寸时，Split → Merge 通过真实 ComfyUI 的往返结果与输入一致。
+  4. Split → 2x 放大（ImageScaleBy）→ ColorMatch(auto) → Merge(auto) 在两条链路
+     上都保留 2 倍分辨率（1280x960）且逐像素一致；
+  5. 无缩放 Split → Merge 往返结果与输入一致（最大误差 <= 1）；
+  6. 旧工作流兼容：带 1.x 多余输入参数的 API prompt 仍可执行；
+     旧 scaled_image（Split 槽位 3）连线会被校验拒绝而不是静默错接。
 
 会向 ComfyUI/output 写入几张 adaptive_smoke 前缀的 PNG（不自动删除）。
 需要 Pillow 与 numpy（ComfyUI 环境自带）。
@@ -20,6 +25,7 @@ import os
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -46,10 +52,10 @@ NODE_NAMES = [
 
 SCALED_PARAMS = dict(
     base_tile=256, base_overlap=32, max_tiles=3,
-    overlap_div_x=8, overlap_div_y=8, align=16, min_tile_size=64,
-    target_megapixels=0.0, upscale_method="lanczos",
+    overlap_div_x=8, overlap_div_y=8,
 )
-EXACT_PARAMS = dict(SCALED_PARAMS, align=1, min_tile_size=0)
+# 2.0 起 Split 恒为纯切片（无对齐/缩放参数），两套参数保持一致。
+EXACT_PARAMS = dict(SCALED_PARAMS)
 
 
 def _request(url, data=None, headers=None, timeout=30):
@@ -150,6 +156,8 @@ def _build_chain(image_name, list_mode, method, reference, params, prefix):
         "tile_info": ["2", 1],
         "method": method,
         "strength": 1.0,
+        "output_scale": "split",
+        "resample_method": "lanczos",
     }
     if reference:
         match_inputs["reference"] = ["1", 0]
@@ -162,6 +170,7 @@ def _build_chain(image_name, list_mode, method, reference, params, prefix):
             "inputs": {
                 "tiles": ["3", 0], "tile_info": ["2", 1],
                 "blend_mode": "sine", "feather_strength": 1.0,
+                "output_scale": "split", "resample_method": "lanczos",
             },
         },
         "5": {"class_type": "SaveImage", "inputs": {"images": ["4", 0], "filename_prefix": prefix}},
@@ -185,6 +194,48 @@ def _run_pair(base_url, image_name, stamp, params, method, use_reference):
     return image_batch, name_batch, name_list
 
 
+def _build_upscale_chain(image_name, list_mode, params, prefix):
+    """Split → ImageScaleBy(2x) → ColorMatch(auto) → Merge(auto)。"""
+    split_type = "AdaptiveTileSplitList" if list_mode else "AdaptiveTileSplit"
+    match_type = "AdaptiveTileColorMatchList" if list_mode else "AdaptiveTileColorMatch"
+    merge_type = "AdaptiveTileMergeList" if list_mode else "AdaptiveTileMerge"
+    return {
+        "1": {"class_type": "LoadImage", "inputs": {"image": image_name}},
+        "2": {"class_type": split_type, "inputs": {"image": ["1", 0], **params}},
+        "3": {"class_type": "ImageScaleBy", "inputs": {
+            "image": ["2", 0], "upscale_method": "bilinear", "scale_by": 2.0,
+        }},
+        "4": {"class_type": match_type, "inputs": {
+            "tiles": ["3", 0], "tile_info": ["2", 1], "method": "auto",
+            "strength": 1.0, "reference": ["1", 0],
+            "output_scale": "auto", "resample_method": "bilinear",
+        }},
+        "5": {"class_type": merge_type, "inputs": {
+            "tiles": ["4", 0], "tile_info": ["2", 1],
+            "blend_mode": "sine", "feather_strength": 1.0,
+            "output_scale": "auto", "resample_method": "bilinear",
+        }},
+        "6": {"class_type": "SaveImage", "inputs": {
+            "images": ["5", 0], "filename_prefix": prefix,
+        }},
+    }
+
+
+def _submit_expect_validation_error(base_url, prompt, timeout=60):
+    """提交应被校验拒绝的 prompt，返回 (status_code, body_text)。"""
+    payload = json.dumps({"prompt": prompt, "client_id": "adaptive-smoke"}).encode()
+    request = urllib.request.Request(
+        base_url + "/prompt",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode("utf-8", "replace")
+
+
 def main():
     parser = argparse.ArgumentParser(description="ComfyUI Adaptive Tile 真实链路冒烟测试")
     parser.add_argument("--url", default="http://127.0.0.1:8188", help="ComfyUI 地址")
@@ -200,6 +251,56 @@ def main():
         except Exception as error:  # noqa: BLE001
             failures.append((label, error))
             print(f"FAIL  {label}: {error}")
+
+    def check_interface():
+        """核对 /object_info 暴露的 2.0 节点接口。"""
+        infos = {}
+        for name in NODE_NAMES:
+            data = _get_json(f"{base_url}/object_info/{name}")
+            if name not in data:
+                raise AssertionError(f"未注册节点：{name}")
+            infos[name] = data[name]
+
+        split_cls = infos["AdaptiveTileSplit"]
+        split_required = set(split_cls["input"]["required"])
+        expected_split = {
+            "image", "base_tile", "base_overlap", "max_tiles",
+            "overlap_div_x", "overlap_div_y",
+        }
+        if split_required != expected_split:
+            raise AssertionError(f"Split 输入不符合 2.0：{sorted(split_required)}")
+        if split_cls["output_name"] != ["tiles", "tile_info", "info"]:
+            raise AssertionError(f"Split 输出槽不符合 2.0：{split_cls['output_name']}")
+        if "scaled_image" in split_cls["output_name"]:
+            raise AssertionError("Split 仍暴露 scaled_image")
+
+        params_cls = infos["AdaptiveTileParams"]
+        if len(params_cls["output_name"]) != 10:
+            raise AssertionError(f"Params 输出槽不是 10 个：{params_cls['output_name']}")
+        if params_cls["output_name"][3:5] != ["deprecated_proc_width", "deprecated_proc_height"]:
+            raise AssertionError(f"Params 弃用占位槽名称不符：{params_cls['output_name']}")
+        if params_cls["output_name"][5:9] != ["cols", "rows", "tile_count", "planned_grid_cells"]:
+            raise AssertionError(f"Params 旧槽位顺序被改动：{params_cls['output_name']}")
+
+        for name in (
+            "AdaptiveTileMerge", "AdaptiveTileMergeList",
+            "AdaptiveTileColorMatch", "AdaptiveTileColorMatchList",
+        ):
+            required = infos[name]["input"]["required"]
+            if "resample_method" not in required:
+                raise AssertionError(f"{name} 缺少 resample_method")
+            default = required["resample_method"][1].get("default")
+            if default != "lanczos":
+                raise AssertionError(f"{name} resample_method 默认值应为 lanczos：{default}")
+
+        for name in ("AdaptiveTileColorMatch", "AdaptiveTileColorMatchList"):
+            optional = infos[name]["input"].get("optional", {})
+            tooltip = optional.get("reference", [None, {}])[1].get("tooltip", "")
+            if "scaled_image" not in tooltip:
+                raise AssertionError(f"{name} reference 提示缺少不再提供 scaled_image 的说明")
+        return "输入/输出/弃用槽位/resample_method"
+
+    check("2.0 节点接口（/object_info）", check_interface)
 
     def check_registration():
         missing = []
@@ -248,6 +349,89 @@ def main():
 
     check("Batch / List 链路（overlap 无参考图）逐像素一致", run_overlap_pair)
 
+    def run_upscale_pair():
+        outputs = {}
+        for list_mode, label in ((False, "batch"), (True, "list")):
+            prefix = f"adaptive_smoke_{stamp}_up_{label}"
+            prompt = _build_upscale_chain(state["name"], list_mode, SCALED_PARAMS, prefix)
+            result = _submit_and_wait(base_url, prompt)
+            outputs[label] = _node_output_image(base_url, result, 6)
+        image_batch, name_batch = outputs["batch"]
+        image_list, name_list = outputs["list"]
+        expected = (960, 1280, 3)
+        if image_batch.shape != expected or image_list.shape != expected:
+            raise AssertionError(
+                f"2x 输出尺寸错误：batch {image_batch.shape} list {image_list.shape}，应为 {expected}"
+            )
+        max_diff = int(np.abs(image_batch - image_list).max())
+        if max_diff != 0:
+            raise AssertionError(f"batch 与 list 像素最大差异 {max_diff}")
+        return f"1280x960 batch={name_batch} list={name_list}"
+
+    check("Split → 2x 放大 → ColorMatch(auto) → Merge(auto) 保留分辨率且一致", run_upscale_pair)
+
+    def run_legacy_extra_inputs():
+        """1.x API prompt 里的多余输入（align 等）应被 ComfyUI 忽略，链路照常执行。"""
+        prompt = {
+            "1": {"class_type": "LoadImage", "inputs": {"image": state["name"]}},
+            "2": {"class_type": "AdaptiveTileSplit", "inputs": {
+                "image": ["1", 0], **EXACT_PARAMS,
+                "align": 16, "min_tile_size": 64, "target_tile": 0,
+                "target_megapixels": 0.0, "upscale_method": "lanczos",
+            }},
+            "3": {"class_type": "AdaptiveTileMerge", "inputs": {
+                "tiles": ["2", 0], "tile_info": ["2", 1],
+                "blend_mode": "sine", "feather_strength": 1.0,
+                "output_scale": "split", "resample_method": "lanczos",
+            }},
+            "4": {"class_type": "SaveImage", "inputs": {
+                "images": ["3", 0],
+                "filename_prefix": f"adaptive_smoke_{stamp}_legacy",
+            }},
+        }
+        result = _submit_and_wait(base_url, prompt)
+        image, filename = _node_output_image(base_url, result, 4)
+        original = np.asarray(Image.open(temp_path).convert("RGB"), dtype=np.int16)
+        if image.shape != original.shape:
+            raise AssertionError(f"尺寸不一致：{image.shape} vs {original.shape}")
+        max_diff = int(np.abs(image - original).max())
+        if max_diff > 1:
+            raise AssertionError(f"旧 prompt 输入兼容往返最大误差 {max_diff}（应 <= 1）")
+        return f"{filename} max_diff={max_diff}"
+
+    check("旧 1.x 多余输入参数被忽略（链路仍可执行）", run_legacy_extra_inputs)
+
+    def run_legacy_scaled_image_link():
+        """旧工作流接在 Split 槽位 3（scaled_image）的连线应被校验拒绝。"""
+        prompt = {
+            "1": {"class_type": "LoadImage", "inputs": {"image": state["name"]}},
+            "2": {"class_type": "AdaptiveTileSplit", "inputs": {
+                "image": ["1", 0], **SCALED_PARAMS,
+            }},
+            "3": {"class_type": "AdaptiveTileColorMatch", "inputs": {
+                "tiles": ["2", 0], "tile_info": ["2", 1], "method": "reference",
+                "strength": 1.0, "reference": ["2", 3],
+                "output_scale": "split", "resample_method": "lanczos",
+            }},
+            "4": {"class_type": "AdaptiveTileMerge", "inputs": {
+                "tiles": ["3", 0], "tile_info": ["2", 1],
+                "blend_mode": "sine", "feather_strength": 1.0,
+                "output_scale": "split", "resample_method": "lanczos",
+            }},
+            "5": {"class_type": "SaveImage", "inputs": {
+                "images": ["4", 0],
+                "filename_prefix": f"adaptive_smoke_{stamp}_legacy_slot",
+            }},
+        }
+        status, body = _submit_expect_validation_error(base_url, prompt)
+        if status == 200 and '"prompt_id"' in body:
+            raise AssertionError("旧 scaled_image（槽位 3）连线竟然被接受执行")
+        if "3" not in body and "index" not in body.lower() and "tuple" not in body.lower():
+            raise AssertionError(f"校验拒绝信息未指出槽位问题：{body[:400]}")
+        return f"HTTP {status} 已拒绝（槽位 3 不存在）"
+
+    check("旧 scaled_image 槽位 3 连线被校验拒绝", run_legacy_scaled_image_link)
+
     def run_exact_roundtrip():
         prompt = {
             "1": {"class_type": "LoadImage", "inputs": {"image": state["name"]}},
@@ -255,6 +439,7 @@ def main():
             "3": {"class_type": "AdaptiveTileMerge", "inputs": {
                 "tiles": ["2", 0], "tile_info": ["2", 1],
                 "blend_mode": "sine", "feather_strength": 1.0,
+                "output_scale": "split", "resample_method": "lanczos",
             }},
             "4": {"class_type": "SaveImage", "inputs": {
                 "images": ["3", 0], "filename_prefix": f"adaptive_smoke_{stamp}_exact",

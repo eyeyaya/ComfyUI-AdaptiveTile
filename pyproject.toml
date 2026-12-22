@@ -1,7 +1,7 @@
 [project]
 name = "eyeya-adaptive-tile"
-version = "1.3.1"
-description = "Adaptive image tiling, tile/single-image color matching and an image compare viewer for ComfyUI: auto grid/overlap calculation, aligned tiles, sine-feathered merge, Reinhard / histogram color matching, batch and low-VRAM list modes, and in-node A/B comparison with PNG download."
+version = "2.0.0"
+description = "Model-agnostic adaptive image tiling for ComfyUI: split computes pure geometry and raw tile slices, merge rebuilds from tile geometry with uniform-scale auto output and region-level feathered masks; plus tile/single-image color matching and an in-node A/B compare viewer."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [

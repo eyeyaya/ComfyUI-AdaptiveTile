@@ -12,8 +12,8 @@ ComfyUI 的 List 机制（execution.py 的 map_node_over_list / merge_result_dat
   - 9 个节点注册、显示名、FUNCTION / RETURN_TYPES / List 声明一致性
   - Batch / List 完整工作流（含模拟采样节点）：List 链路逐块调用采样器，
     输出与 Batch 链路逐像素一致
-  - SplitList 的标量输出（tile_info / info / scaled_image）被包装/解包后
-    仍只向下游提供单个值；ColorMatchList 的 reference 来自 scaled_image
+  - SplitList 的标量输出（tile_info / info）被包装/解包后仍只向下游提供
+    单个值；ColorMatchList 的 reference 来自 Split 输入端分支的原图
   - 示例工作流引用的节点、端口名、控件数量与注册信息一致
 
 运行：python tests/test_comfy_integration.py
@@ -160,16 +160,27 @@ class _CountingSampler:
         return (image,)
 
 
+class _Upscale2xSampler:
+    """模拟改变块分辨率的模型链（如 2x 放大模型）：块高宽各放大 2 倍。"""
+
+    RETURN_TYPES = ("IMAGE",)
+    FUNCTION = "sample"
+    calls = []
+
+    def sample(self, image):
+        type(self).calls.append(tuple(int(v) for v in image.shape))
+        _, height, width, _ = image.shape
+        nchw = image.movedim(-1, 1)
+        scaled = _common_upscale(nchw, width * 2, height * 2, "bilinear", "disabled")
+        return (scaled.movedim(1, -1).contiguous(),)
+
+
 TILE_PARAMS = dict(
     base_tile=64,
     base_overlap=8,
     max_tiles=3,
     overlap_div_x=8,
     overlap_div_y=8,
-    align=1,
-    min_tile_size=0,
-    target_megapixels=0.0,
-    upscale_method="lanczos",
 )
 
 
@@ -203,7 +214,7 @@ class TestComfyIntegration(unittest.TestCase):
             tiles=sampled[0], tile_info=split[1], method="auto", strength=1.0
         )
         if reference:
-            match_inputs["reference"] = split[3]
+            match_inputs["reference"] = loaded[0]
         matched = _run(mappings["AdaptiveTileColorMatch"], **match_inputs)
         merged = _run(
             mappings["AdaptiveTileMerge"],
@@ -223,7 +234,7 @@ class TestComfyIntegration(unittest.TestCase):
             tiles=sampled[0], tile_info=split[1], method="auto", strength=1.0
         )
         if reference:
-            match_inputs["reference"] = split[3]
+            match_inputs["reference"] = loaded[0]
         matched = _run(mappings["AdaptiveTileColorMatchList"], **match_inputs)
         merged = _run(
             mappings["AdaptiveTileMergeList"],
@@ -255,7 +266,7 @@ class TestComfyIntegration(unittest.TestCase):
                         len(node_cls.OUTPUT_IS_LIST), len(node_cls.RETURN_TYPES)
                     )
 
-        self.assertEqual(mappings["AdaptiveTileSplitList"].OUTPUT_IS_LIST, (True, False, False, False))
+        self.assertEqual(mappings["AdaptiveTileSplitList"].OUTPUT_IS_LIST, (True, False, False))
         self.assertEqual(mappings["AdaptiveTileColorMatchList"].OUTPUT_IS_LIST, (True, False))
         self.assertTrue(mappings["AdaptiveTileColorMatchList"].INPUT_IS_LIST)
         self.assertTrue(mappings["AdaptiveTileMergeList"].INPUT_IS_LIST)
@@ -269,7 +280,7 @@ class TestComfyIntegration(unittest.TestCase):
         _CountingSampler.calls.clear()
         merged, split, matched = self._run_batch_chain(image)
         tile_info = split[1][0]
-        total = tile_info["actual_tile_count"] * tile_info["batch_size"]
+        total = tile_info["tile_count"] * tile_info["batch_size"]
 
         self.assertEqual(len(_CountingSampler.calls), 1)
         self.assertEqual(_CountingSampler.calls[0][0], total)
@@ -283,7 +294,7 @@ class TestComfyIntegration(unittest.TestCase):
         merged_l, split_l, matched_l = self._run_list_chain(image)
         list_calls = list(_CountingSampler.calls)
         tile_info = split_l[1][0]
-        total = tile_info["actual_tile_count"] * tile_info["batch_size"]
+        total = tile_info["tile_count"] * tile_info["batch_size"]
 
         self.assertEqual(len(list_calls), total)
         self.assertTrue(all(shape[0] == 1 for shape in list_calls), list_calls)
@@ -313,12 +324,13 @@ class TestComfyIntegration(unittest.TestCase):
         )
 
     def test_split_list_keeps_scalar_outputs_as_single_values(self):
-        """tile_info / info / scaled_image 未标 OUTPUT_IS_LIST，下游非 List 节点
-        解包后应拿到单个值；tiles 才是逐块 list。"""
+        """tile_info / info 未标 OUTPUT_IS_LIST，下游非 List 节点解包后应拿到单个值；
+        tiles 才是逐块 list。2.0 起不再输出 scaled_image。"""
         image = _gradient(128, 96, batch=2)
         loaded = _run(_FakeLoader, image=image)
         split = _run(pkg.NODE_CLASS_MAPPINGS["AdaptiveTileSplitList"], image=loaded[0], **TILE_PARAMS)
 
+        self.assertEqual(len(split), 3)
         self.assertIsInstance(split[0], list)
         self.assertGreater(len(split[0]), 1)
         self.assertTrue(all(isinstance(tile, torch.Tensor) for tile in split[0]))
@@ -326,15 +338,168 @@ class TestComfyIntegration(unittest.TestCase):
         self.assertIsInstance(split[1][0], dict)
         self.assertEqual(len(split[2]), 1)
         self.assertIsInstance(split[2][0], str)
-        self.assertEqual(len(split[3]), 1)
-        self.assertIsInstance(split[3][0], torch.Tensor)
-        self.assertTrue(torch.equal(split[3][0], image))
 
-        # 非 List 下游节点（如 PreviewImage / SaveImage 的占位）只执行一次并拿到整图。
+        # 非 List 下游节点（如 PreviewImage / SaveImage 的占位）只执行一次并拿到整图；
+        # 原图需从 Split 输入端分支直接复用。
         _CountingSampler.calls.clear()
-        preview = _run(_CountingSampler, image=split[3])
+        preview = _run(_CountingSampler, image=loaded[0])
         self.assertEqual(_CountingSampler.calls, [tuple(image.shape)])
         self.assertTrue(torch.equal(preview[0][0], image))
+
+    def test_upscaled_tiles_auto_mode_matches_between_batch_and_list(self):
+        """模拟 2x 放大模型：Split → 2x → ColorMatch(auto, 参考图) → Merge(auto)。
+        两条链路都保留放大后的分辨率，且输出逐像素一致。"""
+        image = _gradient(128, 96, batch=2)
+        mappings = pkg.NODE_CLASS_MAPPINGS
+        results = {}
+        for list_mode, split_name, match_name, merge_name in (
+            (False, "AdaptiveTileSplit", "AdaptiveTileColorMatch", "AdaptiveTileMerge"),
+            (True, "AdaptiveTileSplitList", "AdaptiveTileColorMatchList", "AdaptiveTileMergeList"),
+        ):
+            loaded = _run(_FakeLoader, image=image)
+            split = _run(mappings[split_name], image=loaded[0], **TILE_PARAMS)
+            sampled = _run(_Upscale2xSampler, image=split[0])
+            matched = _run(
+                mappings[match_name],
+                tiles=sampled[0], tile_info=split[1], method="auto",
+                strength=1.0, reference=loaded[0], output_scale="auto",
+                resample_method="bilinear",
+            )
+            merged = _run(
+                mappings[merge_name],
+                tiles=matched[0], tile_info=split[1], blend_mode="sine",
+                feather_strength=1.0, output_scale="auto",
+                resample_method="bilinear",
+            )
+            results[list_mode] = (merged[0][0], matched[1][0])
+
+        merged_b, info_b = results[False]
+        merged_l, info_l = results[True]
+        self.assertEqual(tuple(merged_b.shape), (2, 192, 256, 3))
+        self.assertEqual(tuple(merged_l.shape), tuple(merged_b.shape))
+        self.assertEqual(info_l, info_b)
+        self.assertIn("保留放大模型块尺寸", info_b)
+        self.assertTrue(
+            torch.allclose(merged_l, merged_b, atol=1e-6, rtol=0),
+            f"list vs batch max diff {(merged_l - merged_b).abs().max().item()}",
+        )
+
+    def test_upscaled_tiles_split_mode_resample_matches_between_batch_and_list(self):
+        """2x 块在 split 模式下按 resample_method 缩回原始分辨率再拼接。"""
+        image = _gradient(128, 96, batch=2)
+        mappings = pkg.NODE_CLASS_MAPPINGS
+        for method in ("bilinear", "nearest-exact"):
+            with self.subTest(resample_method=method):
+                outputs = {}
+                for list_mode, split_name, match_name, merge_name in (
+                    (False, "AdaptiveTileSplit", "AdaptiveTileColorMatch", "AdaptiveTileMerge"),
+                    (True, "AdaptiveTileSplitList", "AdaptiveTileColorMatchList", "AdaptiveTileMergeList"),
+                ):
+                    loaded = _run(_FakeLoader, image=image)
+                    split = _run(mappings[split_name], image=loaded[0], **TILE_PARAMS)
+                    sampled = _run(_Upscale2xSampler, image=split[0])
+                    matched = _run(
+                        mappings[match_name],
+                        tiles=sampled[0], tile_info=split[1], method="reference",
+                        strength=1.0, reference=loaded[0], output_scale="split",
+                        resample_method=method,
+                    )
+                    merged = _run(
+                        mappings[merge_name],
+                        tiles=matched[0], tile_info=split[1], blend_mode="sine",
+                        feather_strength=1.0, output_scale="split",
+                        resample_method=method,
+                    )
+                    outputs[list_mode] = merged[0][0]
+                merged_b, merged_l = outputs[False], outputs[True]
+                self.assertEqual(tuple(merged_b.shape), tuple(image.shape))
+                self.assertEqual(tuple(merged_l.shape), tuple(image.shape))
+                self.assertTrue(
+                    torch.allclose(merged_l, merged_b, atol=1e-6, rtol=0),
+                    f"list vs batch max diff {(merged_l - merged_b).abs().max().item()}",
+                )
+
+    # ---------- 旧工作流兼容 ----------
+
+    def test_legacy_params_and_split_port_positions(self):
+        """2.0 保留旧输出槽位顺序：Params 10 槽不变（3/4 为占位 0），
+        Split 0/1/2 语义不变；scaled_image（旧槽 3）已删除。"""
+        mappings = pkg.NODE_CLASS_MAPPINGS
+        params_cls = mappings["AdaptiveTileParams"]
+        legacy_names = (
+            "tile_width", "tile_height", "overlap",
+            "proc_width", "proc_height",
+            "cols", "rows", "tile_count", "planned_grid_cells", "info",
+        )
+        self.assertEqual(len(params_cls.RETURN_NAMES), 10)
+        for index in (0, 1, 2, 5, 6, 7, 8, 9):
+            self.assertEqual(params_cls.RETURN_NAMES[index], legacy_names[index])
+        result = params_cls().calculate(512, 768, 64, 512, 16, 2, 2)
+        self.assertEqual(len(result), 10)
+        self.assertEqual(result[3:5], (0, 0))
+        self.assertEqual(result[5:9], (1, 8, 8, 16))
+        self.assertIsInstance(result[9], str)
+
+        for name in ("AdaptiveTileSplit", "AdaptiveTileSplitList"):
+            node_cls = mappings[name]
+            self.assertEqual(node_cls.RETURN_NAMES, ("tiles", "tile_info", "info"))
+            self.assertEqual(node_cls.RETURN_TYPES, ("IMAGE", "TILE_INFO", "STRING"))
+            # 旧槽 2（info）仍是 STRING；旧槽 3（scaled_image）已越界
+            self.assertEqual(node_cls.RETURN_TYPES[2], "STRING")
+            with self.assertRaises(IndexError):
+                node_cls.RETURN_TYPES[3]
+
+    def test_legacy_widget_order_prefix_preserved(self):
+        """删除/新增的控件都不影响旧控件前缀的位置：
+        - Split 旧前 5 项即新全部 5 项（后续 align/min_tile_size/target_* 已删）
+        - Params 旧前 7 项即新全部 7 项
+        - Merge / ColorMatch 新增的 resample_method 追加在末尾，旧前缀顺序不变
+        """
+        mappings = pkg.NODE_CLASS_MAPPINGS
+        self.assertEqual(
+            list(mappings["AdaptiveTileSplit"].INPUT_TYPES()["required"]),
+            ["image", "base_tile", "base_overlap", "max_tiles",
+             "overlap_div_x", "overlap_div_y"],
+        )
+        self.assertEqual(
+            list(mappings["AdaptiveTileParams"].INPUT_TYPES()["required"]),
+            ["width", "height", "base_tile", "base_overlap", "max_tiles",
+             "overlap_div_x", "overlap_div_y"],
+        )
+        merge_inputs = list(mappings["AdaptiveTileMerge"].INPUT_TYPES()["required"])
+        self.assertEqual(
+            merge_inputs,
+            ["tiles", "tile_info", "blend_mode", "feather_strength",
+             "output_scale", "resample_method"],
+        )
+        match_inputs = mappings["AdaptiveTileColorMatch"].INPUT_TYPES()["required"]
+        self.assertEqual(
+            list(match_inputs),
+            ["tiles", "tile_info", "method", "strength",
+             "output_scale", "resample_method"],
+        )
+        self.assertEqual(mappings["AdaptiveTileColorMatch"].INPUT_TYPES()["optional"], {
+            "reference": ("IMAGE", {
+                "tooltip": "参考图，可直接接原图（Split 只输出真实切片，不再提供 scaled_image）",
+            }),
+        })
+
+    def test_old_positional_calls_use_default_resample_method(self):
+        """旧调用（不传 resample_method）仍按默认 lanczos 工作，保持签名兼容。"""
+        import inspect
+
+        mappings = pkg.NODE_CLASS_MAPPINGS
+        for name, function_name in (
+            ("AdaptiveTileMerge", "merge"),
+            ("AdaptiveTileMergeList", "merge_list"),
+            ("AdaptiveTileColorMatch", "match"),
+            ("AdaptiveTileColorMatchList", "match_list"),
+        ):
+            signature = inspect.signature(getattr(mappings[name], function_name))
+            self.assertEqual(
+                signature.parameters["resample_method"].default, "lanczos",
+                (name, function_name),
+            )
 
     # ---------- 示例工作流一致性 ----------
 

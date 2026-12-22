@@ -79,11 +79,6 @@
           "name": "info",
           "type": "STRING",
           "links": []
-        },
-        {
-          "name": "scaled_image",
-          "type": "IMAGE",
-          "links": []
         }
       ],
       "properties": {
@@ -94,12 +89,7 @@
         128,
         3,
         8,
-        8,
-        16,
-        64,
-        0,
-        0.0,
-        "lanczos"
+        8
       ]
     },
     {
@@ -148,7 +138,8 @@
       "widgets_values": [
         "sine",
         1.0,
-        "split"
+        "split",
+        "lanczos"
       ]
     },
     {
