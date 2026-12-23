@@ -56,6 +56,10 @@ const STRINGS = {
     ),
     reset: "复位",
     resetTitle: "恢复当前模式的初始状态（缩放、平移与分割线）",
+    linkOn: "联动",
+    linkOff: "独立",
+    linkTitleOn: "两侧帧已联动：点击任一帧按钮会同步切换两侧（点击改为独立切换）",
+    linkTitleOff: "两侧帧独立切换（点击改为联动）",
     stageLabel: "图像对比区域，移动鼠标或使用左右方向键调整分割线；按住 Alt 滚动滚轮缩放图像，放大后按住左键拖动平移",
   },
   en: {
@@ -77,6 +81,10 @@ const STRINGS = {
     ),
     reset: "Reset",
     resetTitle: "Reset the current mode to its initial state (zoom, pan and divider)",
+    linkOn: "Linked",
+    linkOff: "Free",
+    linkTitleOn: "Both sides are linked: stepping either side changes both (click to switch to independent stepping)",
+    linkTitleOff: "Both sides step independently (click to link them)",
     stageLabel: "Image comparison area. Move the pointer or use the left and right arrow keys to move the divider. Hold Alt and scroll to zoom the image; drag with the left button to pan.",
   },
 };
@@ -94,6 +102,13 @@ const RESET_ICON = `
      stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
   <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
   <path d="M3 3v5h5"></path>
+</svg>`;
+
+const LINK_ICON = `
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+     stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+  <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
 </svg>`;
 
 const EMPTY_ICON = `
@@ -278,46 +293,70 @@ function installStyle() {
       background: transparent;
       border-color: var(--atc-border);
     }
+    /* 联动开关：图标 + 短文字，仅在两侧都有多帧时出现；开启时用与激活模式一致的底色。 */
+    .atc-link {
+      flex: 0 0 auto;
+      height: 24px;
+      padding: 0 8px;
+      border: 1px solid var(--atc-border);
+      border-radius: 6px;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      font-size: 11px;
+      line-height: 1;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+      opacity: 0.78;
+    }
+    .atc-link svg { width: 13px; height: 13px; display: block; flex: none; }
+    .atc-link:hover {
+      background: var(--atc-hover-bg);
+      border-color: var(--atc-focus);
+      opacity: 1;
+    }
+    .atc-link.is-on {
+      opacity: 1;
+      font-weight: 600;
+      background: var(--atc-active-bg);
+      border-color: var(--atc-focus);
+    }
     .atc-mode:focus-visible,
     .atc-reset:focus-visible,
+    .atc-link:focus-visible,
     .atc-batch-btn:focus-visible,
     .atc-dl:focus-visible {
       outline: 2px solid var(--atc-focus);
       outline-offset: 1px;
     }
 
-    .atc-downloads {
-      flex: 0 0 auto;
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-      gap: 6px;
-    }
-    .atc-dl {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 5px;
-      min-width: 0;
-      height: 26px;
-      padding: 0 8px;
-      border: 1px solid var(--atc-border);
-      border-radius: 7px;
+    /* 下载按钮为图标按钮，内联在各自角标末尾（滑动/分屏）或底部 caption 末尾（仅单侧）。 */
+    .atc-dl {      flex: none;
+      width: 20px;
+      height: 20px;
+      padding: 0;
+      border: 0;
+      border-radius: 999px;
       background: transparent;
       color: inherit;
-      font: inherit;
       cursor: pointer;
-      white-space: nowrap;
-      overflow: hidden;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 0.8;
     }
     .atc-dl:hover:not(:disabled) {
       background: var(--atc-hover-bg);
-      border-color: var(--atc-focus);
+      opacity: 1;
     }
-    .atc-dl:disabled { opacity: 0.4; cursor: not-allowed; }
-    .atc-dl.is-busy { opacity: 0.72; cursor: progress; }
-    .atc-dl.is-error { border-color: #b95757; color: #e58a8a; }
+    .atc-dl:disabled { opacity: 0.32; cursor: not-allowed; }
+    .atc-dl.is-busy { opacity: 0.6; cursor: progress; }
+    .atc-dl.is-error { color: #e58a8a; opacity: 1; }
     .atc-dl svg { width: 13px; height: 13px; flex: none; }
-    .atc-dl-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .atc-dl-label { display: none; }
 
     .atc-stage {
       position: relative;
@@ -407,15 +446,58 @@ function installStyle() {
       min-width: 0;
     }
     .atc-caption-bar.is-single { justify-content: center; }
-    .atc-pane-caption {
-      flex: 0 0 auto;
-      height: 26px;
-      padding: 0 8px;
-      display: flex;
+    .atc-capgroup {
+      display: inline-flex;
       align-items: center;
-      justify-content: center;
+      gap: 4px;
       min-width: 0;
     }
+    /* 标识角标：紧凑毛玻璃胶囊，半透明深底 + 轻模糊保证任意图片内容上的对比度。
+       分屏模式下不随图片缩放/平移移动。 */
+    .atc-chip {
+      position: absolute;
+      top: 8px;
+      left: 8px;
+      z-index: 3;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 22px;
+      max-width: calc(100% - 16px);
+      padding: 0 8px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(17, 19, 24, 0.72);
+      -webkit-backdrop-filter: blur(8px) saturate(1.2);
+      backdrop-filter: blur(8px) saturate(1.2);
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+      color: #f5f6f8;
+      overflow: hidden;
+      pointer-events: none;
+    }
+    .atc-chip .atc-caption { opacity: 1; color: #f5f6f8; }
+    .atc-chip .atc-caption-meta { opacity: 0.78; }
+    .atc-chip .atc-batch { margin-left: 0; }
+    .atc-chip .atc-batch-btn { pointer-events: auto; }
+    .atc-chip .atc-batch-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.14); }
+    .atc-chip .atc-batch-btn:focus-visible { outline-color: rgba(255, 255, 255, 0.65); }
+    .atc-chip .atc-dl {
+      width: 18px;
+      height: 18px;
+      margin-right: -4px;
+      opacity: 0.86;
+      pointer-events: auto;
+    }
+    .atc-chip .atc-dl:hover:not(:disabled) { background: rgba(255, 255, 255, 0.14); opacity: 1; }
+    .atc-chip .atc-dl:focus-visible { outline-color: rgba(255, 255, 255, 0.65); }
+    /* 滑动模式专用角标：与分屏角标相互独立，A 固定在视口左上、B 固定在视口右上。 */
+    .atc-overlay-chip {
+      z-index: 5;
+      max-width: calc(50% - 12px);
+    }
+    .atc-overlay-chip-b { left: auto; right: 8px; }
+    /* 左右模式：A 角标在各自 pane 左上、B 角标在各自 pane 右上，与滑动模式方位一致。 */
+    .atc-split:not(.is-vertical) .atc-chip-b { left: auto; right: 8px; }
     .atc-caption {
       display: inline-flex;
       align-items: center;
@@ -448,6 +530,8 @@ function installStyle() {
       gap: 1px;
       margin-left: 2px;
     }
+    /* 联动与独立两态翻页器保持完全一致的几何样式，仅用轻微明度差提示，切换时不产生位移。 */
+    .atc-batch.is-dim { opacity: 0.72; }
     .atc-caption.has-batch .atc-batch { display: inline-flex; }
     .atc-batch-btn {
       width: 18px;
@@ -480,11 +564,33 @@ function installStyle() {
       display: grid;
       grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
       gap: 2px;
-      background: rgba(255, 255, 255, 0.20);
+      background: transparent;
+    }
+    /* 分隔线用 1px 细线绘制，避免整条 split 底色在留白区露出灰色圆角矩形。 */
+    .atc-split::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 50%;
+      width: 1px;
+      transform: translateX(-0.5px);
+      background: rgba(255, 255, 255, 0.22);
+      pointer-events: none;
+      z-index: 2;
     }
     .atc-split.is-vertical {
       grid-template-columns: minmax(0, 1fr);
       grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+    }
+    .atc-split.is-vertical::after {
+      top: 50%;
+      bottom: auto;
+      left: 0;
+      right: 0;
+      width: auto;
+      height: 1px;
+      transform: translateY(-0.5px);
     }
     .atc-pane {
       display: flex;
@@ -667,14 +773,30 @@ function createCompareViewer(node) {
     resetCurrentView();
     resetButton.blur();
   });
-  toolbar.append(modes, resetButton);
+  const linkButton = createEl("button", "atc-link is-on");
+  linkButton.type = "button";
+  linkButton.hidden = true;
+  const linkIcon = createEl("span", "atc-link-icon");
+  linkIcon.innerHTML = LINK_ICON;
+  const linkLabel = createEl("span", "atc-link-label");
+  linkButton.append(linkIcon, linkLabel);
+  linkButton.addEventListener("click", (event) => {
+    event.stopPropagation();
+    state.linked = !state.linked;
+    if (state.linked && canLinkFrames()) {
+      // 重新联动时以 A 侧当前帧为基准，让 B 侧对齐（越界则停在末尾）。
+      state.indexB = clamp(state.indexA, 0, Math.max(0, state.payload.b.images.length - 1));
+    }
+    persistState();
+    renderChrome();
+    renderImages();
+    linkButton.blur();
+  });
+  toolbar.append(modes, linkButton, resetButton);
   root.append(toolbar);
 
-  // 第二行：两个固定下载按钮。
-  const downloads = createEl("div", "atc-downloads");
+  // 下载按钮不再独占一行：滑动/分屏模式内联在各自角标末尾，仅单侧模式内联在底部 caption 末尾。
   const downloadButtons = { a: buildDownloadButton("a"), b: buildDownloadButton("b") };
-  downloads.append(downloadButtons.a.button, downloadButtons.b.button);
-  root.append(downloads);
 
   // 预览区。caption 元素只有一份，按模式在不同容器间移动，避免重复显示。
   const stage = createEl("div", "atc-stage");
@@ -695,8 +817,19 @@ function createCompareViewer(node) {
   layerB.append(overlayImgB);
   layerA.append(overlayImgA);
   const divider = createEl("div", "atc-divider");
-  overlayView.append(layerB, layerA, divider);
+  // 滑动模式专用角标，与分屏角标完全独立，避免切换模式时搬动分屏 DOM。
+  const overlayChipA = createEl("div", "atc-chip atc-overlay-chip");
+  const overlayChipB = createEl("div", "atc-chip atc-overlay-chip atc-overlay-chip-b");
+  overlayChipA.hidden = true;
+  overlayChipB.hidden = true;
+  overlayView.append(layerB, layerA, divider, overlayChipA, overlayChipB);
   const overlayCaptionBar = createEl("div", "atc-caption-bar");
+  // 仅单侧时每个分组负责一侧的 caption + 内联下载按钮。
+  const captionGroups = {
+    a: createEl("div", "atc-capgroup"),
+    b: createEl("div", "atc-capgroup"),
+  };
+  overlayCaptionBar.append(captionGroups.a, captionGroups.b);
   overlay.append(overlayView, overlayCaptionBar);
 
   const split = createEl("div", "atc-split");
@@ -711,12 +844,15 @@ function createCompareViewer(node) {
     image.decoding = "async";
     image.alt = "";
   }
-  const paneCaptionA = createEl("div", "atc-pane-caption");
-  const paneCaptionB = createEl("div", "atc-pane-caption");
-  paneViewA.append(splitImgA);
-  paneViewB.append(splitImgB);
-  paneA.append(paneViewA, paneCaptionA);
-  paneB.append(paneViewB, paneCaptionB);
+  // 分屏模式的 caption 角标：叠在各自图片左上角，缩放/平移时保持不动。
+  const chipA = createEl("div", "atc-chip atc-chip-a");
+  const chipB = createEl("div", "atc-chip atc-chip-b");
+  chipA.hidden = true;
+  chipB.hidden = true;
+  paneViewA.append(splitImgA, chipA);
+  paneViewB.append(splitImgB, chipB);
+  paneA.append(paneViewA);
+  paneB.append(paneViewB);
   split.append(paneA, paneB);
 
   const empty = createEl("div", "atc-empty");
@@ -748,17 +884,23 @@ function createCompareViewer(node) {
     splitImgB,
     paneViewA,
     paneViewB,
-    paneCaptionA,
-    paneCaptionB,
+    chipA,
+    chipB,
+    overlayChipA,
+    overlayChipB,
+    captionGroups,
     empty,
     emptyText,
     emptyCaptionBar,
     error,
     modeButtons,
     resetButton,
+    linkButton,
+    linkLabel,
     captions: { a: buildCaption("a"), b: buildCaption("b") },
     downloadButtons,
     mode: MODES.includes(savedState.mode) ? savedState.mode : "slide",
+    linked: savedState.linked !== false,
     views: {
       slide: { zoom: 1, panX: 0, panY: 0 },
       side_by_side: { zoom: 1, panX: 0, panY: 0 },
@@ -815,8 +957,14 @@ function createCompareViewer(node) {
     node.properties[STATE_KEY] = {
       mode: state.mode,
       split: Number(state.restingSplit.toFixed(4)),
+      linked: state.linked,
     };
   };
+
+  // 两侧都至少有 2 个预览帧时，联动开关才有意义。
+  const canLinkFrames = () => (
+    state.payload.a.images.length > 1 && state.payload.b.images.length > 1
+  );
 
   const persistPayload = () => {
     node.properties ??= {};
@@ -1020,7 +1168,8 @@ function createCompareViewer(node) {
   }
 
   const applySplit = () => {
-    const percent = clamp(state.split, 0, 1) * 100;
+    const ratio = clamp(state.split, 0, 1);
+    const percent = ratio * 100;
     const compareOverlay = state.canCompare && state.mode === "slide";
     if (compareOverlay) {
       state.layerA.style.clipPath = `inset(0 ${100 - percent}% 0 0)`;
@@ -1028,10 +1177,19 @@ function createCompareViewer(node) {
       state.divider.style.left = `${percent}%`;
       state.divider.hidden = false;
       state.stage.setAttribute("aria-valuenow", String(Math.round(percent)));
+      // 滑动模式：被遮住的一侧 overlay 角标随露出面积渐隐，完全遮住时保持 65% 明度且仍可操作。
+      const fadeChip = (chip, visible) => {
+        const opacity = 0.65 + 0.35 * Math.min(1, visible / 0.2);
+        chip.style.opacity = opacity.toFixed(2);
+      };
+      fadeChip(state.overlayChipA, ratio);
+      fadeChip(state.overlayChipB, 1 - ratio);
     } else {
       state.layerA.style.clipPath = "";
       state.layerA.style.webkitClipPath = "";
       state.divider.hidden = true;
+      state.overlayChipA.style.opacity = "";
+      state.overlayChipB.style.opacity = "";
     }
     updateResetState();
   };
@@ -1046,32 +1204,89 @@ function createCompareViewer(node) {
     const captionA = state.captions.a.el;
     const captionB = state.captions.b.el;
     const isSplitMode = state.mode === "side_by_side" || state.mode === "top_bottom";
+    const splitBoth = isSplitMode && hasA && hasB;
+    const slideBoth = state.mode === "slide" && hasA && hasB;
+    const hideAllChips = () => {
+      state.chipA.hidden = true;
+      state.chipB.hidden = true;
+      state.overlayChipA.hidden = true;
+      state.overlayChipB.hidden = true;
+    };
 
     if (!hasA && !hasB) {
       placeCaption(captionA, state.emptyCaptionBar);
       placeCaption(captionB, state.emptyCaptionBar);
       captionA.hidden = false;
       captionB.hidden = false;
+      hideAllChips();
+      state.overlayCaptionBar.hidden = false;
       state.emptyCaptionBar.classList.remove("is-single");
       return;
     }
 
-    if (isSplitMode && hasA && hasB) {
-      placeCaption(captionA, state.paneCaptionA);
-      placeCaption(captionB, state.paneCaptionB);
+    if (splitBoth) {
+      // 分屏：caption 放进各自 pane 左上角角标，角标始终留在 pane 内不搬动。
+      placeCaption(captionA, state.chipA);
+      placeCaption(captionB, state.chipB);
+      hideAllChips();
+      state.chipA.hidden = false;
+      state.chipB.hidden = false;
       captionA.hidden = false;
       captionB.hidden = false;
+      state.overlayCaptionBar.hidden = false;
       return;
     }
 
-    // 滑动模式或仅一侧有图：caption 放在预览底部。
-    placeCaption(captionA, state.overlayCaptionBar);
-    placeCaption(captionB, state.overlayCaptionBar);
+    if (slideBoth) {
+      // 滑动：使用 overlay 专用角标，A 固定在视口左上、B 固定在右上，不触碰分屏角标。
+      placeCaption(captionA, state.overlayChipA);
+      placeCaption(captionB, state.overlayChipB);
+      hideAllChips();
+      state.overlayChipA.hidden = false;
+      state.overlayChipB.hidden = false;
+      captionA.hidden = false;
+      captionB.hidden = false;
+      state.overlayCaptionBar.hidden = true;
+      return;
+    }
+
+    // 仅一侧有图：延续底部 caption 栏，显示该侧与被连接侧的状态。
+    hideAllChips();
+    placeCaption(captionA, state.captionGroups.a);
+    placeCaption(captionB, state.captionGroups.b);
     const visibleA = hasA || state.connected.a;
     const visibleB = hasB || state.connected.b;
-    captionA.hidden = !visibleA;
-    captionB.hidden = !visibleB;
+    state.captionGroups.a.hidden = !visibleA;
+    state.captionGroups.b.hidden = !visibleB;
+    captionA.hidden = false;
+    captionB.hidden = false;
+    state.overlayCaptionBar.hidden = false;
     state.overlayCaptionBar.classList.toggle("is-single", visibleA !== visibleB);
+  };
+
+  const placeDownloads = () => {
+    const hasA = Boolean(currentRef("a"));
+    const hasB = Boolean(currentRef("b"));
+    const isSplitMode = state.mode === "side_by_side" || state.mode === "top_bottom";
+    const splitBoth = isSplitMode && hasA && hasB;
+    const slideBoth = state.mode === "slide" && hasA && hasB;
+    for (const side of ["a", "b"]) {
+      const button = state.downloadButtons[side].button;
+      const has = side === "a" ? hasA : hasB;
+      if (splitBoth) {
+        // 分屏：下载图标内联在各自角标末尾，与文字标识形成一个整体。
+        placeCaption(button, side === "a" ? state.chipA : state.chipB);
+        button.hidden = false;
+      } else if (slideBoth) {
+        // 滑动：内联在各自 overlay 角标末尾，被遮住的一侧仍可下载。
+        placeCaption(button, side === "a" ? state.overlayChipA : state.overlayChipB);
+        button.hidden = false;
+      } else {
+        // 仅单侧：跟在对应 caption 末尾，顺序固定为 caption → 下载图标。
+        state.captionGroups[side].appendChild(button);
+        button.hidden = !has;
+      }
+    }
   };
 
   const renderChrome = () => {
@@ -1096,6 +1311,16 @@ function createCompareViewer(node) {
     state.resetButton.setAttribute("aria-label", strings.resetTitle);
     updateResetState();
 
+    const canLink = canLinkFrames();
+    const linkedActive = state.linked && canLink;
+    state.linkButton.hidden = !canLink;
+    state.linkButton.classList.toggle("is-on", linkedActive);
+    state.linkButton.setAttribute("aria-pressed", linkedActive ? "true" : "false");
+    state.linkLabel.textContent = state.linked ? strings.linkOn : strings.linkOff;
+    const linkTitle = state.linked ? strings.linkTitleOn : strings.linkTitleOff;
+    state.linkButton.title = linkTitle;
+    state.linkButton.setAttribute("aria-label", linkTitle);
+
     for (const side of ["a", "b"]) {
       const ref = currentRef(side);
       const sideData = state.payload[side];
@@ -1108,6 +1333,9 @@ function createCompareViewer(node) {
 
       caption.el.classList.toggle("is-empty", !hasImage);
       caption.el.classList.toggle("has-batch", showBatch);
+      caption.el.classList.toggle("is-linked", linkedActive && showBatch);
+      // 独立态翻页器略降明度作为弱提示，几何样式与联动态完全一致。
+      caption.batch.classList.toggle("is-dim", showBatch && !linkedActive);
       caption.meta.textContent = hasImage
         ? (ref.width > 0 && ref.height > 0 ? `${ref.width} × ${ref.height}` : "")
         : (state.connected[side] ? strings.connected : strings.notConnected);
@@ -1131,13 +1359,18 @@ function createCompareViewer(node) {
       download.label.textContent = isDownloading
         ? strings.downloading
         : (hasError ? strings.downloadFailed : strings.download(side));
-      download.button.title = strings.downloadTitle(side);
+      const downloadHint = isDownloading
+        ? strings.downloading
+        : (hasError ? strings.downloadFailed : strings.downloadTitle(side));
+      download.button.title = downloadHint;
+      download.button.setAttribute("aria-label", downloadHint);
       download.button.disabled = !hasImage || isDownloading;
       download.button.classList.toggle("is-busy", isDownloading);
       download.button.classList.toggle("is-error", hasError && !isDownloading);
     }
 
     placeCaptions();
+    placeDownloads();
 
     const anyConnected = state.connected.a || state.connected.b;
     state.emptyText.textContent = anyConnected ? strings.pendingRun : strings.empty;
@@ -1226,10 +1459,23 @@ function createCompareViewer(node) {
   const setIndex = (side, delta) => {
     const sideData = state.payload[side];
     if (!sideData.images.length) return;
-    const key = side === "a" ? "indexA" : "indexB";
-    const next = clamp(state[key] + delta, 0, sideData.images.length - 1);
-    if (next === state[key]) return;
-    state[key] = next;
+    if (state.linked && canLinkFrames()) {
+      // 联动：两侧共享一个逻辑游标，进度以较长一侧为准（游标 = max(indexA, indexB)）。
+      // 短边进度越界时停在末尾，回翻时只有当游标回到短边范围内，短边才会跟着后退。
+      const maxA = state.payload.a.images.length - 1;
+      const maxB = state.payload.b.images.length - 1;
+      const cursor = clamp(Math.max(state.indexA, state.indexB) + delta, 0, Math.max(maxA, maxB));
+      const nextA = Math.min(cursor, maxA);
+      const nextB = Math.min(cursor, maxB);
+      if (nextA === state.indexA && nextB === state.indexB) return;
+      state.indexA = nextA;
+      state.indexB = nextB;
+    } else {
+      const key = side === "a" ? "indexA" : "indexB";
+      const next = clamp(state[key] + delta, 0, sideData.images.length - 1);
+      if (next === state[key]) return;
+      state[key] = next;
+    }
     renderChrome();
     renderImages();
   };
@@ -1248,12 +1494,25 @@ function createCompareViewer(node) {
     });
   }
 
-  const setPayload = (raw, { persist = true, resetIndex = true } = {}) => {
-    state.payload = normalizePayload(raw);
+  const setPayload = (raw, { persist = true, resetIndex = false } = {}) => {
+    const nextPayload = normalizePayload(raw);
     if (resetIndex) {
       state.indexA = 0;
       state.indexB = 0;
+    } else {
+      // 重新执行且两侧预览帧数都未变时保留当前帧，调参重跑不会跳回 1/N。
+      const aChanged = nextPayload.a.images.length !== state.payload.a.images.length;
+      const bChanged = nextPayload.b.images.length !== state.payload.b.images.length;
+      if (state.linked && (aChanged || bChanged)) {
+        // 联动中任一帧数变化时两侧一起回到第 1 帧，保证两个游标位置仍然对齐。
+        state.indexA = 0;
+        state.indexB = 0;
+      } else {
+        if (aChanged) state.indexA = 0;
+        if (bChanged) state.indexB = 0;
+      }
     }
+    state.payload = nextPayload;
     state.indexA = clamp(state.indexA, 0, Math.max(0, state.payload.a.images.length - 1));
     state.indexB = clamp(state.indexB, 0, Math.max(0, state.payload.b.images.length - 1));
     if (persist) persistPayload();
@@ -1510,6 +1769,7 @@ function createCompareViewer(node) {
     if (Number.isFinite(savedSplit)) state.restingSplit = clamp(savedSplit, 0, 1);
     state.split = state.restingSplit;
     state.dragging = false;
+    state.linked = saved.linked !== false;
     state.indexA = 0;
     state.indexB = 0;
     state.payload = normalizePayload(node.properties?.[PAYLOAD_KEY] || null);
@@ -1632,7 +1892,7 @@ app.registerExtension({
       const raw = Array.isArray(message?.[UI_KEY]) ? message[UI_KEY][0] : message?.[UI_KEY];
       if (raw && typeof raw === "object" && !raw.preserve) {
         const viewer = ensureViewer(this);
-        viewer?.setPayload?.(raw, { persist: true, resetIndex: true });
+        viewer?.setPayload?.(raw, { persist: true, resetIndex: false });
       }
       return result;
     };

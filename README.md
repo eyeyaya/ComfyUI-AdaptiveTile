@@ -4,15 +4,28 @@
 
 > Adaptive image tiling for ComfyUI: automatic grid/overlap calculation, pure tile slicing, unified geometry with scalar scaling, sine-feathered region reconstruction, a single Merge node for both batch and low-VRAM list inputs, tile / single-image color matching, and an in-node A/B image compare viewer for batch and tile-list inputs.
 
-> 详细操作说明（Alt+滚轮缩放、左键平移、复位判定、颜色匹配选型、2.2 对比节点列表支持、2.1 升级、2.0 迁移与 FAQ）见 **[docs/USAGE.md](docs/USAGE.md)**。
+> 详细操作说明（Alt+滚轮缩放、左键平移、复位判定、颜色匹配选型、2.2 对比节点列表支持与 2.2.1 界面优化、2.1 升级、2.0 迁移与 FAQ）见 **[docs/USAGE.md](docs/USAGE.md)**。
 
 [![ComfyUI Registry](https://img.shields.io/badge/Registry-eyeya--adaptive--tile-2f6fed)](https://registry.comfy.org/nodes/eyeya-adaptive-tile)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-2.2.0-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
+[![Version](https://img.shields.io/badge/Version-2.2.1-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
 
 ## 更新日志
 
-### v2.2.0（当前版本）
+### v2.2.1（当前版本）
+
+对比查看器 `AdaptiveTileCompare` 的交互与视觉优化（仅前端 `web/compare_viewer.js`，Python 接口、payload 结构、分块 / 拼图 / 颜色匹配算法均不变）。
+
+**主要改进**
+
+- **两侧列表联动翻页**：两侧都是多帧列表时默认「联动」——点任一侧 `‹ ›` 两侧同步翻页；工具条在模式控件与复位按钮之间新增「链条图标 + 联动 / 独立」开关（仅两侧都 >1 帧时显示）。联动采用共享逻辑游标：帧数不等时短边停在末尾不提前后退，回翻完全可逆；关闭联动后两侧独立切换，重新开启时 B 对齐 A 当前帧；切换状态持久化到节点属性。
+- **重跑保留当前帧**：执行后若某侧预览帧数未变，保留当前帧不跳回第 1 帧；联动状态下任一侧帧数变化时两侧一起归 0，避免游标错位。
+- **角标统一与可读性**：三种双图模式统一使用「名称 + 尺寸 + 翻页器 + 下载图标」一体的紧凑毛玻璃胶囊（半透明深底 `rgba(17,19,24,.72)`、`backdrop-filter` 轻模糊、细描边与阴影），保证在任意亮暗图片上都清晰可读。位置：滑动模式 A 左上 / B 右上，左右模式 A 左上 / B 右上，上下模式两侧左上；滑动模式被遮挡的一侧角标随露出面积渐隐，最低保持 65% 明度且仍可操作。
+- **下载与控件整理**：删除独立的双下载按钮行（预览区高度增加 32px），下载图标内联到各自角标末尾；翻页器在联动 / 独立两态几何完全一致，仅以明度区分，切换时不位移。
+- **去除分屏灰色底板**：左右 / 上下模式不再用 `.atc-split` 的整块浅色背景充当分隔线，改为 1px `::after` 细线，透明留白区不再出现多余的灰色圆角矩形；上下模式图片之间不再有 caption 灰带。
+- 全量测试保持 **208 项**（本次未改 Python 逻辑）。
+
+### v2.2.0
 
 小幅功能更新：**图像对比查看节点 `AdaptiveTileCompare` 同时支持 Batch 批次与 List 逐块列表**，不新增第二套节点，也不改分块几何、拼图与颜色匹配算法。
 
