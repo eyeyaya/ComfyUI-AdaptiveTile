@@ -6,6 +6,7 @@
 import importlib.util
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -295,6 +296,35 @@ class TestCompareViewer(unittest.TestCase):
         self.assertIn('"AdaptiveTileCompare": "图像对比查看 (Image Compare)"', source)
         self.assertIn('WEB_DIRECTORY = "./web"', source)
         self.assertTrue(os.path.isfile(os.path.join(ROOT, "web", "compare_viewer.js")))
+
+
+class TestCompareViewerFrontendContract(unittest.TestCase):
+    """前端预览生命周期契约（不依赖浏览器）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(ROOT, "web", "compare_viewer.js"), encoding="utf-8") as handle:
+            cls.source = handle.read()
+
+    def test_preview_payload_is_not_persisted_to_properties(self):
+        self.assertNotIn("persistPayload", self.source)
+        self.assertNotIn("node.properties[PAYLOAD_KEY] =", self.source)
+        self.assertIn("delete node.properties[PAYLOAD_KEY]", self.source)
+
+    def test_stage_has_no_rounded_frame_and_no_error_panel(self):
+        self.assertNotIn("atc-error", self.source)
+        stage = re.search(r"\.atc-stage\s*\{([^}]*)\}", self.source)
+        self.assertIsNotNone(stage)
+        self.assertNotIn("border-radius", stage.group(1))
+
+    def test_connection_cleanup_and_run_failure_hint_contract(self):
+        self.assertIn("refreshConnections", self.source)
+        self.assertIn("clearSide", self.source)
+        self.assertIn('api.addEventListener("execution_error"', self.source)
+        self.assertIn('api.addEventListener("execution_start"', self.source)
+        self.assertIn("已接线，运行工作流后显示预览。", self.source)
+        self.assertIn("上次运行未生成预览，请检查上游节点（如 Load Image）。", self.source)
+        self.assertIn("预览已失效，请重新运行工作流。", self.source)
 
 
 if __name__ == "__main__":

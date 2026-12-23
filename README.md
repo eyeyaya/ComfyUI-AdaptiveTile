@@ -4,15 +4,26 @@
 
 > Adaptive image tiling for ComfyUI: automatic grid/overlap calculation, pure tile slicing, unified geometry with scalar scaling, sine-feathered region reconstruction, a single Merge node for both batch and low-VRAM list inputs, tile / single-image color matching, and an in-node A/B image compare viewer for batch and tile-list inputs.
 
-> 详细操作说明（Alt+滚轮缩放、左键平移、复位判定、颜色匹配选型、2.3 ColorMatch 统一入口、2.2 对比节点列表支持与 2.2.1 界面优化、2.1 升级、2.0 迁移与 FAQ）见 **[docs/USAGE.md](docs/USAGE.md)**。
+> 详细操作说明（Alt+滚轮缩放、左键平移、复位判定、2.3.1 预览生命周期与界面修正、颜色匹配选型、2.3 ColorMatch 统一入口、2.2 对比节点列表支持与 2.2.1 界面优化、2.1 升级、2.0 迁移与 FAQ）见 **[docs/USAGE.md](docs/USAGE.md)**。
 
 [![ComfyUI Registry](https://img.shields.io/badge/Registry-eyeya--adaptive--tile-2f6fed)](https://registry.comfy.org/nodes/eyeya-adaptive-tile)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-2.3.0-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
+[![Version](https://img.shields.io/badge/Version-2.3.1-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
 
 ## 更新日志
 
-### v2.3.0（当前版本）
+### v2.3.1（当前版本）
+
+对比查看器 `AdaptiveTileCompare` 的预览生命周期与视觉修正（仅前端 `web/compare_viewer.js`，Python 接口、payload 结构、分块 / 拼图 / 颜色匹配算法均不变）。
+
+- **预览只在当前会话有效**：不再把预览 payload 写入工作流节点 properties；重启 ComfyUI 或重新打开工作流时不再加载已失效的 temp 图片（不再出现假帧数 `1/6`、可点下载与 404 破图）。打开旧工作流时会自动清除历史遗留的 `adaptive_compare_payload_v1` 属性。
+- **接线 / 断线即清理**：`image-a` / `image-b` 任一连接状态变化都会清空对应侧预览与帧索引；断开后回到正确的空态，只断一侧时保留另一侧现有预览。
+- **图片加载失败降级**：预览临时文件失效时丢弃该侧元数据并隐藏图片，改为无背景的小字提示「预览已失效，请重新运行工作流」；只清失败侧，不遮挡另一侧正常图像，也不再出现半透明错误遮罩面板。
+- **去除放大后的圆角框**：`.atc-stage` 移除圆角裁剪，三种模式在 1× 与 Alt+滚轮放大后都不会出现圆角方框或灰色底板。
+- **空态文案与运行失败提示**：待运行文案改为「已接线，运行工作流后显示预览。」；监听 `execution_error` / `execution_interrupted` / `execution_start` / `execution_success`，本轮运行失败且本节点未产出预览时，空态提示「上次运行未生成预览，请检查上游节点（如 Load Image）。」，下一次运行开始或成功后清除。
+- 测试扩充到 **214 项**（新增对比查看器前端生命周期契约测试 3 项）；无头浏览器静态 UI 验证 69 项全部通过（旧属性清理、断线清理、加载失败侧隔离、执行失败提示、三种模式放大后无圆角）。
+
+### v2.3.0
 
 **分块颜色匹配统一为单节点 `AdaptiveTileColorMatch`**（节点总数 8 → 7）：删除 `AdaptiveTileColorMatchList`，统一节点同时接收 Batch 与逐块 List 输入，不再需要按链路选择两个颜色匹配节点。真实 ComfyUI 探针与冒烟测试已验证 Batch / List 输出形态等价，数值结果与旧两个节点逐像素一致。
 
@@ -290,7 +301,7 @@ Load Image（参考图）──────→ reference ├─→ AdaptiveTileI
 | 当前帧下载 | 两个独立按钮分别下载 `image-a` / `image-b` 当前选中的帧，格式固定为 PNG；单帧命名 `image-a.png`，多帧带序号如 `image-a_02.png` |
 | 批次选择 | 某一侧是 batch 或多帧列表时，按帧展平后出现 `‹ 2/4 ›` 选择器，两侧独立切换；最多预览并下载前 10 帧，超出时在批次计数上悬停可查看总帧数 |
 | 自动中英文 | 优先读取 ComfyUI 设置 `Comfy.Locale`，否则回退到浏览器语言；`zh*` 显示中文，其余显示英文，切换语言设置后实时更新 |
-| 状态恢复 | 模式、分割线位置和上次运行预览保存在节点 properties 中，重新打开工作流即可恢复 |
+| 状态恢复 | 模式、分割线位置与联动开关保存在节点 properties 中，重新打开工作流即可恢复；预览图仅在当前会话有效，不随工作流保存 |
 
 **数据与临时文件**
 
@@ -584,12 +595,12 @@ python tests/test_benchmark.py
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-当前全量 **211 项**（0 skipped）：
+当前全量 **214 项**（0 skipped）：
 
 - `tests/test_adaptive_tile.py`（30 项）：用 stub 模拟 torch / ComfyUI，验证公式、坐标、Params 输出槽位与弃用占位、Split / SplitList 纯切片与 v2 `tile_info`、统一 Merge 的 `INPUT_IS_LIST` 与严格解包、接口校验与参数报错等，无需安装 ComfyUI。
 - `tests/test_tile_geometry.py`（50 项）：纯 Python 验证 `map_coord` half-up、`resolve_uniform_scale` 最小二乘与 2px 容差、画布尺寸、`build_tile_info` / `validate_tile_info` 的结构与覆盖两层校验、`resolve_output_geometry` 的 split / auto / 取整 Region / 邻接标记 / 零尺寸与越界拒绝，以及 `actual_overlap_stats` 网格邻接重叠统计（含零重叠、1px / 2px、映射后无重叠、单块与数量不匹配）。
 - `tests/test_node_utils.py`（11 项）：严格单值解包边界（单元素、空 list 默认 / 报错、多元素报错、`hint` 追加提示、原值透传）与共享校验 `validate_option` / `validate_unit_interval`（含 bool、非数、NaN、inf、越界）。
-- `tests/test_compare_viewer.py`（14 项）：对比节点输入输出定义与列表声明（`INPUT_IS_LIST` / `OUTPUT_IS_LIST`）、Batch / List 透传与未连接侧 `[None]` 容器、List 展平与总帧数、Batch / List 预览等价、超过 10 帧截断与混合尺寸、嵌套 list / None 跳过、空列表与非法秩、输入规范化、0 帧批次、临时 PNG 保存、单通道 / RGBA 及注册信息；缺少 numpy / Pillow 时跳过。
+- `tests/test_compare_viewer.py`（17 项）：对比节点输入输出定义与列表声明（`INPUT_IS_LIST` / `OUTPUT_IS_LIST`）、Batch / List 透传与未连接侧 `[None]` 容器、List 展平与总帧数、Batch / List 预览等价、超过 10 帧截断与混合尺寸、嵌套 list / None 跳过、空列表与非法秩、输入规范化、0 帧批次、临时 PNG 保存、单通道 / RGBA 及注册信息、前端预览生命周期契约（payload 不持久化、无圆角/错误遮罩、断线清理与运行失败提示）；缺少 numpy / Pillow 时跳过依赖图像库的用例。
 - `tests/test_color_match.py`（36 项）：参考图对齐、重叠区自洽、强度混合、增益限幅、单块 / 无重叠跳过、多 batch 与参考图广播、统一入口 Batch / List 等价（含 ComfyUI `[batch_tensor]` 形态、`strength=0` 容器保持）、`resample_method` 校验与透传、与 Merge 共用同一几何入口的跨节点一致性、严格解包与 reference 多元素提示、v1 元数据拒绝、非法参数报错与注册信息。
 - `tests/test_image_color_match.py`（12 项）：单图均值/标准差匹配、直方图分布匹配、参考图缩放、batch 广播与循环取帧、通道保持、强度线性混合、缺少参考图报错及注册信息。
 - `tests/test_pixel_regression.py`（36 项）：Split 纯切片与原图逐像素一致、Split → Merge 像素级往返、多 batch、极端宽高比、overlap=0 与混合模式、Batch / List 逐元素一致、Region 级 Mask（只羽化邻接边 / 1px 重叠安全 / 缓存）、映射后重叠提示（无实际重叠 / 不足 2px）、模型改变块分辨率后的 `resample_method` 缩放、无效权重 / NaN 结果报错与包围盒统计、v2 元数据校验报错、fp32 / fp16 / bf16 行为以及 List 链路不做整批 `cat` 等内存特性。

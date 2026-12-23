@@ -40,13 +40,14 @@ const STRINGS = {
   zh: {
     notConnected: "未连接",
     connected: "已连接",
-    pendingRun: "输入已连接，运行工作流后显示预览。",
+    pendingRun: "已接线，运行工作流后显示预览。",
+    stale: "预览已失效，请重新运行工作流。",
+    runFailed: "上次运行未生成预览，请检查上游节点（如 Load Image）。",
     download: (side) => `下载 image-${side}`,
     downloadTitle: (side) => `下载 image-${side} 当前帧（PNG）`,
     downloading: "下载中…",
     downloadFailed: "下载失败",
     empty: "连接 image-a 和 image-b 后运行工作流即可对比；只连接一侧也可以单独查看。",
-    loadError: "图像加载失败，请重新运行工作流。",
     batchPrev: "上一帧",
     batchNext: "下一帧",
     batchHint: (current, previewCount, total) => (
@@ -65,13 +66,14 @@ const STRINGS = {
   en: {
     notConnected: "Not connected",
     connected: "Connected",
-    pendingRun: "Inputs connected. Run the workflow to show the preview.",
+    pendingRun: "Inputs wired. Run the workflow to show the preview.",
+    stale: "Preview expired. Please run the workflow again.",
+    runFailed: "The last run produced no preview. Check the upstream nodes (for example, Load Image).",
     download: (side) => `Download image-${side}`,
     downloadTitle: (side) => `Download the current image-${side} frame as PNG`,
     downloading: "Downloading…",
     downloadFailed: "Download failed",
     empty: "Connect image-a and image-b, then run the workflow to compare. One side can also be viewed alone.",
-    loadError: "Image failed to load. Please run the workflow again.",
     batchPrev: "Previous frame",
     batchNext: "Next frame",
     batchHint: (current, previewCount, total) => (
@@ -123,6 +125,7 @@ const EMPTY_ICON = `
 const STYLE_ID = "adaptive-tile-compare-style";
 const STATES = new Set();
 let localeWatcherInstalled = false;
+let executionWatcherInstalled = false;
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
@@ -364,7 +367,6 @@ function installStyle() {
       width: 100%;
       min-height: 180px;
       overflow: hidden;
-      border-radius: 8px;
       border: 0;
       background: transparent;
       color: inherit;
@@ -381,8 +383,7 @@ function installStyle() {
 
     .atc-overlay,
     .atc-split,
-    .atc-empty,
-    .atc-error {
+    .atc-empty {
       position: absolute;
       inset: 0;
     }
@@ -631,17 +632,6 @@ function installStyle() {
       background: transparent;
     }
     .atc-empty-body svg { width: 36px; height: 36px; opacity: 0.65; }
-    .atc-error {
-      z-index: 8;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 18px;
-      text-align: center;
-      color: #e8a0a0;
-      font-size: 12px;
-      background: rgba(17, 19, 24, 0.62);
-    }
   `;
   document.head.appendChild(style);
 }
@@ -670,6 +660,35 @@ function ensureLocaleWatcher() {
     localeWatcherInstalled = true;
   } catch (error) {
     console.warn("[AdaptiveTile] unable to watch Comfy.Locale changes", error);
+  }
+}
+
+function applyRunOutcome(failed) {
+  for (const state of STATES) {
+    const stale = state.stale?.a || state.stale?.b;
+    if (state.runFailed === failed && (failed || !stale)) continue;
+    state.runFailed = failed;
+    if (!failed) state.stale = { a: false, b: false };
+    try {
+      state.renderChrome();
+    } catch (error) {
+      console.error("[AdaptiveTile] run outcome refresh failed", error);
+    }
+  }
+}
+
+// 运行结果只用于空态提示：失败时提示检查上游节点，下一次运行开始或成功时清除。
+function ensureExecutionWatcher() {
+  if (executionWatcherInstalled) return;
+  if (typeof api?.addEventListener !== "function") return;
+  try {
+    api.addEventListener("execution_start", () => applyRunOutcome(false));
+    api.addEventListener("execution_success", () => applyRunOutcome(false));
+    api.addEventListener("execution_error", () => applyRunOutcome(true));
+    api.addEventListener("execution_interrupted", () => applyRunOutcome(true));
+    executionWatcherInstalled = true;
+  } catch (error) {
+    console.warn("[AdaptiveTile] unable to watch execution events", error);
   }
 }
 
@@ -741,6 +760,7 @@ function buildDownloadButton(side) {
 function createCompareViewer(node) {
   installStyle();
   ensureLocaleWatcher();
+  ensureExecutionWatcher();
 
   const savedState = node.properties?.[STATE_KEY] || {};
   const savedSplit = Number(savedState.split);
@@ -864,8 +884,7 @@ function createCompareViewer(node) {
   const emptyCaptionBar = createEl("div", "atc-caption-bar");
   empty.append(emptyBody, emptyCaptionBar);
 
-  const error = createEl("div", "atc-error");
-  stage.append(overlay, split, empty, error);
+  stage.append(overlay, split, empty);
   root.append(stage);
 
   const state = {
@@ -892,7 +911,6 @@ function createCompareViewer(node) {
     empty,
     emptyText,
     emptyCaptionBar,
-    error,
     modeButtons,
     resetButton,
     linkButton,
@@ -922,7 +940,8 @@ function createCompareViewer(node) {
     downloading: { a: false, b: false },
     downloadError: { a: false, b: false },
     downloadTimers: { a: 0, b: 0 },
-    failedImages: new Set(),
+    stale: { a: false, b: false },
+    runFailed: false,
   };
 
   const widget = node.addDOMWidget("adaptive_compare_viewer", "adaptive_compare", root, {
@@ -965,11 +984,6 @@ function createCompareViewer(node) {
   const canLinkFrames = () => (
     state.payload.a.images.length > 1 && state.payload.b.images.length > 1
   );
-
-  const persistPayload = () => {
-    node.properties ??= {};
-    node.properties[PAYLOAD_KEY] = state.payload;
-  };
 
   const currentView = () => state.views[state.mode] || state.views.slide;
 
@@ -1129,41 +1143,63 @@ function createCompareViewer(node) {
       image.removeAttribute("src");
       image.alt = "";
       delete image.dataset.src;
-      state.failedImages.delete(image);
       return;
     }
     const url = mediaUrl(ref);
     if (image.dataset.src !== url) {
       image.dataset.src = url;
-      state.failedImages.delete(image);
       image.src = url;
     }
     image.alt = alt;
     image.hidden = false;
   };
 
-  const updateErrorOverlay = () => {
-    let visibleFailed = false;
-    for (const image of state.failedImages) {
-      if (!image.hidden) {
-        visibleFailed = true;
-        break;
-      }
+  const resetSideDownload = (side) => {
+    state.downloading[side] = false;
+    state.downloadError[side] = false;
+    if (state.downloadTimers[side]) {
+      clearTimeout(state.downloadTimers[side]);
+      state.downloadTimers[side] = 0;
     }
-    state.error.hidden = !visibleFailed;
-    state.error.textContent = STRINGS[currentLanguage()].loadError;
   };
 
-  for (const image of [overlayImgA, overlayImgB, splitImgA, splitImgB]) {
+  // 清空一侧预览（断线或加载失败）；stale 表示旧预览已失效，需要在空态/角标中提示重跑。
+  const clearSide = (side, { stale = false, render = true } = {}) => {
+    const hadContent = state.payload[side].images.length > 0
+      || state.stale[side]
+      || state.downloading[side]
+      || state.downloadError[side];
+    state.payload[side] = emptySide();
+    if (side === "a") state.indexA = 0;
+    else state.indexB = 0;
+    state.stale[side] = stale;
+    resetSideDownload(side);
+    if (render && hadContent) {
+      renderChrome();
+      renderImages();
+    }
+    return hadContent;
+  };
+
+  const imageSides = new Map([
+    [overlayImgA, "a"],
+    [splitImgA, "a"],
+    [overlayImgB, "b"],
+    [splitImgB, "b"],
+  ]);
+  for (const [image, side] of imageSides) {
     image.addEventListener("load", () => {
-      state.failedImages.delete(image);
-      updateErrorOverlay();
+      if (image.hidden) return;
+      if (state.stale[side]) {
+        state.stale[side] = false;
+        renderChrome();
+      }
     });
     image.addEventListener("error", () => {
-      if (!image.hidden) {
-        state.failedImages.add(image);
-        updateErrorOverlay();
-      }
+      if (image.hidden) return;
+      if (!state.payload[side].images.length) return;
+      // 预览临时文件失效：丢弃该侧元数据，避免继续显示假帧数/可点下载，也不遮挡另一侧。
+      clearSide(side, { stale: true });
     });
   }
 
@@ -1338,7 +1374,9 @@ function createCompareViewer(node) {
       caption.batch.classList.toggle("is-dim", showBatch && !linkedActive);
       caption.meta.textContent = hasImage
         ? (ref.width > 0 && ref.height > 0 ? `${ref.width} × ${ref.height}` : "")
-        : (state.connected[side] ? strings.connected : strings.notConnected);
+        : (state.stale[side]
+          ? strings.stale
+          : (state.connected[side] ? strings.connected : strings.notConnected));
       caption.batch.hidden = !showBatch;
       if (showBatch) {
         caption.count.textContent = `${index + 1}/${previewCount}`;
@@ -1373,9 +1411,12 @@ function createCompareViewer(node) {
     placeDownloads();
 
     const anyConnected = state.connected.a || state.connected.b;
-    state.emptyText.textContent = anyConnected ? strings.pendingRun : strings.empty;
-    state.error.textContent = strings.loadError;
-    updateErrorOverlay();
+    const hasAnyImage = Boolean(currentRef("a") || currentRef("b"));
+    let emptyLabel = strings.empty;
+    if (state.stale.a || state.stale.b) emptyLabel = strings.stale;
+    else if (state.runFailed && anyConnected && !hasAnyImage) emptyLabel = strings.runFailed;
+    else if (anyConnected) emptyLabel = strings.pendingRun;
+    state.emptyText.textContent = emptyLabel;
     if (state.stage.getAttribute("role") === "slider") {
       state.stage.setAttribute("aria-label", strings.stageLabel);
     }
@@ -1401,8 +1442,9 @@ function createCompareViewer(node) {
     state.stage.tabIndex = canCompare && state.mode === "slide" ? 0 : -1;
 
     if (!hasAny) {
-      state.failedImages.clear();
-      state.error.hidden = true;
+      for (const image of [state.overlayImgA, state.overlayImgB, state.splitImgA, state.splitImgB]) {
+        setImage(image, null, "");
+      }
       state.panning = false;
       applySplit();
       clampView();
@@ -1421,8 +1463,6 @@ function createCompareViewer(node) {
       state.splitView.classList.toggle("is-vertical", state.mode === "top_bottom");
       state.overlayImgA.hidden = true;
       state.overlayImgB.hidden = true;
-      state.failedImages.delete(state.overlayImgA);
-      state.failedImages.delete(state.overlayImgB);
     }
 
     if (canCompare && state.mode === "slide") {
@@ -1440,7 +1480,6 @@ function createCompareViewer(node) {
     applySplit();
     clampView();
     applyView();
-    updateErrorOverlay();
   };
 
   const setMode = (mode) => {
@@ -1494,7 +1533,7 @@ function createCompareViewer(node) {
     });
   }
 
-  const setPayload = (raw, { persist = true, resetIndex = false } = {}) => {
+  const setPayload = (raw, { resetIndex = false } = {}) => {
     const nextPayload = normalizePayload(raw);
     if (resetIndex) {
       state.indexA = 0;
@@ -1513,9 +1552,10 @@ function createCompareViewer(node) {
       }
     }
     state.payload = nextPayload;
+    state.stale = { a: false, b: false };
+    state.runFailed = false;
     state.indexA = clamp(state.indexA, 0, Math.max(0, state.payload.a.images.length - 1));
     state.indexB = clamp(state.indexB, 0, Math.max(0, state.payload.b.images.length - 1));
-    if (persist) persistPayload();
     renderChrome();
     renderImages();
   };
@@ -1772,7 +1812,14 @@ function createCompareViewer(node) {
     state.linked = saved.linked !== false;
     state.indexA = 0;
     state.indexB = 0;
-    state.payload = normalizePayload(node.properties?.[PAYLOAD_KEY] || null);
+    // 预览帧存放在 ComfyUI temp 目录，重启/清理后不可访问；因此预览只在当前会话有效，
+    // 不随工作流持久化，打开旧工作流时清掉历史遗留的 payload 元数据。
+    state.payload = normalizePayload(null);
+    state.stale = { a: false, b: false };
+    state.runFailed = false;
+    if (node.properties && Object.prototype.hasOwnProperty.call(node.properties, PAYLOAD_KEY)) {
+      delete node.properties[PAYLOAD_KEY];
+    }
     renderChrome();
     renderImages();
   };
@@ -1784,7 +1831,21 @@ function createCompareViewer(node) {
     renderChrome,
     renderImages,
     refreshConnections: () => {
-      state.renderChrome();
+      let changed = false;
+      for (const side of ["a", "b"]) {
+        const name = side === "a" ? "image_a" : "image_b";
+        const nowConnected = isInputConnected(node, name);
+        if (nowConnected !== state.connected[side]) {
+          state.connected[side] = nowConnected;
+          // 接线/断线都清理该侧旧预览，避免断线后仍显示旧图/旧帧数。
+          clearSide(side, { stale: false, render: false });
+          changed = true;
+        }
+      }
+      if (changed) {
+        renderChrome();
+        renderImages();
+      }
     },
     dispose: () => {
       window.removeEventListener("wheel", captureAltWheel, true);
@@ -1792,7 +1853,6 @@ function createCompareViewer(node) {
       for (const side of ["a", "b"]) {
         if (state.downloadTimers[side]) clearTimeout(state.downloadTimers[side]);
       }
-      state.failedImages.clear();
     },
   });
 
@@ -1833,6 +1893,7 @@ app.registerExtension({
 
   setup() {
     ensureLocaleWatcher();
+    ensureExecutionWatcher();
   },
 
   async beforeRegisterNodeDef(nodeType, nodeData) {
@@ -1892,7 +1953,8 @@ app.registerExtension({
       const raw = Array.isArray(message?.[UI_KEY]) ? message[UI_KEY][0] : message?.[UI_KEY];
       if (raw && typeof raw === "object" && !raw.preserve) {
         const viewer = ensureViewer(this);
-        viewer?.setPayload?.(raw, { persist: true, resetIndex: false });
+        viewer?.setPayload?.(raw, { resetIndex: false });
+        if (viewer) viewer.runFailed = false;
       }
       return result;
     };
