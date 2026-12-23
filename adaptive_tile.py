@@ -744,7 +744,7 @@ class AdaptiveTileMerge:
 
     统一入口：声明 INPUT_IS_LIST = True，同时接收两种 tiles 形态：
       - Batch 链路（AdaptiveTileSplit / ColorMatch 输出）：[batch_tensor]
-      - List 链路（AdaptiveTileSplitList / ColorMatchList 输出）：[tile1, tile2, ...]
+      - List 链路（AdaptiveTileSplitList / ColorMatch 的逐块输出）：[tile1, tile2, ...]
     tile_info 等单值参数在 INPUT_IS_LIST 下会被包成单元素 list，入口处严格
     解包；tiles 保留完整 list 交给 _merge_impl。输出始终是单张拼合图（非 list），
     可直接接 PreviewImage / SaveImage。

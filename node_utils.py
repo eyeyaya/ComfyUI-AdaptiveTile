@@ -14,12 +14,13 @@ list，绝不能走这个函数。
 _MISSING = object()
 
 
-def unwrap_single_input(value, name, default=_MISSING):
+def unwrap_single_input(value, name, default=_MISSING, hint=None):
     """严格解包 ComfyUI 的单值输入。
 
     - `[v]` -> `v`
     - `[]`  -> 提供 `default` 时返回默认值，否则抛 `ValueError`
-    - `[v1, v2, ...]` -> 抛 `ValueError`（不静默取第一个）
+    - `[v1, v2, ...]` -> 抛 `ValueError`（不静默取第一个）；
+      传入 `hint` 时追加到报错信息末尾，用于给出该字段专属的处理建议
     - 非 list / tuple -> 原样返回（直接 Python 调用，或 Tensor / str / dict 等）
     """
     if isinstance(value, (list, tuple)):
@@ -29,9 +30,10 @@ def unwrap_single_input(value, name, default=_MISSING):
             if default is not _MISSING:
                 return default
             raise ValueError(f"{name} 需要一个输入值，但收到空列表。")
-        raise ValueError(
-            f"{name} 只接受单个输入值，但收到 {len(value)} 个元素。"
-        )
+        message = f"{name} 只接受单个输入值，但收到 {len(value)} 个元素。"
+        if hint:
+            message = f"{message} {hint}"
+        raise ValueError(message)
     return value
 
 

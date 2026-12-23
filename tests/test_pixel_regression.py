@@ -325,7 +325,7 @@ class TestPixelRegression(unittest.TestCase):
                 out_b, info_b = cm.AdaptiveTileColorMatch().match(
                     corrupt, tile_info, method, 1.0, reference
                 )
-                out_l, info_l = cm.AdaptiveTileColorMatchList().match_list(
+                out_l, info_l = cm.AdaptiveTileColorMatch().match(
                     corrupt_list, [tile_info], [method], [1.0],
                     [reference] if reference is not None else None,
                 )
@@ -597,7 +597,7 @@ class TestPixelRegression(unittest.TestCase):
             with self.subTest(method=method):
                 with mock.patch.object(cm, "_as_image_tensor", side_effect=guard), \
                         mock.patch.object(torch, "cat", side_effect=cat_guard):
-                    out_l, info_l = cm.AdaptiveTileColorMatchList().match_list(
+                    out_l, info_l = cm.AdaptiveTileColorMatch().match(
                         corrupt_list, [tile_info], [method], [1.0],
                         [reference] if reference is not None else None,
                     )
@@ -614,7 +614,7 @@ class TestPixelRegression(unittest.TestCase):
 
         # 强度为 0 时原样复用输入视图，不分配输出副本。
         with mock.patch.object(torch, "cat", side_effect=cat_guard):
-            still, _ = cm.AdaptiveTileColorMatchList().match_list(
+            still, _ = cm.AdaptiveTileColorMatch().match(
                 corrupt_list, [tile_info], ["overlap"], [0.0]
             )
         for index in range(len(corrupt_list)):
@@ -625,7 +625,7 @@ class TestPixelRegression(unittest.TestCase):
         image = _gradient(64, 64)
         tiles_l, tile_info, _ = _split_list(image, base_tile=128)
         self.assertEqual(tile_info["tile_count"], 1)
-        out_l, info = cm.AdaptiveTileColorMatchList().match_list(
+        out_l, info = cm.AdaptiveTileColorMatch().match(
             tiles_l, [tile_info], ["overlap"], [1.0]
         )
         self.assertIn("没有可用的重叠区域", info)

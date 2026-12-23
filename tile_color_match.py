@@ -44,6 +44,16 @@ except ImportError:  # 独立脚本 / 单文件测试时
 
 COLOR_MATCH_METHODS = ["auto", "reference", "overlap"]
 
+# INPUT_IS_LIST 节点里 reference 只接受单张 / 单批参考图：上游若输出多元素列表
+# （如 AdaptiveTileSplitList 的 tiles），无法确定该取哪一张，直接报错并给出接法，
+# 不静默取第一个、也不把分块列表当参考帧拼接。
+_REFERENCE_LIST_HINT = (
+    "请接单张 / 单批参考图（普通 IMAGE 输出，或只含 1 个元素的列表），"
+    "直接连接原图 / Load Image 等 IMAGE 输出，不要接输出多元素列表的节点"
+    "（如 AdaptiveTileSplitList 的 tiles）；若手里只有逐块列表，"
+    "请先经 AdaptiveTileMerge 拼回整图后再接入 reference。"
+)
+
 GAIN_LIMIT = 1.6      # 允许的最大增益（范围 1/1.6 .. 1.6），防止极端色块过曝 / 过暗
 MIN_STD = 1e-4        # 低于该标准差的区域视为纯色，不计算增益
 RIDGE_WEIGHT = 1e-3   # 数值稳定性用的极小岭正则（避免孤立块 / 奇异矩阵）
@@ -268,8 +278,7 @@ def _color_match_core(
         raise ValueError(
             f"块数量不匹配：收到 {count} 块，但 split 时记录了 {expected} 块"
             f"（原 batch {batch_size} × 位置数 {len(coords)}）。"
-            "请确认输入来自同一次 split，且模型链没有改变 batch 大小；"
-            "List 链路请使用 AdaptiveTileColorMatchList。"
+            "请确认输入来自同一次 split，且模型链没有改变 batch 大小或块数。"
         )
 
     geometry = _geometry.resolve_output_geometry(meta, in_h, in_w, output_scale)
@@ -448,7 +457,19 @@ def _color_match_core(
 
 
 class AdaptiveTileColorMatch:
-    """分块颜色匹配（batch 链路）：采样之后、拼图之前逐块校正色差。"""
+    """分块颜色匹配（统一 Batch / List 入口）：采样之后、拼图之前逐块校正色差。
+
+    声明 INPUT_IS_LIST = True、OUTPUT_IS_LIST = (True, False)，与统一 Merge 一样
+    同时接收 Batch 与 List 两种 tiles 形态：
+      - Batch 链路（AdaptiveTileSplit 输出）：tiles 为 [batch_tensor]，整批计算，
+        输出 [校正后整批张量]（下游普通节点仍只执行一次）；
+      - List 链路（AdaptiveTileSplitList 输出）：tiles 为 [tile1, tile2, ...]，
+        按块视图处理（不 cat 整批），返回逐块 list 供 AdaptiveTileMerge 拼接。
+    tile_info / method / strength / reference / output_scale / resample_method 等
+    单值输入与 AdaptiveTileMerge 共用严格解包（单元素 list 解包、空 list 用默认值、
+    多元素报错），tiles 保留完整容器再按形态分派。直接 Python 调用时裸张量进 →
+    张量出（保持旧 Batch 调用语义），list 进 → list 出。
+    """
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -491,63 +512,58 @@ class AdaptiveTileColorMatch:
     RETURN_NAMES = ("tiles", "info")
     FUNCTION = "match"
     CATEGORY = "Adaptive Tile"
+    INPUT_IS_LIST = True
+    OUTPUT_IS_LIST = (True, False)
     DESCRIPTION = (
         "在拼图前逐块校正模型链带来的色差（参考图对齐 / 重叠区自洽），"
-        "输出结构与尺寸同输入，直接接 AdaptiveTileMerge。"
+        "同时支持 Batch 与逐块 List 输入，输出结构与尺寸同输入，"
+        "直接接 AdaptiveTileMerge。"
     )
-    SEARCH_ALIASES = ["color match", "tile color", "颜色匹配", "分块色差", "接缝色差"]
+    SEARCH_ALIASES = [
+        "color match", "color match list", "tile color",
+        "颜色匹配", "颜色匹配-逐块", "分块色差", "接缝色差",
+    ]
 
     def match(
         self, tiles, tile_info, method="auto", strength=1.0, reference=None,
         output_scale="split", resample_method="lanczos",
     ):
-        return _color_match_core(
-            tiles, tile_info, method, strength, reference, as_list=False,
-            output_scale=output_scale, resample_method=resample_method,
-        )
-
-
-class AdaptiveTileColorMatchList:
-    """分块颜色匹配（List / 逐块省显存链路），与 unified 的 AdaptiveTileMerge 配套。
-
-    声明 INPUT_IS_LIST / OUTPUT_IS_LIST：一次拿到整批块用于统计，
-    返回逐块 list；tile_info / method / strength / reference / output_scale /
-    resample_method 等单值输入与 AdaptiveTileMerge 共用严格解包（单元素
-    list 解包、空 list 用默认值、多元素报错），tiles 保留完整 list 不解包。
-    """
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        base = AdaptiveTileColorMatch.INPUT_TYPES()
-        return base
-
-    RETURN_TYPES = ("IMAGE", "STRING")
-    RETURN_NAMES = ("tiles", "info")
-    FUNCTION = "match_list"
-    CATEGORY = "Adaptive Tile"
-    INPUT_IS_LIST = True
-    OUTPUT_IS_LIST = (True, False)
-    DESCRIPTION = (
-        "分块颜色匹配的 List 版本，与 AdaptiveTileColorMatch 参数相同，"
-        "输出逐块 list 供 AdaptiveTileMerge 拼接。"
-    )
-    SEARCH_ALIASES = ["color match list", "颜色匹配-逐块", "分块色差"]
-
-    def match_list(
-        self, tiles, tile_info, method="auto", strength=1.0, reference=None,
-        output_scale="split", resample_method="lanczos",
-    ):
         # 单值参数统一严格解包（与 AdaptiveTileMerge 共用 node_utils）；
-        # tiles 保留完整 list，由 _image_frames 区分 batch 帧与逐块 list。
+        # tiles 保留完整容器，再由下方分派到 Batch / List 两条计算路径。
         tile_info = _unwrap_single_input(tile_info, "tile_info")
         method = _unwrap_single_input(method, "method", "auto")
         strength = _unwrap_single_input(strength, "strength", 1.0)
-        reference = _unwrap_single_input(reference, "reference", None)
+        reference = _unwrap_single_input(
+            reference, "reference", None, hint=_REFERENCE_LIST_HINT
+        )
         output_scale = _unwrap_single_input(output_scale, "output_scale", "split")
         resample_method = _unwrap_single_input(
             resample_method, "resample_method", "lanczos"
         )
-        return _color_match_core(
+
+        # 直接 Python 调用：裸张量进 → 张量出（保持旧 AdaptiveTileColorMatch 语义）。
+        if isinstance(tiles, torch.Tensor):
+            return _color_match_core(
+                tiles, tile_info, method, strength, reference, as_list=False,
+                output_scale=output_scale, resample_method=resample_method,
+            )
+
+        # ComfyUI 输入：Batch 上游为 [batch_tensor]，List 上游为 [tile1, tile2, ...]。
+        # 单块 List（[tensor]）与 Batch 不可区分，两者数值结果一致，统一按 Batch 处理。
+        is_batch = (
+            isinstance(tiles, (list, tuple))
+            and len(tiles) == 1
+            and isinstance(tiles[0], torch.Tensor)
+        )
+        if is_batch:
+            out, info = _color_match_core(
+                tiles[0], tile_info, method, strength, reference, as_list=False,
+                output_scale=output_scale, resample_method=resample_method,
+            )
+            return [out], info
+
+        out, info = _color_match_core(
             tiles, tile_info, method, strength, reference, as_list=True,
             output_scale=output_scale, resample_method=resample_method,
         )
+        return out, info

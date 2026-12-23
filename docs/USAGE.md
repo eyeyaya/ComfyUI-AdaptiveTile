@@ -1,6 +1,6 @@
 # Adaptive Tile 使用说明与交互细节
 
-本文档补充 [README](../README.md) 里没有展开的操作细节，重点说明**图像对比查看器的手势 / 快捷键与列表支持**、**两种颜色匹配节点的适用场景与参数含义**、**2.0 迁移指南、2.1 升级与 2.2 对比节点列表支持、2.2.1 界面优化**，以及常见问题的排查方式。适用于插件 2.2.1（各版本变更见 [README 更新日志](../README.md#更新日志)，接口与工作流迁移见 [§6](#6-20-迁移指南)）。
+本文档补充 [README](../README.md) 里没有展开的操作细节，重点说明**图像对比查看器的手势 / 快捷键与列表支持**、**两种颜色匹配节点的适用场景与参数含义**、**2.0 迁移指南、2.1 升级、2.2 对比节点列表支持、2.2.1 界面优化与 2.3 颜色匹配统一入口**，以及常见问题的排查方式。适用于插件 2.3.0（各版本变更见 [README 更新日志](../README.md#更新日志)，接口与工作流迁移见 [§6](#6-20-迁移指南)）。
 
 ## 目录
 
@@ -9,7 +9,7 @@
 - [3. 图像颜色匹配（AdaptiveTileImageColorMatch）](#3-图像颜色匹配adaptivetileimagecolormatch)
 - [4. 示例工作流说明](#4-示例工作流说明)
 - [5. 常见问题（FAQ）](#5-常见问题faq)
-- [6. 迁移指南：2.0 迁移、2.1 升级与 2.2 对比节点列表支持](#6-20-迁移指南)
+- [6. 迁移指南：2.0 迁移、2.1 升级、2.2 对比节点列表与 2.3 颜色匹配统一](#6-20-迁移指南)
 
 ## 1. 图像对比查看（AdaptiveTileCompare）交互说明
 
@@ -123,6 +123,8 @@
 
 用于**分块采样 + 拼图链路**：每块被模型独立处理后可能出现亮度、偏色、对比度不一致，即使有 sine 羽化也会在接缝处留下色带。颜色匹配必须放在**采样之后、拼图之前**，拼完后再调只能改整体色调，无法消除接缝。
 
+> 2.3.0 起统一为单节点：`AdaptiveTileColorMatch` 同时接收 Batch 与逐块 List 输入（`INPUT_IS_LIST = True`、`OUTPUT_IS_LIST = (True, False)`），原来单独的 `AdaptiveTileColorMatchList` 已删除。Batch / List 两种链路都用同一个节点，参数完全相同，无需按链路选节点。
+
 ```text
 AdaptiveTileSplit ─ tiles ─→ 模型链 ─→ AdaptiveTileColorMatch ─ tiles ─→ AdaptiveTileMerge
         ├─ tile_info ──────────────────────────→ tile_info ────────────────↗
@@ -143,10 +145,10 @@ AdaptiveTileSplit ─ tiles ─→ 模型链 ─→ AdaptiveTileColorMatch ─ t
 
 - `method`：`auto` / `reference` / `overlap`，默认 `auto`；传入其他值会直接报错（不再静默回退）。
 - `strength`：0–1，默认 1.0；线性混合校正量。超出 `[0,1]` 或不是数字会报错。觉得校正过头（画面变灰、反差被抹平）可以降到 0.3–0.7 再看效果。
-- `reference`（可选）：参考图，可直接接 `Load Image` 原图（Split 2.0 不再提供 `scaled_image`）；单帧参考图自动广播到整个 batch，batch 不一致时按序号循环取帧并在 `info` 提示。
+- `reference`（可选）：参考图，可直接接 `Load Image` 原图（Split 2.0 不再提供 `scaled_image`）；单帧参考图自动广播到整个 batch，batch 不一致时按序号循环取帧并在 `info` 提示。统一节点声明 `INPUT_IS_LIST = True`，`reference` 只接受单张 / 单批参考图（普通 IMAGE 输出，或只含 1 个元素的列表）；若接入多元素列表（如 `AdaptiveTileSplitList` 的 `tiles`）会直接报错并在报错信息中给出接法提示，不会静默取第一张。
 - `output_scale`：`split`（默认）/ `auto`。颜色匹配与 Merge 共用同一几何入口（`tile_geometry.resolve_output_geometry`）：`split` 按原图分辨率裁切参考图；`auto` 根据输入块尺寸与原始块尺寸求统一标量倍率，把参考图缩放到映射后的画布尺寸并按映射后的 Region 裁切，保留放大模型放大后的块尺寸。颜色匹配始终「输出尺寸 = 输入块尺寸」，不做缩放归位，归位交给拼图节点。
 - `resample_method`：`nearest-exact` / `bilinear` / `area` / `bicubic` / `lanczos`，默认 `lanczos`；用于参考图缩放与 Region target 尺寸适配（target 与输入块尺寸不一致时）的插值方法。
-- 输出：`tiles`（与输入同数量、同尺寸，直接接 `AdaptiveTileMerge`）与 `info` 摘要。
+- 输出：`tiles`（与输入同数量、同尺寸，直接接 `AdaptiveTileMerge`）与 `info` 摘要。Batch 上游（`[batch_tensor]`）按整批计算并返回 `[整批张量]`（下游普通节点仍只执行 1 次），List 上游（`[tile1, tile2, ...]`）按块视图计算并返回逐块 list（不 `cat` 整批）；`info` 始终是单个字符串。
 - 几何一致性：`output_scale=auto` 时颜色匹配与 Merge 使用同一套统一倍率、坐标映射（half-up）与 Region；只要两边 `output_scale` 一致，裁切参考图所用的坐标就与最终拼接坐标一致。
 
 ### 2.3 保护机制与 `info` 提示
@@ -162,7 +164,7 @@ AdaptiveTileSplit ─ tiles ─→ 模型链 ─→ AdaptiveTileColorMatch ─ t
 
 - 块数、顺序、尺寸保持不变；模型链改变了块分辨率也能按块实际尺寸输出（输出块尺寸恒等于输入块尺寸）。
 - `tile_info` 必须来自产生这批 `tiles` 的同一次 split，且中间不能改变 batch 数量，否则报错。2.0 的 `tile_info` 为 v2 纯几何白名单：拼图与颜色匹配共用两层校验（结构字段 / 类型 / 范围 / 坐标唯一 / 行优先 / 网格完整，以及逐行逐列从 0 到 source 无空洞的覆盖扫描）；v1 元数据会被直接拒绝并提示重新运行 Split。
-- 显存紧张请用配套的 `AdaptiveTileColorMatchList`，拼图统一接 `AdaptiveTileMerge`（同一个节点同时接收 Batch 与 List 输入，参数与 batch 版完全一致）。List 降低的是**推理阶段**的峰值显存（下游逐块执行）；颜色匹配 / 拼图阶段仍需整批块与整图画布。List 输入按块视图处理：颜色匹配只给实际校正过的块分配新张量、跳过的块复用原视图，拼图逐块累加进画布，不再先把整批块 `cat` 成一个大张量。
+- 显存紧张请走 List 链路：`AdaptiveTileSplitList → … → AdaptiveTileColorMatch`（统一节点自动接收逐块 list，参数不变），拼图统一接 `AdaptiveTileMerge`（同一个节点同时接收 Batch 与 List 输入）。List 降低的是**推理阶段**的峰值显存（下游逐块执行）；颜色匹配 / 拼图阶段仍需整批块与整图画布。List 输入按块视图处理：颜色匹配只给实际校正过的块分配新张量、跳过的块复用原视图，拼图逐块累加进画布，不再先把整批块 `cat` 成一个大张量。
 - 想让接缝几乎不可见，优先顺序：`overlap_div` 调小（6 或 4）+ `blend_mode=sine` + 接入 `reference` + 必要时再用颜色匹配。
 - 配合放大模型时，`output_scale` 必须与 Merge 保持一致（都设为 `auto`），并确保外部适配器已把模型输出几何恢复为「原始块尺寸 × 统一倍率」（详见 [§6.4](#64-配合放大模型的分块链路)）。
 
@@ -233,11 +235,14 @@ A：检查 `info` 是否提示「没有可用的重叠区域（overlap=0 或单�
 **Q：颜色匹配后画面反而变灰 / 色彩变淡？**
 A：降低 `strength`（如 0.3–0.6）；或对分块链路确认 `reference` 接的是正确的原图（`Load Image` 输出 / Split 输入端分支），而不是已经被模型改色的结果。
 
+**Q：报错 `reference 只接受单个输入值，但收到 N 个元素`？**
+A：`reference` 表示**一张（或一批）参考图**。列表链路（`INPUT_IS_LIST` 节点）会把所有输入包成列表：接普通 IMAGE 输出（`Load Image` 原图、上游整图、Split 输入端分支）时收到的是单元素列表 `[tensor]`，正常解包；若接到输出多元素列表的节点（例如 `AdaptiveTileSplitList` 的 `tiles`，或透传列表的 Compare 输出），无法判断该取哪一张，就会报这个错，并在报错信息末尾附带接法提示。处理方式：把 `reference` 改接原图 / `Load Image` 等 IMAGE 输出；如果手里只有逐块列表，先经 `AdaptiveTileMerge`（带对应 `tile_info`）拼回整图，再接到 `reference`。不建议用"取第一块"或"把分块拼成 batch"的方式凑参考图，结果没有意义。
+
 **Q：单图颜色匹配用 `histogram` 很慢，或结果颜色有点怪？**
 A：`histogram` 需对每个通道排序，耗时高于 `mean_std`，且逐通道独立映射可能改变色相；一般建议先用 `mean_std`。必须用直方图时从较低 `strength` 试起，或先把参考图调整到与源图相近的场景光照。
 
 **Q：图像颜色匹配和分块颜色匹配可以互相替代吗？**
-A：不能。分块链路的接缝色差必须在拼图前逐块校正，用 `AdaptiveTileColorMatch` / `AdaptiveTileColorMatchList`；普通单图整体调色用 `AdaptiveTileImageColorMatch`。两者都不改变图像分辨率。
+A：不能。分块链路的接缝色差必须在拼图前逐块校正，用统一的 `AdaptiveTileColorMatch`（Batch 与 List 链路共用）；普通单图整体调色用 `AdaptiveTileImageColorMatch`。两者都不改变图像分辨率。
 
 **Q：报错 `tile_info` 缺少字段 / 字段不合法 / 版本不支持？**
 A：确认 `tile_info` 接的是产生这批 `tiles` 的同一次 split 输出，没有经过会改写它的中间节点。报错信息会指出具体字段名。2.0 的 `tile_info` 为 **v2 纯几何白名单**（字段见 [§6.2](#62-tile_info-v2)），拼图与颜色匹配共用两层校验：结构校验（字段 / 类型 / 范围、坐标唯一、行优先、网格完整 `tile_count == actual_cols × actual_rows == len(coords)`）与覆盖校验（逐行逐列扫描，要求从 0 到 `source` 无空洞）。如果提示版本高于当前插件支持的版本，请升级插件；如果拿到的是 v1 旧元数据（`version=1` 或没有 `version`），2.0 会直接拒绝并提示重新运行 Split，重新切一次即可。
@@ -246,7 +251,7 @@ A：确认 `tile_info` 接的是产生这批 `tiles` 的同一次 split 输出�
 A：插件只接受 ComfyUI 常规的 `[B,H,W,C]` 浮点图像张量（FP32 / FP16 / BF16 均可）。请检查中间是否接了输出整型张量（如 uint8）的自定义节点，或 List 链路中混入了不同尺寸 / dtype 的块。
 
 **Q：List（逐块省显存）链路是不是全程只占单块显存？**
-A：不是。它的收益主要在模型推理阶段：VAE Encode / Sampler / VAE Decode 会被 ComfyUI 逐块执行，峰值显存只取决于单块。Split 输出的分块列表、ColorMatch 的统计与 Merge 的整图画布仍占内存；不过 List 版的 ColorMatch / 统一 Merge（接收逐块 list 时）已改为按块视图处理、逐块累加（FP32），不再 `cat` 或 `clone` 整批块，比 Batch 链路少一份整容量的峰值副本。
+A：不是。它的收益主要在模型推理阶段：VAE Encode / Sampler / VAE Decode 会被 ComfyUI 逐块执行，峰值显存只取决于单块。Split 输出的分块列表、ColorMatch 的统计与 Merge 的整图画布仍占内存；不过统一 ColorMatch / 统一 Merge（接收逐块 list 时）已改为按块视图处理、逐块累加（FP32），不再 `cat` 或 `clone` 整批块，比 Batch 链路少一份整容量的峰值副本。
 
 **Q：分块接放大模型（Kandinsky ImageSR2 / VOSR2 等）后，输出分辨率反而没放大？**
 A：最可能的原因是合并节点仍使用默认的 `output_scale=split`：它会把每块缩放回原始块尺寸并输出原图分辨率。2.0 把「模型输入尺寸适配」交给外部适配器，处理步骤：
@@ -265,6 +270,9 @@ A：`OUTPUT_IS_LIST = (True, True)` 时输出必须是可迭代的列表容器�
 
 **Q：升级 2.1 后旧工作流里的 `AdaptiveTileMergeList` 不见了 / 节点报缺失？**
 A：2.1.0 把 Merge 收敛为单节点 `AdaptiveTileMerge`（声明 `INPUT_IS_LIST = True`，同时接收 Batch 与 List 输入，输出始终是单张图），并删除了 `AdaptiveTileMergeList`，不提供旧节点别名或迁移脚本。把旧工作流里的 `AdaptiveTileMergeList` 节点替换成 `AdaptiveTileMerge`，按相同端口重连 `tiles` / `tile_info` / 参数即可，数值结果不变。
+
+**Q：升级 2.3 后旧工作流里的 `AdaptiveTileColorMatchList` 不见了 / 节点报缺失？**
+A：2.3.0 把分块颜色匹配收敛为单节点 `AdaptiveTileColorMatch`（声明 `INPUT_IS_LIST = True`、`OUTPUT_IS_LIST = (True, False)`，同时接收 Batch 与逐块 List，参数不变），并删除了 `AdaptiveTileColorMatchList`，不提供旧节点别名。把旧工作流里的 `AdaptiveTileColorMatchList` 替换成 `AdaptiveTileColorMatch`，按相同端口重连 `tiles` / `tile_info` / `reference` 与参数即可：Batch 链路输出仍以 `[整批张量]` 传给下游普通节点（只执行 1 次），List 链路仍输出逐块 list 交给统一 `AdaptiveTileMerge`，数值结果不变。
 
 **Q：`info` 提示「重叠区域较窄」或「映射后实际重叠不足 2px」？**
 A：Split 的名义 `overlap` 为 1–3px 时提示重叠区域较窄，正弦羽化可用过渡宽度很小；Merge 会在映射后按 `tile_info` 网格邻接统计实际重叠，首尾相接时提示「映射后无实际重叠，接缝羽化未生效」，仅剩 1px 时提示「映射后实际重叠不足 2px，接缝羽化已退化为均值融合」。需要平滑过渡时增大 `base_overlap`，或减小 `overlap_div_x` / `overlap_div_y` 增加重叠（也可检查 `output_scale` 是否把重叠取整掉了）。
@@ -290,11 +298,11 @@ A：`output_scale=auto` 要求所有输入块尺寸一致，且横纵放大比�
 | `AdaptiveTileSplit` | `image` + 5 个几何参数 | `tiles`、`tile_info`、`info`（3 槽） | 纯切片，不再对齐 / 缩放；删除 `align`、`min_tile_size`、`target_tile`、`target_megapixels`、`upscale_method` 与 `scaled_image` 输出；输出 `tile_info` v2 |
 | `AdaptiveTileSplitList` | 同 Split | 同 Split，`tiles` 为 Image List | 同上；`tile_info` / `info` 仍为单值输出，`OUTPUT_IS_LIST = (True, False, False)` |
 | `AdaptiveTileMerge` | `tiles`、`tile_info`、`blend_mode`、`feather_strength`、`output_scale`、`resample_method` | `image`、`info` | 新增 `resample_method`（末尾，默认 `lanczos`）；按 Region 独立缩放与 Mask；统一几何；2.1 起 `INPUT_IS_LIST = True`，同时接收 Batch / List 输入，输出单张 `image` |
-| `AdaptiveTileColorMatch` | `tiles`、`tile_info`、`method`、`strength`、`output_scale`、`resample_method`（`reference` 可选） | `tiles`、`info` | 新增 `resample_method`；与 Merge 共用几何入口；输出块尺寸恒等于输入块尺寸 |
-| `AdaptiveTileColorMatchList` | 同 ColorMatch | 同 ColorMatch | 同上，List 版本；2.1 起单值输入与统一 Merge 共用严格解包 |
+| `AdaptiveTileColorMatch` | `tiles`、`tile_info`、`method`、`strength`、`output_scale`、`resample_method`（`reference` 可选） | `tiles`、`info` | 新增 `resample_method`；与 Merge 共用几何入口；输出块尺寸恒等于输入块尺寸；2.3 起统一入口（`INPUT_IS_LIST = True`、`OUTPUT_IS_LIST = (True, False)`），同时接收 Batch / List |
+| `AdaptiveTileColorMatchList` | — | — | 2.3.0 起已删除，合并进统一的 `AdaptiveTileColorMatch`（详见 [§6.9](#69-23-升级说明)） |
 | `AdaptiveTileImageColorMatch` / `AdaptiveTileCompare` | 无变化 | 无变化 | 不依赖 `tile_info` / 分块几何，2.0 无需迁移 |
 
-控件位置兼容性：删除的控件都在尾部，保留的旧控件位置不变（Split 前 5 项、Params 前 7 项）；`resample_method` 追加在 Merge / ColorMatch 参数末尾（默认 `lanczos`）。2.1.0 未改动任何控件，仅删除 `AdaptiveTileMergeList`（节点数 9 → 8）并把 `AdaptiveTileMerge` 统一为 Batch / List 共用入口，详见 [§6.6](#66-21-升级说明)。
+控件位置兼容性：删除的控件都在尾部，保留的旧控件位置不变（Split 前 5 项、Params 前 7 项）；`resample_method` 追加在 Merge / ColorMatch 参数末尾（默认 `lanczos`）。2.1.0 未改动任何控件，仅删除 `AdaptiveTileMergeList`（节点数 9 → 8）并把 `AdaptiveTileMerge` 统一为 Batch / List 共用入口，详见 [§6.6](#66-21-升级说明)。2.3.0 未改动任何控件，删除 `AdaptiveTileColorMatchList`（节点数 8 → 7）并把 `AdaptiveTileColorMatch` 统一为 Batch / List 共用入口，详见 [§6.9](#69-23-升级说明)。
 
 ### 6.2 `tile_info` v2
 
@@ -388,7 +396,7 @@ LoadImage
 1. **Merge 统一入口**：删除 `AdaptiveTileMergeList`；`AdaptiveTileMerge` 声明 `INPUT_IS_LIST = True`，同时接收 Batch（`[batch_tensor]`）与 List（`[tile1, tile2, ...]`）输入，数值等价，输出始终是单个 `IMAGE`（非 list）。
    - 旧工作流把 `AdaptiveTileMergeList` 节点直接替换成 `AdaptiveTileMerge` 并重连相同端口即可；不提供旧节点别名或迁移脚本。
    - 示例 `03_tiling_img2img_lowvram.json` 已改为 `AdaptiveTileSplitList → … → AdaptiveTileMerge`。
-2. **单值输入严格解包**（`node_utils.unwrap_single_input`）：统一 Merge 与 `AdaptiveTileColorMatchList` 的 `tile_info`、`blend_mode`、`feather_strength`、`output_scale`、`resample_method`（以及 ColorMatchList 的 `method`、`strength`、`reference`）。
+2. **单值输入严格解包**（`node_utils.unwrap_single_input`）：统一 Merge 与 `AdaptiveTileColorMatchList` 的 `tile_info`、`blend_mode`、`feather_strength`、`output_scale`、`resample_method`（以及 ColorMatchList 的 `method`、`strength`、`reference`；2.3 起统一到 `AdaptiveTileColorMatch`）。
    - `[v]` → `v`；`[]` → 默认值（`tile_info` 空 list 报错，`reference` 空 list 视为未接入）；多元素 list 直接报错，不再静默取第一个；非 list 原值透传；
    - `tiles` 保留完整 list，由输入解释逻辑区分 Batch 张量与逐块 list；
    - UI 工作流由 ComfyUI 正常包装为单元素 list，无需改动；只有直接 Python 调用传入多元素 list 时会由「取第一个」变为报错。
@@ -416,3 +424,16 @@ LoadImage
 2. **角标统一**：双图模式（滑动 / 左右 / 上下）统一使用带下载图标的紧凑毛玻璃胶囊角标，左右模式 B 角标位于右上；滑动模式被遮挡侧角标渐隐下限为 65%。
 3. **布局整理**：移除独立下载按钮行与角落下载按钮，下载入口并入角标；翻页器联动 / 独立两态样式统一；左右 / 上下模式移除整块浅色底板，改用 1px 分割线。
 4. **兼容性**：旧工作流属性缺少 `linked` 时默认按联动处理；其余状态恢复逻辑不变。
+
+### 6.9 2.3 升级说明
+
+2.3.0 把分块颜色匹配的两个节点合并为一个 `AdaptiveTileColorMatch`，不改颜色匹配算法、几何与输出数值；节点总数 8 → 7。
+
+1. **删除 `AdaptiveTileColorMatchList`**：旧工作流中的该节点会显示为缺失，替换为统一的 `AdaptiveTileColorMatch` 并按相同端口重连即可（不提供旧节点别名或迁移脚本）；控件未变。
+2. **统一入口**：`AdaptiveTileColorMatch` 声明 `INPUT_IS_LIST = True`、`OUTPUT_IS_LIST = (True, False)`，与统一 `AdaptiveTileMerge` 保持一致：
+   - Batch 链路（`AdaptiveTileSplit` 输出 `[batch_tensor]`）：按整批计算并返回 `[校正后整批张量]`；下游普通节点（Save Image / Preview Image / ImageInvert 等）仍只执行 1 次，接 `AdaptiveTileMerge` 结果不变。
+   - List 链路（`AdaptiveTileSplitList` 输出 `[tile1, tile2, ...]`）：按块视图计算（不 `cat` 整批），返回逐块 list 供 `AdaptiveTileMerge` 拼接，保留低峰值显存路径。
+   - 单块 List（`[tensor]`）与 Batch 不可区分，两者数值结果一致，统一按 Batch 处理。
+3. **直接 Python 调用**：裸张量进 → 张量出（保持旧 Batch 调用语义），list 进 → list 出；传入 `[batch_tensor]` 时返回 `[out]`（此前返回张量）。
+4. **严格解包与 `reference` 提示**：`tile_info`、`method`、`strength`、`reference`、`output_scale`、`resample_method` 继续用 `node_utils.unwrap_single_input()` 严格解包（`reference` 多元素 List 的报错末尾附带接法提示：接普通 IMAGE 输出，或先经 `AdaptiveTileMerge` 拼回整图）；`node_utils.unwrap_single_input()` 新增可选 `hint` 参数，仅多元素报错时追加提示。
+5. **兼容性**：`AdaptiveTileSplit` / `SplitList` / `Merge` / `Compare` / 图像颜色匹配节点的接口、控件与输出容器不变；示例工作流 `05_tile_color_match.json` 原本使用的就是 `AdaptiveTileColorMatch`，无需改动。

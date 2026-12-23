@@ -9,11 +9,11 @@ ComfyUI 的 List 机制（execution.py 的 map_node_over_list / merge_result_dat
 
 本文件用一个忠实的轻量执行器模拟上述规则，导入插件真实的 __init__.py
 注册表并跑通 batch / list 两条工作流，覆盖：
-  - 8 个节点注册、显示名、FUNCTION / RETURN_TYPES / List 声明一致性
+  - 7 个节点注册、显示名、FUNCTION / RETURN_TYPES / List 声明一致性
   - Batch / List 完整工作流（含模拟采样节点）：List 链路逐块调用采样器，
     输出与 Batch 链路逐像素一致
   - SplitList 的标量输出（tile_info / info）被包装/解包后仍只向下游提供
-    单个值；ColorMatchList 的 reference 来自 Split 输入端分支的原图
+    单个值；统一 ColorMatch 的 reference 来自 Split 输入端分支的原图
   - 示例工作流引用的节点、端口名、控件数量与注册信息一致
 
 运行：python tests/test_comfy_integration.py
@@ -235,7 +235,7 @@ class TestComfyIntegration(unittest.TestCase):
         )
         if reference:
             match_inputs["reference"] = loaded[0]
-        matched = _run(mappings["AdaptiveTileColorMatchList"], **match_inputs)
+        matched = _run(mappings["AdaptiveTileColorMatch"], **match_inputs)
         merged = _run(
             mappings["AdaptiveTileMerge"],
             tiles=matched[0],
@@ -249,7 +249,7 @@ class TestComfyIntegration(unittest.TestCase):
 
     def test_package_registration_contract(self):
         mappings = pkg.NODE_CLASS_MAPPINGS
-        self.assertEqual(len(mappings), 8)
+        self.assertEqual(len(mappings), 7)
         self.assertEqual(set(mappings), set(pkg.NODE_DISPLAY_NAME_MAPPINGS))
         self.assertEqual(pkg.WEB_DIRECTORY, "./web")
         for name, node_cls in mappings.items():
@@ -267,8 +267,10 @@ class TestComfyIntegration(unittest.TestCase):
                     )
 
         self.assertEqual(mappings["AdaptiveTileSplitList"].OUTPUT_IS_LIST, (True, False, False))
-        self.assertEqual(mappings["AdaptiveTileColorMatchList"].OUTPUT_IS_LIST, (True, False))
-        self.assertTrue(mappings["AdaptiveTileColorMatchList"].INPUT_IS_LIST)
+        self.assertEqual(mappings["AdaptiveTileColorMatch"].OUTPUT_IS_LIST, (True, False))
+        self.assertTrue(mappings["AdaptiveTileColorMatch"].INPUT_IS_LIST)
+        self.assertNotIn("AdaptiveTileColorMatchList", mappings)
+        self.assertNotIn("AdaptiveTileColorMatchList", pkg.NODE_DISPLAY_NAME_MAPPINGS)
         self.assertNotIn("AdaptiveTileMergeList", mappings)
         self.assertNotIn("AdaptiveTileMergeList", pkg.NODE_DISPLAY_NAME_MAPPINGS)
         self.assertFalse(getattr(mappings["AdaptiveTileSplit"], "INPUT_IS_LIST", False))
@@ -357,7 +359,7 @@ class TestComfyIntegration(unittest.TestCase):
         results = {}
         for list_mode, split_name, match_name, merge_name in (
             (False, "AdaptiveTileSplit", "AdaptiveTileColorMatch", "AdaptiveTileMerge"),
-            (True, "AdaptiveTileSplitList", "AdaptiveTileColorMatchList", "AdaptiveTileMerge"),
+            (True, "AdaptiveTileSplitList", "AdaptiveTileColorMatch", "AdaptiveTileMerge"),
         ):
             loaded = _run(_FakeLoader, image=image)
             split = _run(mappings[split_name], image=loaded[0], **TILE_PARAMS)
@@ -396,7 +398,7 @@ class TestComfyIntegration(unittest.TestCase):
                 outputs = {}
                 for list_mode, split_name, match_name, merge_name in (
                     (False, "AdaptiveTileSplit", "AdaptiveTileColorMatch", "AdaptiveTileMerge"),
-                    (True, "AdaptiveTileSplitList", "AdaptiveTileColorMatchList", "AdaptiveTileMerge"),
+                    (True, "AdaptiveTileSplitList", "AdaptiveTileColorMatch", "AdaptiveTileMerge"),
                 ):
                     loaded = _run(_FakeLoader, image=image)
                     split = _run(mappings[split_name], image=loaded[0], **TILE_PARAMS)
@@ -525,7 +527,6 @@ class TestComfyIntegration(unittest.TestCase):
         for name, function_name in (
             ("AdaptiveTileMerge", "merge"),
             ("AdaptiveTileColorMatch", "match"),
-            ("AdaptiveTileColorMatchList", "match_list"),
         ):
             signature = inspect.signature(getattr(mappings[name], function_name))
             self.assertEqual(

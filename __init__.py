@@ -5,7 +5,7 @@ from .adaptive_tile import (
     AdaptiveTileMerge,
 )
 from .compare_viewer import AdaptiveTileCompare
-from .tile_color_match import AdaptiveTileColorMatch, AdaptiveTileColorMatchList
+from .tile_color_match import AdaptiveTileColorMatch
 from .image_color_match import AdaptiveTileImageColorMatch
 
 WEB_DIRECTORY = "./web"
@@ -17,7 +17,6 @@ NODE_CLASS_MAPPINGS = {
     "AdaptiveTileMerge": AdaptiveTileMerge,
     "AdaptiveTileCompare": AdaptiveTileCompare,
     "AdaptiveTileColorMatch": AdaptiveTileColorMatch,
-    "AdaptiveTileColorMatchList": AdaptiveTileColorMatchList,
     "AdaptiveTileImageColorMatch": AdaptiveTileImageColorMatch,
 }
 
@@ -28,7 +27,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "AdaptiveTileMerge": "自适应分块拼图 (Auto Tile Merge)",
     "AdaptiveTileCompare": "图像对比查看 (Image Compare)",
     "AdaptiveTileColorMatch": "分块颜色匹配 (Auto Tile Color Match)",
-    "AdaptiveTileColorMatchList": "分块颜色匹配-逐块版 (Auto Tile Color Match / List)",
     "AdaptiveTileImageColorMatch": "图像颜色匹配 (Image Color Match)",
 }
 

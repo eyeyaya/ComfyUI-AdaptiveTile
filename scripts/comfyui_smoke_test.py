@@ -4,9 +4,10 @@
     python scripts/comfyui_smoke_test.py --url http://127.0.0.1:8188
 
 脚本会自动生成一张合成测试图并通过 /upload/image 上传，然后验证：
-  1. 插件 8 个节点都出现在 /object_info，且 2.1 节点接口（输入控件、输出槽位、
+  1. 插件 7 个节点都出现在 /object_info，且节点接口（输入控件、输出槽位、
      Params 弃用占位、resample_method、统一 Merge 的 INPUT_IS_LIST、
-     Compare 的列表输入/输出声明）与代码定义一致；
+     统一 ColorMatch 的列表输入/输出声明、Compare 的列表输入/输出声明）与代码定义一致；
+     已合并移除的 AdaptiveTileMergeList、AdaptiveTileColorMatchList 不再注册；
   2. AdaptiveTileMerge 同时接收 Batch 与 List 链路输入，结果逐像素一致，
      AdaptiveTileMergeList 已不再注册；
   3. 无参考图的 overlap 模式在两条链路上同样一致；
@@ -48,7 +49,6 @@ NODE_NAMES = [
     "AdaptiveTileMerge",
     "AdaptiveTileCompare",
     "AdaptiveTileColorMatch",
-    "AdaptiveTileColorMatchList",
     "AdaptiveTileImageColorMatch",
 ]
 
@@ -151,7 +151,7 @@ def _node_output_image(base_url, result, node_id):
 
 def _build_chain(image_name, list_mode, method, reference, params, prefix):
     split_type = "AdaptiveTileSplitList" if list_mode else "AdaptiveTileSplit"
-    match_type = "AdaptiveTileColorMatchList" if list_mode else "AdaptiveTileColorMatch"
+    match_type = "AdaptiveTileColorMatch"
     merge_type = "AdaptiveTileMerge"
     match_inputs = {
         "tiles": ["2", 0],
@@ -199,7 +199,7 @@ def _run_pair(base_url, image_name, stamp, params, method, use_reference):
 def _build_compare_chain(image_name, list_mode, params, prefix):
     """Split → ColorMatch(auto + 参考图) → Compare(透传) → Merge → SaveImage。"""
     split_type = "AdaptiveTileSplitList" if list_mode else "AdaptiveTileSplit"
-    match_type = "AdaptiveTileColorMatchList" if list_mode else "AdaptiveTileColorMatch"
+    match_type = "AdaptiveTileColorMatch"
     return {
         "1": {"class_type": "LoadImage", "inputs": {"image": image_name}},
         "2": {"class_type": split_type, "inputs": {"image": ["1", 0], **params}},
@@ -237,7 +237,7 @@ def _compare_payload(result, node_id):
 def _build_upscale_chain(image_name, list_mode, params, prefix):
     """Split → ImageScaleBy(2x) → ColorMatch(auto) → Merge(auto)。"""
     split_type = "AdaptiveTileSplitList" if list_mode else "AdaptiveTileSplit"
-    match_type = "AdaptiveTileColorMatchList" if list_mode else "AdaptiveTileColorMatch"
+    match_type = "AdaptiveTileColorMatch"
     merge_type = "AdaptiveTileMerge"
     return {
         "1": {"class_type": "LoadImage", "inputs": {"image": image_name}},
@@ -324,7 +324,7 @@ def main():
 
         for name in (
             "AdaptiveTileMerge",
-            "AdaptiveTileColorMatch", "AdaptiveTileColorMatchList",
+            "AdaptiveTileColorMatch",
         ):
             required = infos[name]["input"]["required"]
             if "resample_method" not in required:
@@ -333,7 +333,7 @@ def main():
             if default != "lanczos":
                 raise AssertionError(f"{name} resample_method 默认值应为 lanczos：{default}")
 
-        for name in ("AdaptiveTileColorMatch", "AdaptiveTileColorMatchList"):
+        for name in ("AdaptiveTileColorMatch",):
             optional = infos[name]["input"].get("optional", {})
             tooltip = optional.get("reference", [None, {}])[1].get("tooltip", "")
             if "scaled_image" not in tooltip:
@@ -344,8 +344,13 @@ def main():
             raise AssertionError("AdaptiveTileMerge 应声明 INPUT_IS_LIST = True")
         if merge_cls.get("output_name") != ["image", "info"]:
             raise AssertionError(f"AdaptiveTileMerge 输出槽不符：{merge_cls.get('output_name')}")
-        if infos["AdaptiveTileColorMatchList"].get("is_input_list") is not True:
-            raise AssertionError("AdaptiveTileColorMatchList 应声明 INPUT_IS_LIST = True")
+        color_cls = infos["AdaptiveTileColorMatch"]
+        if color_cls.get("is_input_list") is not True:
+            raise AssertionError("AdaptiveTileColorMatch 应声明 INPUT_IS_LIST = True")
+        if color_cls.get("output_is_list") != [True, False]:
+            raise AssertionError(
+                f"AdaptiveTileColorMatch 应声明 OUTPUT_IS_LIST=(True, False)：{color_cls.get('output_is_list')}"
+            )
 
         compare_cls = infos["AdaptiveTileCompare"]
         if compare_cls.get("is_input_list") is not True:
@@ -361,17 +366,18 @@ def main():
         compare_optional = compare_cls["input"].get("optional", {})
         if set(compare_optional) != {"image_a", "image_b"}:
             raise AssertionError(f"AdaptiveTileCompare 可选输入不符：{sorted(compare_optional)}")
-        try:
-            removed = _get_json(f"{base_url}/object_info/AdaptiveTileMergeList")
-        except urllib.error.HTTPError as error:
-            if error.code != 404:
-                raise
-            removed = {}
-        if isinstance(removed, dict) and "AdaptiveTileMergeList" in removed:
-            raise AssertionError("AdaptiveTileMergeList 仍被注册")
-        return "输入/输出/弃用槽位/resample_method/统一 Merge/Compare 列表声明"
+        for removed_name in ("AdaptiveTileMergeList", "AdaptiveTileColorMatchList"):
+            try:
+                removed = _get_json(f"{base_url}/object_info/{removed_name}")
+            except urllib.error.HTTPError as error:
+                if error.code != 404:
+                    raise
+                removed = {}
+            if isinstance(removed, dict) and removed_name in removed:
+                raise AssertionError(f"{removed_name} 仍被注册")
+        return "输入/输出/弃用槽位/resample_method/统一 Merge/统一 ColorMatch/Compare 列表声明"
 
-    check("2.1 节点接口（/object_info）", check_interface)
+    check("2.3 节点接口（/object_info）", check_interface)
 
     def check_registration():
         missing = []

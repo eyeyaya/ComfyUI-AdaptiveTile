@@ -253,7 +253,7 @@ class TestTileColorMatch(unittest.TestCase):
     # ---------- 阶段 C：严格解包 / 共享校验 / 行为回归 ----------
 
     def test_list_node_strictly_unwraps_single_value_inputs(self):
-        node = cm.AdaptiveTileColorMatchList()
+        node = cm.AdaptiveTileColorMatch()
         list_tiles = [self.corrupt[i:i + 1] for i in range(self.corrupt.shape[0])]
         cases = {
             "tile_info": [self.tile_info, self.tile_info],
@@ -268,12 +268,24 @@ class TestTileColorMatch(unittest.TestCase):
                 kwargs = {"tiles": list_tiles, "tile_info": [self.tile_info]}
                 kwargs[name] = value
                 with self.assertRaisesRegex(ValueError, f"{name} 只接受单个输入值"):
-                    node.match_list(**kwargs)
+                    node.match(**kwargs)
+
+        # reference 收到多元素 List 时追加可操作的接法指引（解包行为不变）
+        with self.assertRaises(ValueError) as ctx:
+            node.match(
+                list_tiles, [self.tile_info], ["reference"], [1.0],
+                [self.base, self.base],
+            )
+        message = str(ctx.exception)
+        self.assertIn("reference 只接受单个输入值，但收到 2 个元素。", message)
+        self.assertIn("Load Image", message)
+        self.assertIn("AdaptiveTileSplitList", message)
+        self.assertIn("AdaptiveTileMerge", message)
 
         # 空 list：tile_info 必须报错，其余单值回落到默认值
         with self.assertRaisesRegex(ValueError, "tile_info 需要一个输入值"):
-            node.match_list(list_tiles, [])
-        out, info = node.match_list(
+            node.match(list_tiles, [])
+        out, info = node.match(
             list_tiles, [self.tile_info], [], [], [], [], [],
         )
         batch_out, batch_info = cm.AdaptiveTileColorMatch().match(
@@ -283,7 +295,7 @@ class TestTileColorMatch(unittest.TestCase):
         self.assertTrue(torch.allclose(torch.cat(out, dim=0), batch_out))
 
         # 空 reference 等价于未接入参考图
-        out_ref, info_ref = node.match_list(
+        out_ref, info_ref = node.match(
             list_tiles, [self.tile_info], ["reference"], [1.0], [],
         )
         self.assertIn("未接入 reference", info_ref)
@@ -301,16 +313,17 @@ class TestTileColorMatch(unittest.TestCase):
             ("auto", 1.0, None),
             ("overlap", 0.0, None),
         ]
-        batch_node = cm.AdaptiveTileColorMatch()
-        list_node = cm.AdaptiveTileColorMatchList()
+        node = cm.AdaptiveTileColorMatch()
         for method, strength, reference in cases:
             with self.subTest(
                 method=method, strength=strength, has_reference=reference is not None
             ):
-                batch_out, batch_info = batch_node.match(
+                # 裸张量直接调用：batch 语义，张量进 → 张量出
+                batch_out, batch_info = node.match(
                     self.corrupt, self.tile_info, method, strength, reference,
                 )
-                list_out, list_info = list_node.match_list(
+                # ComfyUI 形态（单值参数包成 list）：List 语义，逐块 list 出
+                list_out, list_info = node.match(
                     list_tiles, [self.tile_info], [method], [strength],
                     [reference] if reference is not None else None,
                 )
@@ -443,7 +456,7 @@ class TestTileColorMatch(unittest.TestCase):
             up, self.tile_info, "reference", 1.0, ref_up, "auto",
         )
         list_tiles = [up[i:i + 1] for i in range(up.shape[0])]
-        list_out, list_info = cm.AdaptiveTileColorMatchList().match_list(
+        list_out, list_info = cm.AdaptiveTileColorMatch().match(
             list_tiles, [self.tile_info], ["reference"], [1.0], [ref_up], ["auto"],
         )
         self.assertEqual(batch_info, list_info)
@@ -565,7 +578,7 @@ class TestTileColorMatch(unittest.TestCase):
             rounded, self.tile_info, "reference", 1.0, ref_up, "auto", "bilinear",
         )
         list_tiles = [rounded[i:i + 1] for i in range(rounded.shape[0])]
-        list_out, list_info = cm.AdaptiveTileColorMatchList().match_list(
+        list_out, list_info = cm.AdaptiveTileColorMatch().match(
             list_tiles, [self.tile_info], ["reference"], [1.0], [ref_up],
             ["auto"], ["bilinear"],
         )
@@ -574,18 +587,17 @@ class TestTileColorMatch(unittest.TestCase):
         self.assertIn("保留放大模型块尺寸", batch_info)
         self.assertTrue(torch.allclose(torch.cat(list_out, dim=0), batch_out))
 
-    # ---------- List 版与 batch 版等价 ----------
+    # ---------- 统一入口：Batch / List 双形态 ----------
 
     def test_list_node_matches_batch_node_and_feeds_unified_merge(self):
-        batch_node = cm.AdaptiveTileColorMatch()
-        list_node = cm.AdaptiveTileColorMatchList()
-        self.assertTrue(list_node.INPUT_IS_LIST)
-        self.assertEqual(list_node.OUTPUT_IS_LIST, (True, False))
-        self.assertEqual(list_node.FUNCTION, "match_list")
+        node = cm.AdaptiveTileColorMatch()
+        self.assertTrue(node.INPUT_IS_LIST)
+        self.assertEqual(node.OUTPUT_IS_LIST, (True, False))
+        self.assertEqual(node.FUNCTION, "match")
 
-        batch_out, batch_info = batch_node.match(self.corrupt, self.tile_info, "auto", 1.0, self.base)
+        batch_out, batch_info = node.match(self.corrupt, self.tile_info, "auto", 1.0, self.base)
         list_tiles = [self.corrupt[i:i + 1] for i in range(self.corrupt.shape[0])]
-        list_out, list_info = list_node.match_list(
+        list_out, list_info = node.match(
             list_tiles, [self.tile_info], ["auto"], [1.0], [self.base],
         )
         self.assertIsInstance(list_out, list)
@@ -600,16 +612,44 @@ class TestTileColorMatch(unittest.TestCase):
         )
         self.assertTrue(torch.allclose(batch_merged, list_merged, atol=1e-6))
 
-    def test_list_node_accepts_batch_tensor_wrapped_in_list(self):
-        node = cm.AdaptiveTileColorMatchList()
-        wrapped_out, info = node.match_list(
-            [self.corrupt], self.tile_info, "overlap", 1.0, None,
+    def test_comfy_batch_input_returns_single_element_list(self):
+        """ComfyUI Batch 链路：tiles 为 [batch_tensor] → 返回 [校正后整批张量]。"""
+        node = cm.AdaptiveTileColorMatch()
+        wrapped_out, info = node.match(
+            [self.corrupt], [self.tile_info], ["overlap"], [1.0], None,
         )
-        self.assertEqual(len(wrapped_out), self.corrupt.shape[0])
-        batch_out, _ = cm.AdaptiveTileColorMatch().match(
-            self.corrupt, self.tile_info, "overlap", 1.0, None,
+        self.assertIsInstance(wrapped_out, list)
+        self.assertEqual(len(wrapped_out), 1)
+        batch_out, _ = node.match(self.corrupt, self.tile_info, "overlap", 1.0, None)
+        self.assertTrue(torch.allclose(wrapped_out[0], batch_out))
+        self.assertIn("重叠区自洽", info)
+
+    def test_strength_zero_keeps_input_container(self):
+        """strength=0 直通时 Batch 返回 [原张量]、List 返回原逐块视图列表。"""
+        node = cm.AdaptiveTileColorMatch()
+        batch_out, _ = node.match(
+            [self.corrupt], [self.tile_info], ["overlap"], [0.0],
         )
-        self.assertTrue(torch.allclose(torch.cat(wrapped_out, dim=0), batch_out))
+        self.assertEqual(len(batch_out), 1)
+        self.assertEqual(batch_out[0].data_ptr(), self.corrupt.data_ptr())
+
+        list_tiles = [self.corrupt[i:i + 1] for i in range(self.corrupt.shape[0])]
+        list_out, _ = node.match(
+            list_tiles, [self.tile_info], ["overlap"], [0.0],
+        )
+        self.assertEqual(len(list_out), len(list_tiles))
+        for index in range(len(list_tiles)):
+            self.assertEqual(list_out[index].data_ptr(), list_tiles[index].data_ptr())
+
+    def test_batch_tensor_wrapped_in_list_is_treated_as_batch(self):
+        """ComfyUI Batch 链路把整批张量包成 [tensor]，按 Batch 处理并返回 [整批]（与直接调用结果一致）。"""
+        node = cm.AdaptiveTileColorMatch()
+        wrapped_out, info = node.match(
+            [self.corrupt], [self.tile_info], ["overlap"], [1.0],
+        )
+        self.assertEqual(len(wrapped_out), 1)
+        batch_out, _ = node.match(self.corrupt, self.tile_info, "overlap", 1.0, None)
+        self.assertTrue(torch.allclose(wrapped_out[0], batch_out))
         self.assertIn("重叠区自洽", info)
 
     def test_auto_without_reference_uses_overlap(self):
@@ -685,14 +725,16 @@ class TestTileColorMatch(unittest.TestCase):
         self.assertEqual(inputs["required"]["resample_method"][1]["default"], "lanczos")
         self.assertEqual(inputs["required"]["method"][0], ["auto", "reference", "overlap"])
         self.assertEqual(inputs["optional"]["reference"][0], "IMAGE")
-        self.assertNotIn("INPUT_IS_LIST", vars(batch))
+        # 2.3 起统一入口：声明 INPUT_IS_LIST / OUTPUT_IS_LIST，兼容 Batch 与 List
+        self.assertTrue(batch.INPUT_IS_LIST)
+        self.assertEqual(batch.OUTPUT_IS_LIST, (True, False))
+        self.assertFalse(hasattr(cm, "AdaptiveTileColorMatchList"))
 
         with open(os.path.join(ROOT, "__init__.py"), encoding="utf-8") as f:
             source = f.read()
         self.assertIn('"AdaptiveTileColorMatch": AdaptiveTileColorMatch', source)
-        self.assertIn('"AdaptiveTileColorMatchList": AdaptiveTileColorMatchList', source)
         self.assertIn('"AdaptiveTileColorMatch": "分块颜色匹配', source)
-        self.assertIn('"AdaptiveTileColorMatchList": "分块颜色匹配-逐块版', source)
+        self.assertNotIn("AdaptiveTileColorMatchList", source)
 
 
 if __name__ == "__main__":

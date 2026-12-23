@@ -52,6 +52,22 @@ class TestUnwrapSingleInput(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "只接受单个输入值"):
             unwrap_single_input(["a", "b"], "mode", "default")
 
+    def test_multi_element_error_appends_optional_hint(self):
+        hint = "请先经 AdaptiveTileMerge 拼回整图。"
+        with self.assertRaises(ValueError) as ctx:
+            unwrap_single_input([object()] * 3, "reference", None, hint=hint)
+        self.assertEqual(
+            str(ctx.exception),
+            "reference 只接受单个输入值，但收到 3 个元素。 " + hint,
+        )
+        # 未提供 hint 时保持原报错文案，不追加多余空格
+        with self.assertRaises(ValueError) as plain:
+            unwrap_single_input(["a", "b"], "mode")
+        self.assertEqual(str(plain.exception), "mode 只接受单个输入值，但收到 2 个元素。")
+        # hint 只影响多元素分支：空列表仍返回默认值、单元素仍照常解包
+        self.assertIsNone(unwrap_single_input([], "reference", None, hint=hint))
+        self.assertEqual(unwrap_single_input(["ref"], "reference", None, hint=hint), "ref")
+
 
 class TestValidateOption(unittest.TestCase):
 
