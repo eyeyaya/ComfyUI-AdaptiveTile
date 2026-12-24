@@ -164,12 +164,18 @@
 comfy node install eyeya-adaptive-tile
 ```
 
-**方式三：手动安装**：把整个 `ComfyUI-AdaptiveTile` 目录放进 `ComfyUI/custom_nodes/`，或：
+**方式三：手动安装**
+
+请把目录命名为 Registry 节点 ID `eyeya-adaptive-tile`（与 ComfyUI-Manager 的安装目录一致），避免两种安装方式并存时在 `custom_nodes/` 下出现两个不同名称的同名节点目录：
 
 ```bash
 cd ComfyUI/custom_nodes
-git clone https://github.com/eyeyaya/ComfyUI-AdaptiveTile
+git clone https://github.com/eyeyaya/ComfyUI-AdaptiveTile eyeya-adaptive-tile
 ```
+
+也可以下载仓库压缩包，解压后把文件夹重命名为 `eyeya-adaptive-tile`，再放进 `ComfyUI/custom_nodes/`。
+
+> 请勿同时使用 Manager 安装和手动 clone：Manager 安装目录是 `eyeya-adaptive-tile`，直接 `git clone` 的默认目录名是仓库名 `ComfyUI-AdaptiveTile`，混装会让 ComfyUI 同时加载两份同名节点。切换安装方式前请先移除旧目录。
 
 重启 ComfyUI。无需额外安装依赖（使用 ComfyUI 自带的 torch / numpy / Pillow 与 `common_upscale`）。
 
