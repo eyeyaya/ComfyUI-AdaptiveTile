@@ -460,6 +460,32 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
         # 不再使用整块错误遮罩；舞台无圆角。
         self.assertNotIn("atc-error", self.source)
 
+    def test_ux_followups_contract(self):
+        # fps 原生参数行隐藏，改由工具栏紧凑控件编辑并写回 widget 值。
+        for token in (
+            "findFpsWidget",
+            "options.hidden = true",
+            "widget.hidden = true",
+            "hideNativeFpsWidget",
+            "atc-fps-input",
+            "applyFpsValue",
+            "syncFpsControl",
+        ):
+            self.assertIn(token, self.source)
+        # 循环播放默认开启；点击预览区（非拖动）切换播放 / 暂停。
+        self.assertIn("loop: true", self.source)
+        for token in (
+            "togglePlayback",
+            "STAGE_CLICK_SLOP",
+            "isStageControlTarget",
+            "stageClickCandidate",
+        ):
+            self.assertIn(token, self.source)
+        # 播放条标签固定宽度避免跳动；视频角标不再显示帧率。
+        self.assertIn("min-width: 15ch", self.source)
+        self.assertIn("min-width: 7.5ch", self.source)
+        self.assertNotIn("sideData.fps} fps", self.source)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

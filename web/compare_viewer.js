@@ -59,11 +59,12 @@ const STRINGS = {
     ),
     reset: "复位",
     resetTitle: "恢复当前模式的初始状态（缩放、平移与分割线）",
+    fpsTitle: "多帧预览帧率（1–60），仅影响预览视频的播放速度；修改后需重新运行工作流",
     linkOn: "联动",
     linkOff: "独立",
     linkTitleOn: "两侧帧已联动：点击任一帧按钮会同步切换两侧（点击改为独立切换）",
     linkTitleOff: "两侧帧独立切换（点击改为联动）",
-    stageLabel: "图像对比区域，移动鼠标或使用左右方向键调整分割线；按住 Alt 滚动滚轮缩放图像，放大后按住左键拖动平移",
+    stageLabel: "图像对比区域，移动鼠标或使用左右方向键调整分割线；点击暂停或播放视频；按住 Alt 滚动滚轮缩放图像，放大后按住左键拖动平移",
     play: "播放",
     pause: "暂停",
     timelineTitle: "拖动以同步定位两侧时间",
@@ -105,11 +106,12 @@ const STRINGS = {
     ),
     reset: "Reset",
     resetTitle: "Reset the current mode to its initial state (zoom, pan and divider)",
+    fpsTitle: "Preview frame rate for multi-frame videos (1–60); affects preview playback speed only. Re-run the workflow after changing it.",
     linkOn: "Linked",
     linkOff: "Free",
     linkTitleOn: "Both sides are linked: stepping either side changes both (click to switch to independent stepping)",
     linkTitleOff: "Both sides step independently (click to link them)",
-    stageLabel: "Image comparison area. Move the pointer or use the left and right arrow keys to move the divider. Hold Alt and scroll to zoom the image; drag with the left button to pan.",
+    stageLabel: "Image comparison area. Move the pointer or use the left and right arrow keys to move the divider. Click to pause or play the video. Hold Alt and scroll to zoom the image; drag with the left button to pan.",
     play: "Play",
     pause: "Pause",
     timelineTitle: "Drag to seek both sides together",
@@ -395,6 +397,43 @@ function installStyle() {
     .atc-dl:focus-visible {
       outline: 2px solid var(--atc-focus);
       outline-offset: 1px;
+    }
+    /* 紧凑帧率控件：替代原生 fps 参数行，嵌在工具栏右侧。 */
+    .atc-fps {
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      height: 24px;
+      padding: 0 4px 0 7px;
+      border: 1px solid var(--atc-border);
+      border-radius: 6px;
+      color: inherit;
+      font-size: 11px;
+      line-height: 1;
+      white-space: nowrap;
+      opacity: 0.82;
+    }
+    .atc-fps:focus-within {
+      opacity: 1;
+      background: var(--atc-hover-bg);
+      border-color: var(--atc-focus);
+      box-shadow: 0 0 0 1px var(--atc-focus);
+    }
+    .atc-fps-label { opacity: 0.72; }
+    .atc-fps-input {
+      width: 2ch;
+      min-width: 18px;
+      padding: 0;
+      border: 0;
+      outline: none;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      font-size: 11px;
+      line-height: 1;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
     }
 
     /* 下载按钮为图标按钮，内联在各自角标末尾（滑动/分屏）或底部 caption 末尾（仅单侧）。 */
@@ -771,7 +810,11 @@ function installStyle() {
       white-space: nowrap;
       opacity: 0.82;
       font-variant-numeric: tabular-nums;
+      font-feature-settings: "tnum" 1;
     }
+    /* 固定最小宽度，避免时间 / 帧号位数变化时时间轴与按钮左右跳动。 */
+    .atc-pb-time { min-width: 15ch; }
+    .atc-pb-frame { min-width: 7.5ch; }
     .atc-notice {
       flex: 0 0 auto;
       padding: 0 2px;
@@ -1053,7 +1096,16 @@ function createCompareViewer(node) {
     renderImages();
     linkButton.blur();
   });
-  toolbar.append(modes, linkButton, resetButton);
+  const fpsControl = createEl("label", "atc-fps");
+  const fpsLabel = createEl("span", "atc-fps-label", "fps");
+  const fpsInput = createEl("input", "atc-fps-input");
+  fpsInput.type = "text";
+  fpsInput.inputMode = "numeric";
+  fpsInput.maxLength = 2;
+  fpsInput.autocomplete = "off";
+  fpsInput.spellcheck = false;
+  fpsControl.append(fpsLabel, fpsInput);
+  toolbar.append(modes, linkButton, fpsControl, resetButton);
   root.append(toolbar);
 
   // 下载按钮不再独占一行：滑动/分屏模式内联在各自角标末尾，仅单侧模式内联在底部 caption 末尾。
@@ -1208,6 +1260,8 @@ function createCompareViewer(node) {
     resetButton,
     linkButton,
     linkLabel,
+    fpsControl,
+    fpsInput,
     captions: { a: buildCaption("a"), b: buildCaption("b") },
     downloadButtons,
     videos,
@@ -1225,7 +1279,7 @@ function createCompareViewer(node) {
     playback: {
       playing: false,
       speed: 1,
-      loop: false,
+      loop: true,
       raf: 0,
       lastSyncAt: 0,
       wasPlaying: false,
@@ -1258,6 +1312,97 @@ function createCompareViewer(node) {
     mediaError: { a: false, b: false },
     runFailed: false,
   };
+
+  // ---- 帧率控件（替代原生 fps 参数行） ----
+  const findFpsWidget = () => (node.widgets || []).find((item) => item?.name === "fps");
+
+  const readFpsValue = () => {
+    const value = Number(findFpsWidget()?.value);
+    return Number.isFinite(value) ? clamp(Math.round(value), 1, 60) : 24;
+  };
+
+  const syncFpsControl = () => {
+    const value = readFpsValue();
+    if (document.activeElement !== fpsInput) fpsInput.value = String(value);
+    return value;
+  };
+
+  const applyFpsValue = (value) => {
+    const widget = findFpsWidget();
+    if (widget && widget.value !== value) {
+      widget.value = value;
+      try {
+        widget.callback?.(value);
+      } catch (error) {
+        console.warn("[AdaptiveTile] fps widget callback failed", error);
+      }
+    }
+    fpsInput.value = String(value);
+    try {
+      node.setDirtyCanvas?.(true, true);
+      node.graph?.change?.();
+    } catch (error) {
+      // 忽略画布刷新失败
+    }
+  };
+
+  const hideNativeFpsWidget = () => {
+    const widget = findFpsWidget();
+    if (!widget) return;
+    try {
+      if ("hidden" in widget) {
+        widget.hidden = true;
+      } else {
+        // 旧版 LiteGraph 不支持 hidden 标记：压缩行高并跳过绘制，widget 值仍会被序列化。
+        widget.computeSize = () => [0, -4];
+        widget.draw = () => {};
+      }
+    } catch (error) {
+      console.warn("[AdaptiveTile] failed to hide native fps widget", error);
+    }
+    try {
+      if (!widget.options) widget.options = {};
+      widget.options.hidden = true;
+    } catch (error) {
+      // options 可能为只读代理，widget.hidden 已足够隐藏参数行。
+    }
+  };
+
+  hideNativeFpsWidget();
+  syncFpsControl();
+  try {
+    node.setDirtyCanvas?.(true, true);
+  } catch (error) {
+    // 忽略画布刷新失败
+  }
+
+  fpsControl.addEventListener("pointerdown", (event) => event.stopPropagation());
+  fpsControl.addEventListener("click", (event) => event.stopPropagation());
+  fpsInput.addEventListener("keydown", (event) => {
+    event.stopPropagation();
+    if (event.key === "Enter") {
+      event.preventDefault();
+      fpsInput.blur();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      syncFpsControl();
+      fpsInput.blur();
+    }
+  });
+  fpsInput.addEventListener("change", () => {
+    const raw = fpsInput.value.trim();
+    if (/^\d{1,2}$/.test(raw)) {
+      const value = Number(raw);
+      if (value >= 1 && value <= 60) {
+        applyFpsValue(value);
+        return;
+      }
+    }
+    syncFpsControl();
+  });
+  fpsInput.addEventListener("blur", () => {
+    syncFpsControl();
+  });
 
   const widget = node.addDOMWidget("adaptive_compare_viewer", "adaptive_compare", root, {
     serialize: false,
@@ -2147,6 +2292,9 @@ function createCompareViewer(node) {
     }
     state.resetButton.title = strings.resetTitle;
     state.resetButton.setAttribute("aria-label", strings.resetTitle);
+    state.fpsControl.title = strings.fpsTitle;
+    state.fpsInput.setAttribute("aria-label", strings.fpsTitle);
+    syncFpsControl();
     updateResetState();
 
     const canLink = canLinkFrames();
@@ -2177,12 +2325,10 @@ function createCompareViewer(node) {
       if (sideData.kind === "video" && ref) {
         const parts = [];
         if (ref.width > 0 && ref.height > 0) parts.push(`${ref.width} × ${ref.height}`);
-        parts.push(`${sideData.fps} fps`);
         if (sideData.truncated) parts.push(`${sideData.frame_count}/${sideData.total}`);
         caption.meta.textContent = parts.join(" · ");
         const details = [];
         if (ref.width > 0 && ref.height > 0) details.push(`${ref.width} × ${ref.height}`);
-        details.push(`${sideData.fps} fps`);
         details.push(strings.framesTitle(sideData.frame_count));
         if (sideData.truncated) {
           details.push(strings.truncatedTitle(sideData.frame_count, sideData.total));
@@ -2457,10 +2603,31 @@ function createCompareViewer(node) {
     root.classList.toggle("is-tinted", Boolean(node.bgcolor || node.color));
   });
 
+  // 点击预览区（有可播放视频时）切换播放 / 暂停：按下与抬起之间位移不超过 4px 才算点击，
+  // 避免与放大后的拖动平移、滑动分割线拖动冲突。
+  const STAGE_CLICK_SLOP = 4;
+  let stageClickCandidate = null;
+  const isStageControlTarget = (target) => Boolean(
+    target?.closest?.("button, input, select, textarea, a, .atc-chip, .atc-caption-bar")
+  );
+  const togglePlayback = () => {
+    if (!videoSides().length) return;
+    if (state.playback.playing) pauseAll();
+    else playAll();
+  };
+
   state.stage.addEventListener("pointerdown", (event) => {
-    if (event.target?.closest?.("button")) return;
+    if (isStageControlTarget(event.target)) return;
     if (event.button !== undefined && event.button !== 0) return;
     if (!state.hasAnyImage) return;
+    stageClickCandidate = videoSides().length
+      ? {
+        pointerId: event.pointerId ?? null,
+        x: event.clientX,
+        y: event.clientY,
+        moved: false,
+      }
+      : null;
     const view = currentView();
     // 已放大：按住左键拖动平移图像（同步作用于两侧），不移动画布。
     if (view.zoom > 1.0001) {
@@ -2497,6 +2664,18 @@ function createCompareViewer(node) {
 
   state.stage.addEventListener("pointermove", (event) => {
     state.pointerInsideStage = pointInStage(event);
+    if (stageClickCandidate) {
+      const samePointer = stageClickCandidate.pointerId === null
+        || event.pointerId === undefined
+        || event.pointerId === stageClickCandidate.pointerId;
+      if (!samePointer) {
+        stageClickCandidate = null;
+      } else if (!stageClickCandidate.moved) {
+        const dx = event.clientX - stageClickCandidate.x;
+        const dy = event.clientY - stageClickCandidate.y;
+        if (Math.hypot(dx, dy) > STAGE_CLICK_SLOP) stageClickCandidate.moved = true;
+      }
+    }
     if (state.panning) {
       if (state.panPointerId !== null && event.pointerId !== undefined && event.pointerId !== state.panPointerId) return;
       if (!state.panStart) return;
@@ -2516,18 +2695,29 @@ function createCompareViewer(node) {
     splitFromPointer(event);
   });
 
-  const onPointerEnd = (event) => {
+  const onPointerEnd = (event, cancelled = false) => {
+    const candidate = stageClickCandidate;
+    stageClickCandidate = null;
+    const isClick = !cancelled
+      && candidate
+      && (candidate.pointerId === null
+        || event.pointerId === undefined
+        || candidate.pointerId === event.pointerId)
+      && !candidate.moved
+      && (event.button === undefined || event.button === 0);
     if (state.panning) {
       endPan(event);
-      return;
+    } else {
+      finishSlideDrag(event);
     }
-    finishSlideDrag(event);
+    if (isClick) togglePlayback();
   };
 
-  state.stage.addEventListener("pointerup", onPointerEnd);
-  state.stage.addEventListener("pointercancel", onPointerEnd);
+  state.stage.addEventListener("pointerup", (event) => onPointerEnd(event, false));
+  state.stage.addEventListener("pointercancel", (event) => onPointerEnd(event, true));
   state.stage.addEventListener("pointerleave", () => {
     state.pointerInsideStage = false;
+    stageClickCandidate = null;
     if (state.mode === "slide" && state.canCompare && !state.panning) {
       state.restingSplit = state.split;
       persistState();
@@ -2784,6 +2974,7 @@ function createCompareViewer(node) {
     // 预览媒体（PNG / MP4）存放在 ComfyUI temp 目录，重启/清理后不可访问；因此预览只在当前会话有效，
     // 不随工作流持久化，打开旧工作流时清掉历史遗留的 payload 元数据。
     state.playback.playing = false;
+    state.playback.loop = true;
     state.scrubbing = false;
     state.playback.wasPlaying = false;
     stopTicking();
@@ -2795,6 +2986,7 @@ function createCompareViewer(node) {
     if (node.properties && Object.prototype.hasOwnProperty.call(node.properties, PAYLOAD_KEY)) {
       delete node.properties[PAYLOAD_KEY];
     }
+    hideNativeFpsWidget();
     renderChrome();
     renderImages();
   };
