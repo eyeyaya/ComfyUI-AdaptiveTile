@@ -666,7 +666,7 @@ python scripts/benchmark.py --cases infer_batch,infer_list --json bench.json
 
 可选的真实 ComfyUI 冒烟测试（不参与 CI）：启动 ComfyUI 后运行 `python scripts/comfyui_smoke_test.py --url http://127.0.0.1:8188`。脚本会自动生成并上传测试图，验证 2.4/2.3/2.2 节点接口（`/object_info`）、7 个节点注册、统一 `AdaptiveTileMerge` / 统一 `AdaptiveTileColorMatch` 的 `INPUT_IS_LIST`（ColorMatch 另有 `OUTPUT_IS_LIST=(True, False)`）且 `AdaptiveTileMergeList` / `AdaptiveTileColorMatchList` 已不再注册、`AdaptiveTileCompare` 的列表输入输出声明与 `fps` 配置、Batch/List 链路（同一 Merge 节点）在 auto + 参考图与 overlap 模式下逐像素一致、`Split → ColorMatch(auto+参考图) → Compare(透传) → Merge` 的 Batch / List 双链路与基线逐像素一致且 Compare UI payload v2 为 A 侧 MP4 视频 / B 侧单帧 PNG（`/view` 对 MP4 返回 206 Range 且 `moov` 前置）、Split → 2x 放大 → ColorMatch(auto) → Merge(auto) 保留 2 倍分辨率且逐像素一致、旧 1.x 多余输入参数被忽略、旧 `scaled_image` 槽位 3 连线被校验拒绝，以及无缩放 Split → Merge 往返还原。
 
-GitHub Actions 的 `Tests` 工作流会在 push 到 `main`、PR 时安装 CPU 版 torch 与 numpy / Pillow，用单进程 `unittest discover` 跑完全部测试；若有任何用例被跳过会直接判定失败（防止假 torch 导致测试静默失效）。
+GitHub Actions 的 `Tests` 工作流会在 push 到 `main`、PR 时安装 CPU 版 torch、numpy / Pillow 与 PyAV（其预编译轮子内置 `libx264`），并用一条检查命令确认 `libx264` 编码器可用，再用单进程 `unittest discover` 跑完全部测试；若有任何用例被跳过会直接判定失败（防止假 torch 或缺少编码器导致测试静默失效）。
 
 ## 作者与许可
 

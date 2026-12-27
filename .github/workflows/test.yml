@@ -25,11 +25,15 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install dependencies (CPU torch, numpy, Pillow)
+      - name: Install dependencies (CPU torch, numpy, Pillow, PyAV)
         run: |
           python -m pip install --upgrade pip
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install numpy pillow
+          python -m pip install numpy pillow av
+
+      - name: Verify PyAV / libx264 availability
+        run: |
+          python -c "import av; from av.codec import Codec; Codec('libx264', 'w'); print('PyAV', av.__version__)"
 
       - name: Run all tests in one process
         shell: bash
