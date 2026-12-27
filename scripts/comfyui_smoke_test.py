@@ -14,7 +14,8 @@
   4. Split → 2x 放大（ImageScaleBy）→ ColorMatch(auto) → Merge(auto) 在两条链路
      上都保留 2 倍分辨率（1280x960）且逐像素一致；
   5. AdaptiveTileCompare 接入 Batch / List 链路后原样透传并继续接 Merge：
-     输出与不经过 Compare 的基线逐像素一致，节点 UI payload 两端帧数正确；
+     输出与不经过 Compare 的基线逐像素一致，节点 UI payload v2 为 A 侧 MP4 视频 /
+     B 侧 PNG 单帧，且 /view 对 MP4 支持 Range(206) 与 faststart（moov 前置）；
   6. 无缩放 Split → Merge 往返结果与输入一致（最大误差 <= 1）；
   7. 旧工作流兼容：带 1.x 多余输入参数的 API prompt 仍可执行；
      旧 scaled_image（Split 槽位 3）连线会被校验拒绝而不是静默错接。
@@ -209,7 +210,7 @@ def _build_compare_chain(image_name, list_mode, params, prefix):
             "output_scale": "split", "resample_method": "lanczos",
         }},
         "4": {"class_type": "AdaptiveTileCompare", "inputs": {
-            "image_a": ["3", 0], "image_b": ["1", 0],
+            "image_a": ["3", 0], "image_b": ["1", 0], "fps": 16,
         }},
         "5": {"class_type": "AdaptiveTileMerge", "inputs": {
             "tiles": ["4", 0], "tile_info": ["2", 1],
@@ -364,8 +365,12 @@ def main():
         if compare_cls.get("output_node") is not True:
             raise AssertionError("AdaptiveTileCompare 应保持 OUTPUT_NODE = True")
         compare_optional = compare_cls["input"].get("optional", {})
-        if set(compare_optional) != {"image_a", "image_b"}:
+        if set(compare_optional) != {"image_a", "image_b", "fps"}:
             raise AssertionError(f"AdaptiveTileCompare 可选输入不符：{sorted(compare_optional)}")
+        fps_entry = compare_optional["fps"]
+        fps_config = fps_entry[1] if isinstance(fps_entry, list) and len(fps_entry) > 1 else {}
+        if fps_config.get("default") != 24 or fps_config.get("min") != 1 or fps_config.get("max") != 60:
+            raise AssertionError(f"AdaptiveTileCompare fps 配置不符：{fps_entry}")
         for removed_name in ("AdaptiveTileMergeList", "AdaptiveTileColorMatchList"):
             try:
                 removed = _get_json(f"{base_url}/object_info/{removed_name}")
@@ -437,18 +442,35 @@ def main():
         for label in ("batch", "list"):
             image, filename, payload = outputs[label]
             a_side, b_side = payload["a"], payload["b"]
+            if payload.get("version") != 2:
+                raise AssertionError(f"{label} 链路 Compare payload 版本不是 v2：{payload.get('version')}")
             total_a = int(a_side.get("total", 0))
-            total_b = int(b_side.get("total", 0))
             if total_a < 2:
                 raise AssertionError(f"{label} 链路 Compare 的 A 侧帧数应等于块数（>=2）：{total_a}")
-            if total_b != 1:
-                raise AssertionError(f"{label} 链路 Compare 的 B 侧应为单帧原图：{total_b}")
-            if a_side.get("shown") != min(total_a, 10):
+            if a_side.get("kind") != "video":
+                raise AssertionError(f"{label} 链路 Compare A 侧多帧应编码为 video：{a_side}")
+            limit = min(300, int(30 * 16))
+            expected_frames = min(total_a, limit)
+            if a_side.get("fps") != 16:
+                raise AssertionError(f"{label} 链路 Compare A 侧 fps 应透传 16：{a_side.get('fps')}")
+            if int(a_side.get("frame_count", -1)) != expected_frames:
                 raise AssertionError(
-                    f"{label} 链路 Compare A 侧 shown 与 total 不符：{a_side}"
+                    f"{label} 链路 Compare A 侧 frame_count 不符：{a_side} 期望 {expected_frames}"
                 )
-            if len(a_side.get("images", [])) != a_side.get("shown"):
-                raise AssertionError(f"{label} 链路 Compare A 侧预览图片数不符：{a_side}")
+            if bool(a_side.get("truncated")) != (total_a > expected_frames):
+                raise AssertionError(f"{label} 链路 Compare A 侧 truncated 标记不符：{a_side}")
+            if not str(a_side.get("filename", "")).endswith(".mp4"):
+                raise AssertionError(f"{label} 链路 Compare A 侧应为 MP4：{a_side}")
+            if int(a_side.get("width", 0)) <= 0 or int(a_side.get("height", 0)) <= 0:
+                raise AssertionError(f"{label} 链路 Compare A 侧尺寸缺失：{a_side}")
+            if abs(float(a_side.get("duration", 0)) - expected_frames / 16.0) > 1e-4:
+                raise AssertionError(f"{label} 链路 Compare A 侧 duration 不符：{a_side}")
+            if b_side.get("kind") != "image" or int(b_side.get("total", 0)) != 1:
+                raise AssertionError(f"{label} 链路 Compare 的 B 侧应为单帧 PNG image：{b_side}")
+            if len(b_side.get("images", [])) != 1:
+                raise AssertionError(f"{label} 链路 Compare B 侧预览图片数不符：{b_side}")
+            if (int(b_side.get("width", 0)), int(b_side.get("height", 0))) != (640, 480):
+                raise AssertionError(f"{label} 链路 Compare B 侧尺寸不符：{b_side}")
             tile_totals[label] = total_a
             if image.shape != baseline.shape:
                 raise AssertionError(
@@ -462,7 +484,30 @@ def main():
             raise AssertionError(
                 f"Compare 两侧 A 帧数 Batch/List 不一致：{tile_totals}"
             )
-        return f"{' '.join(details)} tiles={tile_totals['batch']}"
+        # 验证 /view 对 MP4 提供 Range/206 且 moov 位于文件前部（可拖动时间轴）。
+        video_side = outputs["batch"][2]["a"]
+        view_url = f"{base_url}/view?" + urllib.parse.urlencode({
+            "filename": video_side["filename"],
+            "subfolder": video_side.get("subfolder", ""),
+            "type": video_side.get("type", "temp"),
+        })
+        request = urllib.request.Request(view_url, headers={"Range": "bytes=0-1023"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            status = response.status
+            accept_ranges = response.headers.get("Accept-Ranges")
+            content_range = response.headers.get("Content-Range") or ""
+            partial = response.read()
+        if status != 206 or "bytes" not in content_range:
+            raise AssertionError(f"/view 未返回 206 Range 响应：status={status} range={content_range}")
+        if accept_ranges != "bytes":
+            raise AssertionError(f"/view 未声明 Accept-Ranges: bytes：{accept_ranges}")
+        with urllib.request.urlopen(view_url, timeout=30) as response:
+            full = response.read()
+        if full.find(b"moov") < 0 or full.find(b"mdat") < 0 or full.find(b"moov") > full.find(b"mdat"):
+            raise AssertionError("Compare 预览 MP4 的 moov 不在 mdat 之前（faststart 未生效）")
+        if not partial:
+            raise AssertionError("/view Range 请求返回空数据")
+        return f"{' '.join(details)} tiles={tile_totals['batch']} range=206 moov=front"
 
     check("Compare 接入 Batch / List 链路后透传并继续接 Merge（与基线一致）", run_compare_passthrough)
 

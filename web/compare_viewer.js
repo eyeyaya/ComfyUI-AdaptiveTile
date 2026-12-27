@@ -6,6 +6,8 @@ const UI_KEY = "adaptive_compare";
 const PAYLOAD_KEY = "adaptive_compare_payload_v1";
 const STATE_KEY = "adaptive_compare_state_v1";
 const MODES = ["slide", "side_by_side", "top_bottom"];
+const PLAYBACK_SPEEDS = [0.5, 1, 2];
+const SYNC_CHECK_INTERVAL_MS = 150;
 const MAX_ZOOM = 16;
 const ZOOM_WHEEL_FACTOR = 0.0015;
 const MIN_NODE_WIDTH = 460;
@@ -62,6 +64,26 @@ const STRINGS = {
     linkTitleOn: "两侧帧已联动：点击任一帧按钮会同步切换两侧（点击改为独立切换）",
     linkTitleOff: "两侧帧独立切换（点击改为联动）",
     stageLabel: "图像对比区域，移动鼠标或使用左右方向键调整分割线；按住 Alt 滚动滚轮缩放图像，放大后按住左键拖动平移",
+    play: "播放",
+    pause: "暂停",
+    timelineTitle: "拖动以同步定位两侧时间",
+    speedTitle: "播放速度（0.5× / 1× / 2×）",
+    loopOnTitle: "循环播放：开启（点击关闭）",
+    loopOffTitle: "循环播放：关闭（点击开启）",
+    downloadVideoTitle: (side) => `下载 image-${side} 当前预览帧（PNG，来自视频预览）`,
+    videoUnavailable: (total) => `视频预览不可用，已显示首帧（共 ${total} 帧）`,
+    mediaError: "视频预览无法解码或播放，请重新运行工作流。",
+    mediaErrorShort: "视频无法播放",
+    downscaled: (side, sourceW, sourceH, width, height) => (
+      `image-${side} 视频预览已缩小：${sourceW} × ${sourceH} → ${width} × ${height}`
+    ),
+    mixedSizes: (side) => `image-${side} 含不同尺寸帧，已按黑底居中`,
+    truncated: (side, count, total) => `image-${side} 仅预览前 ${count}/${total} 帧`,
+    durationMismatch: "两侧时长不一致，时间轴以较长一侧为准",
+    framesTitle: (count) => `共 ${count} 帧`,
+    truncatedTitle: (count, total) => `仅预览前 ${count}/${total} 帧`,
+    downscaledTitle: (width, height) => `原始画布 ${width} × ${height}`,
+    mixedTitle: "含不同尺寸帧（黑底居中）",
   },
   en: {
     notConnected: "Not connected",
@@ -88,6 +110,26 @@ const STRINGS = {
     linkTitleOn: "Both sides are linked: stepping either side changes both (click to switch to independent stepping)",
     linkTitleOff: "Both sides step independently (click to link them)",
     stageLabel: "Image comparison area. Move the pointer or use the left and right arrow keys to move the divider. Hold Alt and scroll to zoom the image; drag with the left button to pan.",
+    play: "Play",
+    pause: "Pause",
+    timelineTitle: "Drag to seek both sides together",
+    speedTitle: "Playback speed (0.5× / 1× / 2×)",
+    loopOnTitle: "Loop playback: on (click to turn off)",
+    loopOffTitle: "Loop playback: off (click to turn on)",
+    downloadVideoTitle: (side) => `Download the current image-${side} preview frame as PNG (from the video preview)`,
+    videoUnavailable: (total) => `Video preview unavailable — showing the first frame (${total} total)`,
+    mediaError: "The video preview could not be decoded or played. Please run the workflow again.",
+    mediaErrorShort: "Video unavailable",
+    downscaled: (side, sourceW, sourceH, width, height) => (
+      `image-${side} video preview downscaled: ${sourceW} × ${sourceH} → ${width} × ${height}`
+    ),
+    mixedSizes: (side) => `image-${side} contains mixed frame sizes (centered on black)`,
+    truncated: (side, count, total) => `image-${side} shows the first ${count}/${total} frames`,
+    durationMismatch: "Durations differ; the timeline follows the longer side",
+    framesTitle: (count) => `${count} frames`,
+    truncatedTitle: (count, total) => `First ${count} of ${total} frames`,
+    downscaledTitle: (width, height) => `Source canvas ${width} × ${height}`,
+    mixedTitle: "Mixed frame sizes (centered on black)",
   },
 };
 
@@ -120,6 +162,25 @@ const EMPTY_ICON = `
   <path d="m8 27 7-7 6 6 4-4 5 5"></path>
   <rect x="30" y="18" width="12" height="20" rx="3" fill="rgba(17,19,24,.7)"></rect>
   <circle cx="15" cy="17" r="2"></circle>
+</svg>`;
+
+const PLAY_ICON = `
+<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+  <path d="M8 5v14l11-7z"></path>
+</svg>`;
+
+const PAUSE_ICON = `
+<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+  <path d="M7 5h4v14H7zM13 5h4v14h-4z"></path>
+</svg>`;
+
+const LOOP_ICON = `
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+     stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="m17 2 4 4-4 4"></path>
+  <path d="M3 11v-1a4 4 0 0 1 4-4h14"></path>
+  <path d="m7 22-4-4 4-4"></path>
+  <path d="M21 13v1a4 4 0 0 1-4 4H3"></path>
 </svg>`;
 
 const STYLE_ID = "adaptive-tile-compare-style";
@@ -422,6 +483,10 @@ function installStyle() {
       will-change: transform;
     }
 
+    .atc-video {
+      object-fit: contain;
+      background: transparent;
+    }
     /* 分割线参考 rgthree：1px 白色差值混合细线，不带圆形拖柄。 */
     .atc-divider {
       position: absolute;
@@ -632,6 +697,94 @@ function installStyle() {
       background: transparent;
     }
     .atc-empty-body svg { width: 36px; height: 36px; opacity: 0.65; }
+
+    /* 视频播放控制条：仅在存在视频预览时显示，贴在预览区下方。 */
+    .atc-playback {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      min-height: 26px;
+      color: inherit;
+    }
+    .atc-pb-btn {
+      flex: none;
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      border: 1px solid var(--atc-border);
+      border-radius: 6px;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      font-size: 14px;
+      line-height: 1;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 0.82;
+    }
+    .atc-pb-btn svg { width: 13px; height: 13px; display: block; }
+    .atc-pb-btn:hover:not(:disabled) {
+      background: var(--atc-hover-bg);
+      border-color: var(--atc-focus);
+      opacity: 1;
+    }
+    .atc-pb-btn:disabled { opacity: 0.3; cursor: default; }
+    .atc-pb-btn.is-on {
+      opacity: 1;
+      background: var(--atc-active-bg);
+      border-color: var(--atc-focus);
+    }
+    .atc-pb-btn.atc-pb-step {
+      width: 20px;
+      height: 24px;
+      border-color: transparent;
+      font-size: 15px;
+    }
+    .atc-pb-btn.atc-pb-speed {
+      width: auto;
+      min-width: 34px;
+      padding: 0 5px;
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+    }
+    .atc-pb-btn.atc-pb-speed.is-on { font-weight: 600; }
+    .atc-pb-play.is-on { font-weight: 400; }
+    .atc-pb-range {
+      flex: 1 1 auto;
+      min-width: 60px;
+      height: 20px;
+      margin: 0;
+      padding: 0;
+      accent-color: var(--atc-focus);
+      cursor: pointer;
+    }
+    .atc-pb-range:disabled { cursor: default; opacity: 0.4; }
+    .atc-pb-time,
+    .atc-pb-frame {
+      flex: none;
+      font-size: 11px;
+      line-height: 1;
+      white-space: nowrap;
+      opacity: 0.82;
+      font-variant-numeric: tabular-nums;
+    }
+    .atc-notice {
+      flex: 0 0 auto;
+      padding: 0 2px;
+      font-size: 11px;
+      line-height: 1.45;
+      opacity: 0.78;
+      overflow-wrap: anywhere;
+    }
+    .atc-pb-btn:focus-visible,
+    .atc-pb-range:focus-visible {
+      outline: 2px solid var(--atc-focus);
+      outline-offset: 1px;
+    }
   `;
   document.head.appendChild(style);
 }
@@ -693,23 +846,111 @@ function ensureExecutionWatcher() {
 }
 
 function emptySide() {
-  return { images: [], total: 0, shown: 0 };
+  return {
+    kind: "empty",
+    ref: null,
+    images: [],
+    total: 0,
+    shown: 0,
+    fallback: null,
+  };
 }
 
+function normalizeImageRef(item, index) {
+  return {
+    filename: item.filename,
+    subfolder: typeof item.subfolder === "string" ? item.subfolder : "",
+    type: typeof item.type === "string" && item.type ? item.type : "temp",
+    width: Number(item.width) || 0,
+    height: Number(item.height) || 0,
+    index: Number.isFinite(Number(item.index)) ? Number(item.index) : index,
+  };
+}
+
+// payload v2 单侧结构：empty / image（PNG，可带 fallback）/ video（MP4）/ error。
+// 同时向后兼容 v1（只有 images 数组的多帧 PNG 序列）。
 function normalizeSide(side) {
-  if (!side || !Array.isArray(side.images)) return emptySide();
-  const images = side.images
+  if (!side || typeof side !== "object") return emptySide();
+  const rawKind = typeof side.kind === "string"
+    ? side.kind
+    : (Array.isArray(side.images) ? "image" : "empty");
+  if (rawKind === "error") {
+    return {
+      ...emptySide(),
+      kind: "error",
+      code: typeof side.code === "string" ? side.code : "error",
+    };
+  }
+  if (rawKind === "video") {
+    if (typeof side.filename !== "string" || !side.filename) return emptySide();
+    const width = Math.max(0, Number(side.width) || 0);
+    const height = Math.max(0, Number(side.height) || 0);
+    const fpsRaw = Number(side.fps);
+    const fps = Number.isFinite(fpsRaw) && fpsRaw > 0 ? fpsRaw : 24;
+    const frameCount = Math.max(0, Number(side.frame_count) || 0);
+    const durationRaw = Number(side.duration);
+    const duration = Number.isFinite(durationRaw) && durationRaw > 0
+      ? durationRaw
+      : (frameCount > 0 ? frameCount / fps : 0);
+    const total = Math.max(frameCount, Number(side.total) || frameCount);
+    const subfolder = typeof side.subfolder === "string" ? side.subfolder : "";
+    const type = typeof side.type === "string" && side.type ? side.type : "temp";
+    return {
+      kind: "video",
+      ref: { filename: side.filename, subfolder, type, width, height, index: 0 },
+      images: [],
+      filename: side.filename,
+      subfolder,
+      type,
+      width,
+      height,
+      source_width: Math.max(width, Number(side.source_width) || width),
+      source_height: Math.max(height, Number(side.source_height) || height),
+      downscaled: Boolean(side.downscaled),
+      fps,
+      frame_count: frameCount,
+      duration,
+      total,
+      truncated: Boolean(side.truncated),
+      mixed_sizes: Boolean(side.mixed_sizes),
+      fallback: null,
+      shown: 0,
+    };
+  }
+  if (rawKind !== "image") return emptySide();
+  const list = Array.isArray(side.images) ? side.images : [];
+  const images = list
     .filter((item) => item && typeof item.filename === "string" && item.filename)
-    .map((item, index) => ({
-      filename: item.filename,
-      subfolder: typeof item.subfolder === "string" ? item.subfolder : "",
-      type: typeof item.type === "string" && item.type ? item.type : "temp",
-      width: Number(item.width) || 0,
-      height: Number(item.height) || 0,
-      index: Number.isFinite(Number(item.index)) ? Number(item.index) : index,
-    }));
+    .map((item, index) => normalizeImageRef(item, index));
+  // 兼容只提供平铺字段（filename/width/height）的 image payload。
+  if (!images.length && typeof side.filename === "string" && side.filename) {
+    images.push({
+      filename: side.filename,
+      subfolder: typeof side.subfolder === "string" ? side.subfolder : "",
+      type: typeof side.type === "string" && side.type ? side.type : "temp",
+      width: Number(side.width) || 0,
+      height: Number(side.height) || 0,
+      index: 0,
+    });
+  }
+  if (!images.length) return emptySide();
   const total = Math.max(images.length, Number(side.total) || images.length);
-  return { images, total, shown: images.length };
+  const fallback = side.fallback && typeof side.fallback === "object"
+    ? {
+      code: String(side.fallback.code || "encode_failed"),
+      message: String(side.fallback.message || ""),
+    }
+    : null;
+  return {
+    kind: "image",
+    ref: images[0],
+    images,
+    total,
+    shown: images.length,
+    width: images[0].width,
+    height: images[0].height,
+    fallback,
+  };
 }
 
 function normalizePayload(raw) {
@@ -884,8 +1125,60 @@ function createCompareViewer(node) {
   const emptyCaptionBar = createEl("div", "atc-caption-bar");
   empty.append(emptyBody, emptyCaptionBar);
 
+  // 视频媒体层：每侧只有一个 <video>，在滑动层 / 分屏 pane 之间复用（避免双份解码）。
+  const createVideoEl = () => {
+    const video = document.createElement("video");
+    video.className = "atc-img atc-video";
+    video.muted = true;
+    video.defaultMuted = true;
+    video.playsInline = true;
+    video.preload = "auto";
+    video.controls = false;
+    video.loop = false;
+    video.setAttribute("muted", "");
+    video.setAttribute("playsinline", "");
+    video.setAttribute("aria-hidden", "true");
+    video.tabIndex = -1;
+    video.disablePictureInPicture = true;
+    video.hidden = true;
+    return video;
+  };
+  const videos = { a: createVideoEl(), b: createVideoEl() };
+
   stage.append(overlay, split, empty);
-  root.append(stage);
+
+  const notice = createEl("div", "atc-notice");
+  notice.hidden = true;
+
+  const playbackBar = createEl("div", "atc-playback");
+  playbackBar.hidden = true;
+  const playButton = createEl("button", "atc-pb-btn atc-pb-play");
+  playButton.type = "button";
+  const playIcon = createEl("span", "atc-pb-icon");
+  playButton.append(playIcon);
+  const stepPrevBtn = createEl("button", "atc-pb-btn atc-pb-step", "‹");
+  stepPrevBtn.type = "button";
+  const stepNextBtn = createEl("button", "atc-pb-btn atc-pb-step", "›");
+  stepNextBtn.type = "button";
+  const timeline = document.createElement("input");
+  timeline.type = "range";
+  timeline.className = "atc-pb-range";
+  timeline.min = "0";
+  timeline.max = "1";
+  timeline.step = "any";
+  timeline.value = "0";
+  const timeLabel = createEl("span", "atc-pb-time");
+  const frameLabel = createEl("span", "atc-pb-frame");
+  const speedButton = createEl("button", "atc-pb-btn atc-pb-speed", "1×");
+  speedButton.type = "button";
+  const loopButton = createEl("button", "atc-pb-btn atc-pb-loop");
+  loopButton.type = "button";
+  loopButton.innerHTML = LOOP_ICON;
+  playbackBar.append(
+    playButton, stepPrevBtn, stepNextBtn, timeline, timeLabel, frameLabel, speedButton, loopButton,
+  );
+
+  root.append(stage, notice, playbackBar);
 
   const state = {
     node,
@@ -917,6 +1210,27 @@ function createCompareViewer(node) {
     linkLabel,
     captions: { a: buildCaption("a"), b: buildCaption("b") },
     downloadButtons,
+    videos,
+    notice,
+    playbackBar,
+    playButton,
+    playIcon,
+    stepPrevBtn,
+    stepNextBtn,
+    timeline,
+    timeLabel,
+    frameLabel,
+    speedButton,
+    loopButton,
+    playback: {
+      playing: false,
+      speed: 1,
+      loop: false,
+      raf: 0,
+      lastSyncAt: 0,
+      wasPlaying: false,
+    },
+    scrubbing: false,
     mode: MODES.includes(savedState.mode) ? savedState.mode : "slide",
     linked: savedState.linked !== false,
     views: {
@@ -941,6 +1255,7 @@ function createCompareViewer(node) {
     downloadError: { a: false, b: false },
     downloadTimers: { a: 0, b: 0 },
     stale: { a: false, b: false },
+    mediaError: { a: false, b: false },
     runFailed: false,
   };
 
@@ -967,8 +1282,19 @@ function createCompareViewer(node) {
 
   const currentRef = (side) => {
     const sideData = state.payload[side];
+    if (sideData.kind === "video") return sideData.ref || null;
+    if (sideData.kind !== "image") return null;
     const index = side === "a" ? state.indexA : state.indexB;
     return sideData.images[index] || null;
+  };
+
+  const formatTime = (seconds) => {
+    const value = Math.max(0, Number(seconds) || 0);
+    const totalCentis = Math.round(value * 100);
+    const minutes = Math.floor(totalCentis / 6000);
+    const secs = Math.floor((totalCentis % 6000) / 100);
+    const centis = totalCentis % 100;
+    return `${minutes}:${String(secs).padStart(2, "0")}.${String(centis).padStart(2, "0")}`;
   };
 
   const persistState = () => {
@@ -1091,8 +1417,11 @@ function createCompareViewer(node) {
   const applyView = () => {
     const view = currentView();
     const transform = `translate3d(${view.panX}px, ${view.panY}px, 0) scale(${view.zoom})`;
-    for (const image of [state.overlayImgA, state.overlayImgB, state.splitImgA, state.splitImgB]) {
-      image.style.transform = transform;
+    for (const element of [
+      state.overlayImgA, state.overlayImgB, state.splitImgA, state.splitImgB,
+      state.videos.a, state.videos.b,
+    ]) {
+      element.style.transform = transform;
     }
     const zoomed = view.zoom > 1.0001;
     state.stage.classList.toggle("is-zoomed", zoomed && !state.panning);
@@ -1163,22 +1492,484 @@ function createCompareViewer(node) {
     }
   };
 
-  // 清空一侧预览（断线或加载失败）；stale 表示旧预览已失效，需要在空态/角标中提示重跑。
-  const clearSide = (side, { stale = false, render = true } = {}) => {
-    const hadContent = state.payload[side].images.length > 0
+  // ---- 视频媒体层与播放同步 ----
+  const sideKind = (side) => state.payload[side].kind;
+  const hasPlayableVideo = (side) => {
+    const sideData = state.payload[side];
+    return sideData.kind === "video"
+      && Boolean(sideData.ref)
+      && !state.stale[side]
+      && !state.mediaError[side];
+  };
+  const videoSides = () => ["a", "b"].filter(hasPlayableVideo);
+
+  const sideFps = (side) => {
+    const fps = Number(state.payload[side].fps);
+    return Number.isFinite(fps) && fps > 0 ? fps : 24;
+  };
+
+  const sideDuration = (side) => {
+    const sideData = state.payload[side];
+    const duration = Number(sideData.duration);
+    if (Number.isFinite(duration) && duration > 0) return duration;
+    const video = state.videos[side];
+    const mediaDuration = Number(video?.duration);
+    return Number.isFinite(mediaDuration) && mediaDuration > 0 ? mediaDuration : 0;
+  };
+
+  const playbackDuration = () => {
+    const sides = videoSides();
+    if (!sides.length) return 0;
+    return Math.max(...sides.map((side) => sideDuration(side)));
+  };
+
+  const resetVideo = (side) => {
+    const video = state.videos[side];
+    if (!video) return;
+    try {
+      video.pause();
+    } catch (error) {
+      // 忽略暂停失败
+    }
+    if (video.dataset.src || video.getAttribute("src")) {
+      delete video.dataset.src;
+      video.removeAttribute("src");
+      try {
+        video.load();
+      } catch (error) {
+        // 忽略重置失败
+      }
+    }
+    video.hidden = true;
+    try {
+      video.currentTime = 0;
+    } catch (error) {
+      // 无媒体源时设置 currentTime 可能抛错
+    }
+  };
+
+  const stopTicking = () => {
+    if (state.playback.raf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(state.playback.raf);
+    }
+    state.playback.raf = 0;
+  };
+
+  const masterTime = () => {
+    const sides = videoSides();
+    if (!sides.length) return 0;
+    if (sides.length === 1) {
+      const video = state.videos[sides[0]];
+      return Number.isFinite(video?.currentTime) ? video.currentTime : 0;
+    }
+    const videoA = state.videos.a;
+    const videoB = state.videos.b;
+    const durationA = sideDuration("a");
+    const durationB = sideDuration("b");
+    const aDone = durationA > 0 && (videoA.ended || videoA.currentTime >= durationA - 1 / sideFps("a"));
+    const bDone = durationB > 0 && (videoB.ended || videoB.currentTime >= durationB - 1 / sideFps("b"));
+    // A 为主时钟；A 较短并已到末尾后改以 B 为主时钟，保证较长一侧继续推进。
+    if (aDone && !bDone) return videoB.currentTime;
+    if (bDone && !aDone) return videoA.currentTime;
+    if (aDone && bDone) return Math.max(durationA, durationB);
+    return videoA.currentTime;
+  };
+
+  const seekAll = (time) => {
+    for (const side of videoSides()) {
+      const video = state.videos[side];
+      const duration = sideDuration(side);
+      const target = duration > 0
+        ? clamp(time, 0, Math.max(0, duration - 0.0005))
+        : Math.max(0, Number(time) || 0);
+      try {
+        video.currentTime = target;
+      } catch (error) {
+        // 忽略定位错误
+      }
+    }
+    return time;
+  };
+
+  const syncTolerance = () => {
+    const sides = videoSides();
+    let fps = Infinity;
+    for (const side of sides) fps = Math.min(fps, sideFps(side));
+    return 0.5 / (Number.isFinite(fps) ? fps : 24);
+  };
+
+  // 播放中以 A 为主时钟按时间同步 B；只有偏差超过半帧阈值才 seek，避免高频抖动。
+  const syncVideos = () => {
+    const sides = videoSides();
+    if (sides.length < 2 || state.scrubbing) return;
+    const time = masterTime();
+    if (!Number.isFinite(time)) return;
+    const threshold = syncTolerance();
+    for (const side of sides) {
+      const video = state.videos[side];
+      const duration = sideDuration(side);
+      const fps = sideFps(side);
+      if (duration > 0 && time >= duration - 0.5 / fps) {
+        // 较短一侧已到末尾：停在末帧并暂停，避免被反复 seek 到超出时长的位置。
+        if (!video.paused) {
+          try {
+            video.pause();
+          } catch (error) {
+            // 忽略
+          }
+        }
+        const lastFrameTime = Math.max(0, duration - 1 / fps);
+        if (!video.seeking && Math.abs(video.currentTime - lastFrameTime) > threshold) {
+          try {
+            video.currentTime = lastFrameTime;
+          } catch (error) {
+            // 忽略
+          }
+        }
+        continue;
+      }
+      if (video.seeking) continue;
+      if (Math.abs(video.currentTime - time) > threshold) {
+        try {
+          video.currentTime = clamp(time, 0, Math.max(0, duration - 0.0005));
+        } catch (error) {
+          // 忽略
+        }
+      }
+    }
+  };
+
+  const updateNotice = () => {
+    const lang = currentLanguage();
+    const strings = STRINGS[lang];
+    const prefix = (side) => (lang === "zh" ? `image-${side}：` : `image-${side}: `);
+    const parts = [];
+    const anyMedia = Boolean(currentRef("a") || currentRef("b"));
+    for (const side of ["a", "b"]) {
+      const sideData = state.payload[side];
+      if (sideData.kind === "image" && sideData.fallback) {
+        parts.push(`${prefix(side)}${strings.videoUnavailable(sideData.total)}`);
+      }
+      // 两侧都没有可用媒体时由空态正文显示错误，避免重复提示。
+      if (state.mediaError[side] && anyMedia) {
+        parts.push(`${prefix(side)}${strings.mediaError}`);
+      }
+      if (sideData.kind === "video") {
+        if (sideData.downscaled) {
+          parts.push(strings.downscaled(
+            side, sideData.source_width, sideData.source_height, sideData.width, sideData.height,
+          ));
+        }
+        if (sideData.mixed_sizes) parts.push(strings.mixedSizes(side));
+        if (sideData.truncated) parts.push(strings.truncated(side, sideData.frame_count, sideData.total));
+      }
+    }
+    const sideA = state.payload.a;
+    const sideB = state.payload.b;
+    if (sideA.kind === "video" && sideB.kind === "video"
+      && !state.mediaError.a && !state.mediaError.b) {
+      const tolerance = 0.5 / Math.min(sideFps("a"), sideFps("b"));
+      if (Math.abs(sideDuration("a") - sideDuration("b")) > tolerance) {
+        parts.push(strings.durationMismatch);
+      }
+    }
+    state.notice.textContent = parts.join(lang === "zh" ? "；" : "; ");
+    state.notice.hidden = parts.length === 0;
+  };
+
+  const playbackFrameCount = (sides) => Math.max(1, ...sides.map((side) => {
+    const count = Number(state.payload[side].frame_count);
+    if (count > 0) return count;
+    return Math.round(sideDuration(side) * sideFps(side)) || 1;
+  }));
+
+  const updatePlaybackUI = (forcedTime) => {
+    const sides = videoSides();
+    const showBar = sides.length > 0;
+    state.playbackBar.hidden = !showBar;
+    if (!showBar) {
+      if (state.playback.playing) {
+        state.playback.playing = false;
+        stopTicking();
+      }
+      state.playback.wasPlaying = false;
+      state.scrubbing = false;
+      return;
+    }
+    const strings = STRINGS[currentLanguage()];
+    const duration = playbackDuration();
+    const time = Number.isFinite(forcedTime)
+      ? forcedTime
+      : (state.scrubbing ? Number(state.timeline.value) : masterTime());
+    const shownTime = clamp(Number.isFinite(time) ? time : 0, 0, Math.max(duration, 0));
+    state.timeline.max = String(Math.max(duration, 0.001));
+    if (!state.scrubbing) state.timeline.value = String(shownTime);
+    state.timeline.disabled = !(duration > 0);
+    state.timeLabel.textContent = `${formatTime(shownTime)} / ${formatTime(duration)}`;
+
+    const master = sides.includes("a") ? "a" : "b";
+    const fps = sideFps(master);
+    const frameCount = playbackFrameCount(sides);
+    const frame = clamp(Math.floor(shownTime * fps + 1e-3), 0, frameCount - 1);
+    state.frameLabel.textContent = `${frame + 1}/${frameCount}`;
+
+    const playing = state.playback.playing;
+    state.playIcon.innerHTML = playing ? PAUSE_ICON : PLAY_ICON;
+    const playTitle = playing ? strings.pause : strings.play;
+    state.playButton.title = playTitle;
+    state.playButton.setAttribute("aria-label", playTitle);
+    state.playButton.setAttribute("aria-pressed", playing ? "true" : "false");
+    state.playButton.classList.toggle("is-on", playing);
+    state.stepPrevBtn.title = strings.batchPrev;
+    state.stepPrevBtn.setAttribute("aria-label", strings.batchPrev);
+    state.stepNextBtn.title = strings.batchNext;
+    state.stepNextBtn.setAttribute("aria-label", strings.batchNext);
+    state.stepPrevBtn.disabled = frame <= 0;
+    state.stepNextBtn.disabled = frame >= frameCount - 1;
+    state.timeline.title = strings.timelineTitle;
+    state.timeline.setAttribute("aria-label", strings.timelineTitle);
+    state.speedButton.textContent = `${state.playback.speed}×`;
+    state.speedButton.title = strings.speedTitle;
+    state.speedButton.setAttribute("aria-label", strings.speedTitle);
+    state.speedButton.classList.toggle("is-on", state.playback.speed !== 1);
+    state.loopButton.classList.toggle("is-on", state.playback.loop);
+    state.loopButton.setAttribute("aria-pressed", state.playback.loop ? "true" : "false");
+    const loopTitle = state.playback.loop ? strings.loopOnTitle : strings.loopOffTitle;
+    state.loopButton.title = loopTitle;
+    state.loopButton.setAttribute("aria-label", loopTitle);
+  };
+
+  const playAll = () => {
+    const sides = videoSides();
+    if (!sides.length) return;
+    const duration = playbackDuration();
+    const time = masterTime();
+    const allAtEnd = duration > 0 && sides.every((side) => {
+      const video = state.videos[side];
+      const sideEnd = sideDuration(side);
+      return video.ended || (sideEnd > 0 && video.currentTime >= sideEnd - 0.02);
+    });
+    const restart = allAtEnd || (duration > 0 && time >= duration - 0.02);
+    if (restart) seekAll(0);
+    const startTime = restart ? 0 : time;
+    state.playback.playing = true;
+    const attempts = [];
+    for (const side of sides) {
+      const video = state.videos[side];
+      const sideEnd = sideDuration(side);
+      video.playbackRate = state.playback.speed;
+      if (sideEnd > 0 && startTime >= sideEnd - 0.001 && duration > sideEnd + 0.001) {
+        // 较短一侧停在末帧：不调用 play()（会从头重启），等待循环或重新定位。
+        try {
+          video.pause();
+        } catch (error) {
+          // 忽略
+        }
+        continue;
+      }
+      try {
+        const promise = video.play();
+        if (promise && typeof promise.then === "function") {
+          attempts.push(promise.then(() => true).catch(() => false));
+        } else {
+          attempts.push(Promise.resolve(true));
+        }
+      } catch (error) {
+        attempts.push(Promise.resolve(false));
+      }
+    }
+    if (attempts.length) {
+      Promise.all(attempts).then((results) => {
+        // 所有 play() 都被浏览器拒绝（例如不支持自动播放）时回到暂停态。
+        if (state.playback.playing && results.length && results.every((ok) => !ok)) {
+          pauseAll();
+        }
+      });
+    }
+    startTicking();
+    updatePlaybackUI();
+  };
+
+  const pauseAll = ({ quiet = false } = {}) => {
+    state.playback.playing = false;
+    for (const side of videoSides()) {
+      try {
+        state.videos[side].pause();
+      } catch (error) {
+        // 忽略
+      }
+    }
+    stopTicking();
+    if (!quiet) updatePlaybackUI();
+  };
+
+  const tick = () => {
+    if (!state.playback.playing) {
+      state.playback.raf = 0;
+      return;
+    }
+    if (state.scrubbing) {
+      state.playback.raf = requestAnimationFrame(tick);
+      return;
+    }
+    const sides = videoSides();
+    if (!sides.length) {
+      state.playback.playing = false;
+      state.playback.raf = 0;
+      updatePlaybackUI();
+      return;
+    }
+    const now = typeof performance !== "undefined" && performance.now
+      ? performance.now()
+      : Date.now();
+    if (now - state.playback.lastSyncAt >= SYNC_CHECK_INTERVAL_MS) {
+      state.playback.lastSyncAt = now;
+      syncVideos();
+    }
+    const duration = playbackDuration();
+    const endedAll = duration > 0 && sides.every((side) => {
+      const video = state.videos[side];
+      const sideEnd = sideDuration(side);
+      return video.ended || (sideEnd > 0 && video.currentTime >= sideEnd - 0.02);
+    });
+    if (endedAll) {
+      if (state.playback.loop) {
+        seekAll(0);
+        playAll();
+      } else {
+        state.playback.playing = false;
+        for (const side of sides) {
+          try {
+            state.videos[side].pause();
+          } catch (error) {
+            // 忽略
+          }
+        }
+        state.playback.raf = 0;
+        updatePlaybackUI(duration);
+        renderChrome();
+        return;
+      }
+    } else {
+      updatePlaybackUI();
+    }
+    state.playback.raf = requestAnimationFrame(tick);
+  };
+
+  const startTicking = () => {
+    if (state.playback.raf || typeof requestAnimationFrame !== "function") return;
+    state.playback.lastSyncAt = 0;
+    state.playback.raf = requestAnimationFrame(tick);
+  };
+
+  const stepFrame = (delta) => {
+    const sides = videoSides();
+    if (!sides.length) return;
+    if (state.playback.playing) pauseAll({ quiet: true });
+    const master = sides.includes("a") ? "a" : "b";
+    const fps = sideFps(master);
+    const frameCount = playbackFrameCount(sides);
+    const currentFrame = clamp(Math.floor(masterTime() * fps + 1e-3), 0, frameCount - 1);
+    const nextFrame = clamp(currentFrame + delta, 0, frameCount - 1);
+    seekAll(nextFrame / fps);
+    updatePlaybackUI(nextFrame / fps);
+  };
+
+  // 清空一侧预览（断线或加载失败）；stale 表示预览文件失效，mediaError 表示文件存在但无法解码/播放。
+  const clearSide = (side, { stale = false, mediaError = false, render = true } = {}) => {
+    const sideData = state.payload[side];
+    const hadContent = sideData.kind !== "empty"
       || state.stale[side]
+      || state.mediaError[side]
       || state.downloading[side]
       || state.downloadError[side];
+    resetVideo(side);
     state.payload[side] = emptySide();
     if (side === "a") state.indexA = 0;
     else state.indexB = 0;
     state.stale[side] = stale;
+    state.mediaError[side] = mediaError;
     resetSideDownload(side);
+    if (state.playback.playing && !videoSides().length) {
+      state.playback.playing = false;
+      stopTicking();
+    }
     if (render && hadContent) {
       renderChrome();
       renderImages();
     }
     return hadContent;
+  };
+
+  // 视频元素复用：按当前布局放进滑动裁剪层（layerA/B）或分屏 pane（paneViewA/B）。
+  const placeVideo = (side, overlayMode) => {
+    const video = state.videos[side];
+    if (!hasPlayableVideo(side)) {
+      resetVideo(side);
+      return;
+    }
+    const slot = overlayMode
+      ? (side === "a" ? layerA : layerB)
+      : (side === "a" ? paneViewA : paneViewB);
+    if (video.parentElement !== slot) {
+      const wasPlaying = state.playback.playing && !video.paused;
+      slot.insertBefore(video, slot.firstChild);
+      if (wasPlaying) {
+        try {
+          const promise = video.play();
+          if (promise?.catch) promise.catch(() => {});
+        } catch (error) {
+          // 忽略重新挂载后的播放失败
+        }
+      }
+    }
+    const url = mediaUrl(state.payload[side].ref);
+    if (video.dataset.src !== url) {
+      video.dataset.src = url;
+      video.src = url;
+      try {
+        video.load();
+      } catch (error) {
+        // 忽略加载调用失败
+      }
+    }
+    video.hidden = false;
+    video.muted = true;
+    video.loop = false;
+    try {
+      video.playbackRate = state.playback.speed;
+    } catch (error) {
+      // 忽略播放速率设置失败
+    }
+  };
+
+  // 视频加载/解码失败：文件仍在 → mediaError（无法解码/播放）；文件不存在 → stale（预览失效）。
+  const handleVideoError = async (side) => {
+    const video = state.videos[side];
+    if (!video || !video.dataset.src) return;
+    // 已被新的 src 替换后迟到的旧 error 事件：error 属性会被重置为 null。
+    if (!video.error) return;
+    const sideData = state.payload[side];
+    if (sideData.kind !== "video" || !sideData.ref) return;
+    const expectedUrl = mediaUrl(sideData.ref);
+    if (video.dataset.src !== expectedUrl) return;
+    let fileExists = false;
+    try {
+      const response = await fetch(expectedUrl, {
+        headers: { Range: "bytes=0-0" },
+        cache: "no-store",
+      });
+      fileExists = Boolean(
+        response && (response.ok || response.status === 206 || response.status === 416),
+      );
+    } catch (error) {
+      fileExists = false;
+    }
+    const current = state.payload[side];
+    if (current.kind !== "video" || !current.ref || mediaUrl(current.ref) !== expectedUrl) return;
+    if (video.dataset.src !== expectedUrl) return;
+    if (fileExists) clearSide(side, { mediaError: true });
+    else clearSide(side, { stale: true });
   };
 
   const imageSides = new Map([
@@ -1197,9 +1988,20 @@ function createCompareViewer(node) {
     });
     image.addEventListener("error", () => {
       if (image.hidden) return;
+      if (sideKind(side) !== "image") return;
       if (!state.payload[side].images.length) return;
       // 预览临时文件失效：丢弃该侧元数据，避免继续显示假帧数/可点下载，也不遮挡另一侧。
       clearSide(side, { stale: true });
+    });
+  }
+
+  for (const side of ["a", "b"]) {
+    const video = state.videos[side];
+    video.addEventListener("loadedmetadata", () => updatePlaybackUI());
+    video.addEventListener("loadeddata", () => updatePlaybackUI());
+    video.addEventListener("ended", () => updatePlaybackUI());
+    video.addEventListener("error", () => {
+      handleVideoError(side);
     });
   }
 
@@ -1372,11 +2174,34 @@ function createCompareViewer(node) {
       caption.el.classList.toggle("is-linked", linkedActive && showBatch);
       // 独立态翻页器略降明度作为弱提示，几何样式与联动态完全一致。
       caption.batch.classList.toggle("is-dim", showBatch && !linkedActive);
-      caption.meta.textContent = hasImage
-        ? (ref.width > 0 && ref.height > 0 ? `${ref.width} × ${ref.height}` : "")
-        : (state.stale[side]
-          ? strings.stale
-          : (state.connected[side] ? strings.connected : strings.notConnected));
+      if (sideData.kind === "video" && ref) {
+        const parts = [];
+        if (ref.width > 0 && ref.height > 0) parts.push(`${ref.width} × ${ref.height}`);
+        parts.push(`${sideData.fps} fps`);
+        if (sideData.truncated) parts.push(`${sideData.frame_count}/${sideData.total}`);
+        caption.meta.textContent = parts.join(" · ");
+        const details = [];
+        if (ref.width > 0 && ref.height > 0) details.push(`${ref.width} × ${ref.height}`);
+        details.push(`${sideData.fps} fps`);
+        details.push(strings.framesTitle(sideData.frame_count));
+        if (sideData.truncated) {
+          details.push(strings.truncatedTitle(sideData.frame_count, sideData.total));
+        }
+        if (sideData.downscaled) {
+          details.push(strings.downscaledTitle(sideData.source_width, sideData.source_height));
+        }
+        if (sideData.mixed_sizes) details.push(strings.mixedTitle);
+        caption.el.title = details.join(" · ");
+      } else {
+        caption.meta.textContent = hasImage
+          ? (ref.width > 0 && ref.height > 0 ? `${ref.width} × ${ref.height}` : "")
+          : (state.mediaError[side]
+            ? strings.mediaErrorShort
+            : (state.stale[side]
+              ? strings.stale
+              : (state.connected[side] ? strings.connected : strings.notConnected)));
+        caption.el.removeAttribute("title");
+      }
       caption.batch.hidden = !showBatch;
       if (showBatch) {
         caption.count.textContent = `${index + 1}/${previewCount}`;
@@ -1399,7 +2224,11 @@ function createCompareViewer(node) {
         : (hasError ? strings.downloadFailed : strings.download(side));
       const downloadHint = isDownloading
         ? strings.downloading
-        : (hasError ? strings.downloadFailed : strings.downloadTitle(side));
+        : (hasError
+          ? strings.downloadFailed
+          : (sideData.kind === "video"
+            ? strings.downloadVideoTitle(side)
+            : strings.downloadTitle(side)));
       download.button.title = downloadHint;
       download.button.setAttribute("aria-label", downloadHint);
       download.button.disabled = !hasImage || isDownloading;
@@ -1414,12 +2243,15 @@ function createCompareViewer(node) {
     const hasAnyImage = Boolean(currentRef("a") || currentRef("b"));
     let emptyLabel = strings.empty;
     if (state.stale.a || state.stale.b) emptyLabel = strings.stale;
+    else if (state.mediaError.a || state.mediaError.b) emptyLabel = strings.mediaError;
     else if (state.runFailed && anyConnected && !hasAnyImage) emptyLabel = strings.runFailed;
     else if (anyConnected) emptyLabel = strings.pendingRun;
     state.emptyText.textContent = emptyLabel;
     if (state.stage.getAttribute("role") === "slider") {
       state.stage.setAttribute("aria-label", strings.stageLabel);
     }
+    updateNotice();
+    updatePlaybackUI();
   };
 
   const renderImages = () => {
@@ -1445,25 +2277,32 @@ function createCompareViewer(node) {
       for (const image of [state.overlayImgA, state.overlayImgB, state.splitImgA, state.splitImgB]) {
         setImage(image, null, "");
       }
+      for (const side of ["a", "b"]) resetVideo(side);
       state.panning = false;
       applySplit();
       clampView();
       applyView();
+      updatePlaybackUI();
       return;
     }
 
+    // 图像与视频共用同一舞台：图像用 <img>，视频用复用的 <video>；截图/视频不混在同一侧。
+    const imgRefA = sideKind("a") === "image" ? refA : null;
+    const imgRefB = sideKind("b") === "image" ? refB : null;
     if (overlayMode) {
-      setImage(state.overlayImgA, hasA ? refA : null, "image-a");
-      setImage(state.overlayImgB, hasB ? refB : null, "image-b");
+      setImage(state.overlayImgA, imgRefA, "image-a");
+      setImage(state.overlayImgB, imgRefB, "image-b");
       state.splitImgA.hidden = true;
       state.splitImgB.hidden = true;
     } else {
-      setImage(state.splitImgA, refA, "image-a");
-      setImage(state.splitImgB, refB, "image-b");
+      setImage(state.splitImgA, imgRefA, "image-a");
+      setImage(state.splitImgB, imgRefB, "image-b");
       state.splitView.classList.toggle("is-vertical", state.mode === "top_bottom");
       state.overlayImgA.hidden = true;
       state.overlayImgB.hidden = true;
     }
+    placeVideo("a", overlayMode);
+    placeVideo("b", overlayMode);
 
     if (canCompare && state.mode === "slide") {
       state.stage.setAttribute("role", "slider");
@@ -1480,6 +2319,7 @@ function createCompareViewer(node) {
     applySplit();
     clampView();
     applyView();
+    updatePlaybackUI();
   };
 
   const setMode = (mode) => {
@@ -1535,6 +2375,14 @@ function createCompareViewer(node) {
 
   const setPayload = (raw, { resetIndex = false } = {}) => {
     const nextPayload = normalizePayload(raw);
+    const previous = state.payload;
+    const videoReplaced = ["a", "b"].some((side) => {
+      const before = previous[side];
+      const after = nextPayload[side];
+      if (before.kind !== "video" && after.kind !== "video") return false;
+      if (before.kind !== after.kind) return true;
+      return before.kind === "video" && before.ref?.filename !== after.ref?.filename;
+    });
     if (resetIndex) {
       state.indexA = 0;
       state.indexB = 0;
@@ -1551,8 +2399,17 @@ function createCompareViewer(node) {
         if (bChanged) state.indexB = 0;
       }
     }
+    if (videoReplaced) {
+      // 新生成的预览视频替换旧视频：停止播放并从起点重新开始（不延续上一次播放位置）。
+      state.playback.playing = false;
+      state.scrubbing = false;
+      state.playback.wasPlaying = false;
+      stopTicking();
+      for (const side of ["a", "b"]) resetVideo(side);
+    }
     state.payload = nextPayload;
     state.stale = { a: false, b: false };
+    state.mediaError = { a: false, b: false };
     state.runFailed = false;
     state.indexA = clamp(state.indexA, 0, Math.max(0, state.payload.a.images.length - 1));
     state.indexB = clamp(state.indexB, 0, Math.max(0, state.payload.b.images.length - 1));
@@ -1758,15 +2615,47 @@ function createCompareViewer(node) {
     renderChrome();
 
     try {
-      const response = await fetch(mediaUrl(ref), { cache: "no-store" });
-      if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
-      const blob = await response.blob();
       const sideData = state.payload[side];
-      const index = side === "a" ? state.indexA : state.indexB;
-      const multiple = sideData.images.length > 1 || sideData.total > 1;
-      const filename = multiple
-        ? `image-${side}_${String(index + 1).padStart(2, "0")}.png`
-        : `image-${side}.png`;
+      let blob;
+      let filename;
+      if (sideData.kind === "video") {
+        // 当前帧下载：从 <video> 当前画面导出 PNG（来自视频预览，非无损原始帧）。
+        const video = state.videos[side];
+        if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+          throw new Error("video frame is not ready");
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        const context = canvas.getContext("2d");
+        if (!context) throw new Error("2d context unavailable");
+        context.drawImage(video, 0, 0, canvas.width, canvas.height);
+        blob = await new Promise((resolve, reject) => {
+          try {
+            canvas.toBlob((result) => {
+              if (result) resolve(result);
+              else reject(new Error("toBlob failed"));
+            }, "image/png");
+          } catch (error) {
+            reject(error);
+          }
+        });
+        const fps = sideFps(side);
+        const frameCount = Math.max(1, Number(sideData.frame_count) || 1);
+        const frameIndex = clamp(
+          Math.floor((video.currentTime || 0) * fps + 1e-3), 0, frameCount - 1,
+        );
+        filename = `image-${side}_frame_${String(frameIndex + 1).padStart(4, "0")}.png`;
+      } else {
+        const response = await fetch(mediaUrl(ref), { cache: "no-store" });
+        if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+        blob = await response.blob();
+        const index = side === "a" ? state.indexA : state.indexB;
+        const multiple = sideData.images.length > 1 || sideData.total > 1;
+        filename = multiple
+          ? `image-${side}_${String(index + 1).padStart(2, "0")}.png`
+          : `image-${side}.png`;
+      }
       const url = URL.createObjectURL(blob);
       try {
         const link = document.createElement("a");
@@ -1802,6 +2691,86 @@ function createCompareViewer(node) {
     });
   }
 
+  // ---- 播放控制条交互 ----
+  const beginScrub = () => {
+    if (state.scrubbing) return;
+    state.scrubbing = true;
+    state.playback.wasPlaying = state.playback.playing;
+    for (const side of videoSides()) {
+      try {
+        state.videos[side].pause();
+      } catch (error) {
+        // 忽略
+      }
+    }
+  };
+
+  const finishScrub = () => {
+    if (!state.scrubbing) return;
+    state.scrubbing = false;
+    const time = Number(state.timeline.value);
+    seekAll(time);
+    const resume = state.playback.wasPlaying;
+    state.playback.wasPlaying = false;
+    if (resume) {
+      playAll();
+    } else {
+      state.playback.playing = false;
+      updatePlaybackUI(time);
+    }
+  };
+
+  state.playButton.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (state.playback.playing) pauseAll();
+    else playAll();
+    state.playButton.blur();
+  });
+  state.stepPrevBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    stepFrame(-1);
+    state.stepPrevBtn.blur();
+  });
+  state.stepNextBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    stepFrame(1);
+    state.stepNextBtn.blur();
+  });
+  state.timeline.addEventListener("pointerdown", (event) => {
+    event.stopPropagation();
+    beginScrub();
+  });
+  state.timeline.addEventListener("input", () => {
+    if (!state.scrubbing) beginScrub();
+    const time = Number(state.timeline.value);
+    seekAll(time);
+    updatePlaybackUI(time);
+  });
+  state.timeline.addEventListener("change", finishScrub);
+  state.timeline.addEventListener("pointerup", finishScrub);
+  state.timeline.addEventListener("pointercancel", finishScrub);
+  state.speedButton.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const index = PLAYBACK_SPEEDS.indexOf(state.playback.speed);
+    const next = PLAYBACK_SPEEDS[(index + 1) % PLAYBACK_SPEEDS.length];
+    state.playback.speed = next;
+    for (const side of videoSides()) {
+      try {
+        state.videos[side].playbackRate = next;
+      } catch (error) {
+        // 忽略
+      }
+    }
+    updatePlaybackUI();
+    state.speedButton.blur();
+  });
+  state.loopButton.addEventListener("click", (event) => {
+    event.stopPropagation();
+    state.playback.loop = !state.playback.loop;
+    updatePlaybackUI();
+    state.loopButton.blur();
+  });
+
   const restoreFromProperties = () => {
     const saved = node.properties?.[STATE_KEY] || {};
     if (MODES.includes(saved.mode)) state.mode = saved.mode;
@@ -1812,10 +2781,16 @@ function createCompareViewer(node) {
     state.linked = saved.linked !== false;
     state.indexA = 0;
     state.indexB = 0;
-    // 预览帧存放在 ComfyUI temp 目录，重启/清理后不可访问；因此预览只在当前会话有效，
+    // 预览媒体（PNG / MP4）存放在 ComfyUI temp 目录，重启/清理后不可访问；因此预览只在当前会话有效，
     // 不随工作流持久化，打开旧工作流时清掉历史遗留的 payload 元数据。
+    state.playback.playing = false;
+    state.scrubbing = false;
+    state.playback.wasPlaying = false;
+    stopTicking();
+    for (const side of ["a", "b"]) resetVideo(side);
     state.payload = normalizePayload(null);
     state.stale = { a: false, b: false };
+    state.mediaError = { a: false, b: false };
     state.runFailed = false;
     if (node.properties && Object.prototype.hasOwnProperty.call(node.properties, PAYLOAD_KEY)) {
       delete node.properties[PAYLOAD_KEY];
@@ -1850,8 +2825,12 @@ function createCompareViewer(node) {
     dispose: () => {
       window.removeEventListener("wheel", captureAltWheel, true);
       window.removeEventListener("keydown", captureAltKey, true);
+      state.playback.playing = false;
+      state.scrubbing = false;
+      stopTicking();
       for (const side of ["a", "b"]) {
         if (state.downloadTimers[side]) clearTimeout(state.downloadTimers[side]);
+        resetVideo(side);
       }
     },
   });

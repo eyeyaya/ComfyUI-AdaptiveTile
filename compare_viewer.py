@@ -2,38 +2,45 @@
 
 节点本身是 OUTPUT_NODE，同时把 image_a / image_b 原样透传到输出槽：
   - 输入同时兼容单图 / 多帧 batch 与 List 链路（逐块列表）：List 项会按帧
-    展平用于节点内预览，两侧各自独立切换当前帧，最多预览前 MAX_BATCH_PREVIEWS 帧；
+    展平用于预览；单帧生成 PNG，2 帧及以上按 fps 编码为 MP4 序列预览
+    （编码不可用时降级为首帧 PNG）；超大画布（长边超过
+    ``media_preview.MAX_PREVIEW_EDGE``）仅在预览视频中按长边等比缩小；
   - 输出槽保持输入容器形态（Batch 为单元素 list、List 原样），不缩放、不裁剪、
     不复制；未连接一侧按列表输出约定返回 [None]；
   - 作为上游节点：输出就是原始输入张量 / 列表，可以继续接到 Merge、Save Image、
-    ImageBlend 等下游节点。
+    ImageBlend 等下游节点；
+  - 预览 payload 只在当前会话有效（v2），不写入节点 properties。
 """
-
-import os
-import uuid
-
-import numpy as np
-from PIL import Image
 
 import folder_paths
 
+try:
+    from . import media_preview
+    from .node_utils import unwrap_single_input as _unwrap_single_input
+except ImportError:  # 兼容测试中以顶层模块方式加载本文件
+    import media_preview
+    from node_utils import unwrap_single_input as _unwrap_single_input
+
 UI_KEY = "adaptive_compare"
-MAX_BATCH_PREVIEWS = 10
-TEMP_PREFIX = "adaptive_compare"
+TEMP_PREFIX = media_preview.TEMP_PREFIX
+MAX_PREVIEW_FRAMES = media_preview.MAX_PREVIEW_FRAMES
+MAX_PREVIEW_SECONDS = media_preview.MAX_PREVIEW_SECONDS
+DEFAULT_FPS = media_preview.DEFAULT_FPS
 
-
-def _empty_side():
-    return {"images": [], "total": 0, "shown": 0}
+_frame_to_uint8 = media_preview.frame_to_uint8
 
 
 def _normalize_image_input(raw_input):
-    """把输入规范化为图像张量/数组列表（仅用于预览帧提取）。
+    """把输入规范化为帧容器列表（仅用于预览帧提取，不含 None）。
 
     兼容：
       - None -> []
       - ComfyUI INPUT_IS_LIST 传来的单元素 list（batch 上游）或扁平 list（List 上游）
       - 防御性嵌套 list，以及 list 中的 None
       - 直接 Python 调用传入的裸张量 / ndarray
+
+    每个元素保持为 3D 单帧 ``[H, W, C]`` 或 4D 批次 ``[B, H, W, C]``，
+    具体解析交给 ``media_preview``。
     """
     if raw_input is None:
         return []
@@ -59,103 +66,18 @@ def _passthrough_output(value):
     return [value]
 
 
-def _frame_to_uint8(frame):
-    """把单帧 IMAGE 张量转换成可保存为 PNG 的 uint8 数组。"""
-    if hasattr(frame, "detach"):
-        frame = frame.detach().cpu().float().numpy()
-    array = np.asarray(frame)
-    if array.ndim == 2:
-        array = array[..., None]
-    if array.ndim != 3:
-        raise ValueError("IMAGE 的每一帧必须是 [H, W, C] 三维数组。")
-
-    array = np.nan_to_num(
-        array.astype(np.float32, copy=False),
-        nan=0.0,
-        posinf=1.0,
-        neginf=0.0,
+def _build_side(raw_input, side, fps, temp_dir):
+    """规范化输入并生成一侧媒体 payload（空输入返回空侧）。"""
+    frames = _normalize_image_input(raw_input)
+    if not frames:
+        return {"kind": "empty"}
+    return media_preview.build_side_media(
+        frames,
+        side,
+        fps,
+        temp_dir=temp_dir,
+        crf=media_preview.DEFAULT_CRF,
     )
-    array = np.clip(array * 255.0, 0, 255).astype(np.uint8)
-
-    channels = array.shape[-1]
-    if channels == 1:
-        return array[..., 0]
-    if channels == 2:
-        return array[..., 0]
-    if channels >= 4:
-        return array[..., :4]
-    return array[..., :3]
-
-
-def _iter_preview_frames(tensors, max_frames):
-    """统计总帧数，并只对前 max_frames 帧做 uint8 转码。
-
-    每个元素可以是 3D 单帧 ``[H, W, C]`` 或 4D 批次 ``[B, H, W, C]``；
-    列表项允许尺寸不同、也可以自带多帧。遍历所有元素只为读取 shape 统计总数，
-    不对未预览帧做切片拷贝或像素转换。
-    """
-    total = 0
-    previews = []
-    for image in tensors:
-        shape = getattr(image, "shape", None)
-        if shape is None:
-            image = np.asarray(image)
-            shape = image.shape
-        ndim = len(shape)
-        if ndim == 3:
-            count = 1
-            get_frame = lambda _index, frame=image: frame
-        elif ndim == 4:
-            count = int(shape[0])
-            get_frame = lambda index, batch=image: batch[index]
-        else:
-            raise ValueError("IMAGE 输入必须是 [B, H, W, C] 或 [H, W, C]。")
-        if count <= 0:
-            continue
-        total += count
-        remaining = max_frames - len(previews)
-        if remaining > 0:
-            for index in range(min(count, remaining)):
-                previews.append(_frame_to_uint8(get_frame(index)))
-    return total, previews
-
-
-def _save_side(image, side):
-    """把一侧输入的预览帧保存到 temp，并返回元数据。"""
-    tensors = _normalize_image_input(image)
-    if not tensors:
-        return _empty_side()
-
-    total, previews = _iter_preview_frames(tensors, MAX_BATCH_PREVIEWS)
-    if total <= 0:
-        return _empty_side()
-
-    temp_dir = folder_paths.get_temp_directory()
-    os.makedirs(temp_dir, exist_ok=True)
-
-    token = uuid.uuid4().hex[:12]
-    shown = len(previews)
-    images = []
-    for index, array in enumerate(previews):
-        if total > 1:
-            filename = f"{TEMP_PREFIX}_{side}_{index + 1:02d}_{token}.png"
-        else:
-            filename = f"{TEMP_PREFIX}_{side}_{token}.png"
-        Image.fromarray(array).save(
-            os.path.join(temp_dir, filename),
-            format="PNG",
-            compress_level=4,
-        )
-        images.append({
-            "filename": filename,
-            "subfolder": "",
-            "type": "temp",
-            "width": int(array.shape[1]),
-            "height": int(array.shape[0]),
-            "index": index,
-        })
-
-    return {"images": images, "total": total, "shown": shown}
 
 
 class AdaptiveTileCompare:
@@ -172,6 +94,13 @@ class AdaptiveTileCompare:
                 "image_b": ("IMAGE", {
                     "tooltip": "右侧 / B 图，可选；支持单图、批次或逐块列表，在节点内显示为 image-b",
                 }),
+                "fps": ("INT", {
+                    "default": DEFAULT_FPS,
+                    "min": media_preview.MIN_FPS,
+                    "max": media_preview.MAX_FPS,
+                    "step": 1,
+                    "tooltip": "多帧序列播放预览的帧率（仅影响预览，不改变透传输出）",
+                }),
             },
         }
 
@@ -183,19 +112,23 @@ class AdaptiveTileCompare:
     OUTPUT_IS_LIST = (True, True)
     CATEGORY = "Adaptive Tile"
     DESCRIPTION = (
-        "在节点内对比两张图像（滑动 / 左右 / 上下），支持单图、批次与逐块列表，"
-        "可分别下载当前帧；输出槽原样透传 image_a 与 image_b。"
+        "在节点内对比两张图像 / 帧序列（滑动 / 左右 / 上下），支持单图、批次与逐块列表，"
+        "多帧序列按 fps 生成视频预览，可下载当前帧；输出槽原样透传 image_a 与 image_b。"
     )
     SEARCH_ALIASES = [
         "compare", "image compare", "comparer", "before after", "diff",
-        "对比", "图像对比", "对比查看",
+        "video compare", "对比", "图像对比", "对比查看",
     ]
 
-    def compare(self, image_a=None, image_b=None):
+    def compare(self, image_a=None, image_b=None, fps=None):
+        fps_value = media_preview.validate_fps(
+            _unwrap_single_input(fps, "fps", default=DEFAULT_FPS)
+        )
+        temp_dir = folder_paths.get_temp_directory()
         payload = {
-            "version": 1,
-            "a": _save_side(image_a, "a"),
-            "b": _save_side(image_b, "b"),
+            "version": media_preview.MEDIA_PAYLOAD_VERSION,
+            "a": _build_side(image_a, "a", fps_value, temp_dir),
+            "b": _build_side(image_b, "b", fps_value, temp_dir),
         }
         return {
             "ui": {UI_KEY: [payload]},

@@ -119,7 +119,9 @@
       "properties": {
         "Node name for S&R": "AdaptiveTileCompare"
       },
-      "widgets_values": []
+      "widgets_values": [
+        24
+      ]
     }
   ],
   "links": [
