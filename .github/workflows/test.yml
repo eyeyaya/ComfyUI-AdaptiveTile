@@ -35,6 +35,9 @@ jobs:
         run: |
           python -c "import av; from av.codec import Codec; Codec('libx264', 'w'); print('PyAV', av.__version__)"
 
+      - name: Check frontend JS syntax
+        run: node --check web/compare_viewer.js
+
       - name: Run all tests in one process
         shell: bash
         run: |
@@ -45,3 +48,27 @@ jobs:
             echo "::error::Some tests were skipped; CI requires the full suite to run."
             exit 1
           fi
+
+  ui-smoke:
+    name: Compare viewer UI smoke (headless Chrome)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies (numpy, Pillow, PyAV)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy pillow av
+
+      - name: Verify headless browser availability
+        run: |
+          google-chrome --version || chromium --version || chromium-browser --version
+
+      - name: Run headless Chrome UI smoke (zh + en)
+        run: python scripts/ui_smoke/run.py -v

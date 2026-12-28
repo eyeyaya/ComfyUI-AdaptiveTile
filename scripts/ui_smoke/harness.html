@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>AdaptiveTileCompare UI smoke</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #1b1b1b; }
+  #mount { width: 900px; height: 640px; }
+  #mount .atc-root { width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<div id="mount"></div>
+<script type="module">
+import { app } from "/scripts/app.js";
+
+const params = new URLSearchParams(location.search);
+const locale = params.get("locale") === "en" ? "en" : "zh";
+const zh = locale === "zh";
+app.ui.settings.settingsLookup["Comfy.Locale"] = {
+  value: zh ? "zh-CN" : "en",
+  onChange: null,
+};
+
+const L = zh
+  ? {
+      empty: "连接 A 和 B 后运行工作流即可对比",
+      downloadA: "下载 A",
+      downloadB: "下载 B",
+      downloadTitleA: "下载 A 当前帧（PNG）",
+      downloadVideoTitleA: "下载 A 当前预览帧（PNG，来自视频预览）",
+      rangeA: "第 3–7 帧（共 8 帧）",
+      truncatedB: "4 帧（共 6）",
+      outOfWindow: "第 8 帧不在当前预览窗口（第 3–7 帧）",
+      startApply: "已将起点设为第 8 帧，正在重新运行工作流",
+      startApplyFailed: "请手动重新运行",
+    }
+  : {
+      empty: "Connect A and B, then run the workflow to compare",
+      downloadA: "Download A",
+      downloadB: "Download B",
+      downloadTitleA: "Download the current A frame as PNG",
+      downloadVideoTitleA: "Download the current A preview frame as PNG (from the video preview)",
+      rangeA: "frames 3–7 of 8",
+      truncatedB: "4 of 6 frames",
+      outOfWindow: "Frame 8 is outside the current preview window (3–7)",
+      startApply: "Start set to frame 8; re-running the workflow",
+      startApplyFailed: "please re-run the workflow manually",
+    };
+
+const checks = [];
+const runtimeErrors = [];
+window.addEventListener("error", (event) => runtimeErrors.push(`error: ${event.message}`));
+window.addEventListener("unhandledrejection", (event) => runtimeErrors.push(`rejection: ${event.reason}`));
+const originalConsoleError = console.error.bind(console);
+console.error = (...args) => {
+  runtimeErrors.push(args.map((item) => String(item)).join(" "));
+  originalConsoleError(...args);
+};
+const check = (name, ok, detail = "") => {
+  checks.push({ name, ok: Boolean(ok), detail: String(detail ?? "") });
+};
+const wait = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms));
+const waitFor = async (fn, timeout = 10000, interval = 50) => {
+  const deadline = performance.now() + timeout;
+  while (performance.now() < deadline) {
+    try {
+      if (fn()) return true;
+    } catch (error) {
+      // 重试直到超时
+    }
+    await wait(interval);
+  }
+  return false;
+};
+
+const postResult = async (extra = {}) => {
+  const payload = { locale, checks, ...extra };
+  window.__result = payload;
+  await fetch("/result", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+};
+
+let fatal = null;
+try {
+  await import("/web/compare_viewer.js");
+  const ext = window.__adaptiveExt;
+  check("extension registered", Boolean(ext), ext?.name || "");
+
+  class FakeNode {
+    constructor() {
+      this.id = 1;
+      this.size = [560, 520];
+      this.properties = {};
+      this.widgets = [
+        { name: "fps", value: 12, callback() {}, options: {} },
+        { name: "preview_start", value: 1, callback() {}, options: {} },
+      ];
+      this.inputs = [{ name: "image_a", link: null }, { name: "image_b", link: null }];
+      this.outputs = [{ name: "image_a" }, { name: "image_b" }];
+      this.graph = { links: new Map(), change() {} };
+      this.mount = document.getElementById("mount");
+    }
+    addDOMWidget(name, type, element, options) {
+      const widget = { name, type, element, options: options || {} };
+      this.widgets.push(widget);
+      this.mount.appendChild(element);
+      return widget;
+    }
+    computeSize() { return [this.size[0], this.size[1]]; }
+    setSize(size) { this.size = size; }
+    setDirtyCanvas() {}
+    onNodeCreated() {}
+    onConfigure() {}
+    onConnectionsChange() {}
+    onResize() {}
+    onExecuted() {}
+    onRemoved() {}
+  }
+
+  ext.setup();
+  await ext.beforeRegisterNodeDef(FakeNode, { name: "AdaptiveTileCompare" });
+  const node = new FakeNode();
+  node.onNodeCreated();
+  const ready = await waitFor(() => Boolean(node.__adaptiveCompare?.root), 5000);
+  check("viewer initialised", ready, ready ? "" : "viewer not created");
+  const viewer = node.__adaptiveCompare;
+  const root = viewer.root;
+  const q = (selector) => root.querySelector(selector);
+  const qa = (selector) => Array.from(root.querySelectorAll(selector));
+
+  // ---- 空态与标签 ----
+  const inputLabels = node.inputs.map((item) => item.label);
+  const outputLabels = node.outputs.map((item) => item.label);
+  check("socket labels use A/B", inputLabels.join(",") === "A,B" && outputLabels.join(",") === "A,B",
+    `in=${inputLabels.join(",")} out=${outputLabels.join(",")}`);
+  const captionNames = qa(".atc-caption-name").map((el) => el.textContent.trim());
+  check("captions use A/B", captionNames.length === 2 && captionNames.includes("A") && captionNames.includes("B")
+    && !captionNames.some((name) => name.includes("image-")), captionNames.join("|"));
+  const emptyText = q(".atc-empty").textContent;
+  check("empty text uses A/B", emptyText.includes("A") && emptyText.includes("B") && emptyText.includes(L.empty)
+    && !emptyText.includes("image-"), emptyText);
+  const dlLabels = [viewer.downloadButtons.a.label.textContent, viewer.downloadButtons.b.label.textContent];
+  check("download labels use A/B", dlLabels[0] === L.downloadA && dlLabels[1] === L.downloadB, dlLabels.join("|"));
+  const dlTitle = viewer.downloadButtons.a.button.title;
+  check("download title uses A/B", dlTitle === L.downloadTitleA, dlTitle);
+
+  // ---- 视频 payload（A：窗口 3–7 / 共 8，B：窗口 1–4 / 共 6） ----
+  node.onExecuted({
+    adaptive_compare: [{
+      version: 2,
+      a: {
+        kind: "video", filename: "A.mp4", subfolder: "", type: "temp",
+        width: 128, height: 128, fps: 12, frame_count: 5, duration: 5 / 12,
+        start: 2, total: 8, truncated: true, mixed_sizes: false,
+      },
+      b: {
+        kind: "video", filename: "B.mp4", subfolder: "", type: "temp",
+        width: 128, height: 128, fps: 12, frame_count: 4, duration: 4 / 12,
+        start: 0, total: 6, truncated: true, mixed_sizes: false,
+      },
+    }],
+  });
+
+  const frameButton = q(".atc-pb-frame-btn");
+  const frameInput = q(".atc-pb-frame-input");
+  const frameHint = q(".atc-pb-hint");
+  const linkButton = q(".atc-link");
+  const sideButton = q(".atc-pb-side");
+  const stepButtons = qa(".atc-pb-step");
+  const stepPrev = stepButtons[0];
+  const stepNext = stepButtons[1];
+  const timeline = q(".atc-pb-range");
+  const playbackBar = q(".atc-playback");
+  const pagerCount = (side) => q(`.atc-caption[data-side="${side}"] .atc-batch-count`)?.textContent.trim() || "";
+
+  const gotInitialFrame = await waitFor(() => frameButton.textContent.trim() === "3/8", 5000);
+  check("initial frame shows 3/8", gotInitialFrame, frameButton.textContent);
+  check("playback bar visible", playbackBar.hidden === false, "");
+  check("side badge hidden when linked", sideButton.hidden === true, "");
+  check("step buttons state", stepNext.disabled === false && stepPrev.disabled === true && stepNext.isConnected,
+    `next.disabled=${stepNext.disabled} prev.disabled=${stepPrev.disabled} connected=${stepNext.isConnected} steps=${stepButtons.length}`);
+
+  const metaA = q('.atc-caption[data-side="a"] .atc-caption-meta').textContent;
+  const metaB = q('.atc-caption[data-side="b"] .atc-caption-meta').textContent;
+  check("caption meta shows global range", metaA.includes(L.rangeA) && metaB.includes(L.truncatedB),
+    `${metaA} | ${metaB}`);
+  const dlVideoTitle = viewer.downloadButtons.a.button.title;
+  check("video download title uses A/B", dlVideoTitle === L.downloadVideoTitleA, dlVideoTitle);
+
+  const videoA = viewer.videos.a;
+  const videoB = viewer.videos.b;
+  const videosReady = await waitFor(
+    () => videoA.readyState >= 2 && videoB.readyState >= 2 && videoA.videoWidth > 0 && videoB.videoWidth > 0,
+    10000,
+  );
+  check("preview videos decoded", videosReady,
+    `A r=${videoA.readyState} ${videoA.videoWidth}x${videoA.videoHeight}; B r=${videoB.readyState} ${videoB.videoWidth}x${videoB.videoHeight}`);
+
+  const frameMean = (video) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 32;
+    canvas.height = 32;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    context.drawImage(video, 0, 0, 32, 32);
+    const data = context.getImageData(0, 0, 32, 32).data;
+    let total = 0;
+    for (let i = 0; i < data.length; i += 4) total += data[i];
+    return total / (data.length / 4);
+  };
+  const near = (value, expected, tolerance = 35) => Math.abs(value - expected) <= tolerance;
+  const seekedTo = (video, seconds) => Math.abs(video.currentTime - seconds) <= 0.03 && !video.seeking;
+
+  const firstFrames = await waitFor(() => near(frameMean(videoA), 40) && near(frameMean(videoB), 240), 8000);
+  check("initial frames decoded (A=40, B=240)",
+    firstFrames, `A=${frameMean(videoA).toFixed(1)} B=${frameMean(videoB).toFixed(1)}`);
+
+  // ---- 联动逐帧：两侧同步 ----
+  let stepClicks = 0;
+  stepNext.addEventListener("click", () => { stepClicks += 1; });
+  stepNext.click();
+  check("step click handled", stepClicks === 1 && frameButton.textContent.trim() === "4/8",
+    `clicks=${stepClicks} label=${frameButton.textContent} A.time=${videoA.currentTime}`);
+  const gotLinkedStep = await waitFor(
+    () => frameButton.textContent.trim() === "4/8"
+      && seekedTo(videoA, 1.5 / 12) && seekedTo(videoB, 1.5 / 12)
+      && near(frameMean(videoA), 90) && near(frameMean(videoB), 200),
+    6000,
+  );
+  check("linked step moves both sides to next frame", gotLinkedStep,
+    `label=${frameButton.textContent} A=${videoA.currentTime.toFixed(3)}/${frameMean(videoA).toFixed(1)} B=${videoB.currentTime.toFixed(3)}/${frameMean(videoB).toFixed(1)}`);
+  check("linked pagers follow both sides", pagerCount("a") === "4/8" && pagerCount("b") === "2/6",
+    `A=${pagerCount("a")} B=${pagerCount("b")}`);
+
+  // ---- 独立态：播放条只控主控侧（A） ----
+  linkButton.click();
+  await wait(50);
+  check("independent shows side badge A", sideButton.hidden === false && sideButton.textContent.trim() === "A",
+    `hidden=${sideButton.hidden} text=${sideButton.textContent}`);
+  check("independent frame label stays on A", frameButton.textContent.trim() === "4/8", frameButton.textContent);
+  const beforeB = { time: videoB.currentTime, mean: frameMean(videoB) };
+  stepNext.click();
+  const gotIndependentStep = await waitFor(
+    () => frameButton.textContent.trim() === "5/8"
+      && seekedTo(videoA, 2.5 / 12) && near(frameMean(videoA), 140),
+    6000,
+  );
+  check("independent step moves A only", gotIndependentStep,
+    `label=${frameButton.textContent} A=${videoA.currentTime.toFixed(3)}/${frameMean(videoA).toFixed(1)}`);
+  check("independent step keeps B frame", Math.abs(videoB.currentTime - beforeB.time) <= 0.03
+    && near(frameMean(videoB), beforeB.mean, 2),
+    `B time ${beforeB.time.toFixed(3)} -> ${videoB.currentTime.toFixed(3)}, mean ${beforeB.mean.toFixed(1)} -> ${frameMean(videoB).toFixed(1)}`);
+  check("independent pagers stay per side", pagerCount("a") === "5/8" && pagerCount("b") === "2/6",
+    `A=${pagerCount("a")} B=${pagerCount("b")}`);
+
+  // ---- 独立态：切换主控侧到 B ----
+  sideButton.click();
+  const switchedToB = await waitFor(() => sideButton.textContent.trim() === "B" && frameButton.textContent.trim() === "2/6", 3000);
+  check("badge switches master side to B", switchedToB,
+    `badge=${sideButton.textContent} label=${frameButton.textContent}`);
+  const beforeA = { time: videoA.currentTime, mean: frameMean(videoA) };
+  stepNext.click();
+  const gotBStep = await waitFor(
+    () => frameButton.textContent.trim() === "3/6"
+      && seekedTo(videoB, 2.5 / 12) && near(frameMean(videoB), 160),
+    6000,
+  );
+  check("master B step moves B only", gotBStep,
+    `label=${frameButton.textContent} B=${videoB.currentTime.toFixed(3)}/${frameMean(videoB).toFixed(1)}`);
+  check("master B step keeps A frame", Math.abs(videoA.currentTime - beforeA.time) <= 0.03
+    && near(frameMean(videoA), beforeA.mean, 2),
+    `A time ${beforeA.time.toFixed(3)} -> ${videoA.currentTime.toFixed(3)}, mean ${beforeA.mean.toFixed(1)} -> ${frameMean(videoA).toFixed(1)}`);
+  const savedState = node.properties["adaptive_compare_state_v1"] || {};
+  check("master side persisted", savedState.masterSide === "b" && savedState.linked === false,
+    JSON.stringify(savedState));
+
+  // ---- 重新联动 ----
+  linkButton.click();
+  await wait(150);
+  check("relink hides side badge", sideButton.hidden === true, `hidden=${sideButton.hidden}`);
+
+  // ---- 帧号越界：失焦不生效，Enter 改起点并重跑 ----
+  const previewStartWidget = () => node.widgets.find((item) => item.name === "preview_start");
+  frameButton.click();
+  await wait(50);
+  check("frame input appears in edit mode", frameInput.hidden === false && document.activeElement === frameInput,
+    `hidden=${frameInput.hidden}`);
+  frameInput.value = "8";
+  frameInput.dispatchEvent(new Event("input", { bubbles: true }));
+  await wait(50);
+  check("out-of-window hint shown",
+    frameHint.hidden === false && frameHint.textContent.includes(L.outOfWindow),
+    frameHint.textContent);
+  frameInput.blur();
+  await wait(80);
+  check("blur keeps start unchanged", previewStartWidget().value === 1 && app.queuePromptCalls.length === 0,
+    `start=${previewStartWidget().value} queue=${JSON.stringify(app.queuePromptCalls)}`);
+  check("blur hides hint", frameHint.hidden === true, frameHint.textContent);
+
+  frameButton.click();
+  await wait(50);
+  frameInput.value = "8";
+  frameInput.dispatchEvent(new Event("input", { bubbles: true }));
+  frameInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  const appliedStart = await waitFor(
+    () => previewStartWidget().value === 8 && app.queuePromptCalls.length === 1,
+    3000,
+  );
+  check("Enter sets preview_start and queues rerun",
+    appliedStart && app.queuePromptCalls[0]?.[0] === 0 && app.queuePromptCalls[0]?.[1] === 1,
+    `start=${previewStartWidget().value} queue=${JSON.stringify(app.queuePromptCalls)}`);
+  check("start applying hint shown",
+    frameHint.hidden === false && frameHint.textContent.includes(L.startApply),
+    frameHint.textContent);
+  await wait(80);
+
+  // ---- 图片 payload：下载文件名保持 image-a / image-b ----
+  node.onExecuted({
+    adaptive_compare: [{
+      version: 2,
+      a: {
+        kind: "image",
+        images: [
+          { filename: "A1.png", subfolder: "", type: "temp", width: 128, height: 128, index: 0 },
+          { filename: "A2.png", subfolder: "", type: "temp", width: 128, height: 128, index: 1 },
+        ],
+        start: 0, total: 2,
+      },
+      b: {
+        kind: "image",
+        images: [{ filename: "B.png", subfolder: "", type: "temp", width: 128, height: 128, index: 0 }],
+        start: 0, total: 1,
+      },
+    }],
+  });
+  await waitFor(() => viewer.downloadButtons.a.button.disabled === false && viewer.downloadButtons.b.button.disabled === false, 5000);
+  check("image download labels stay A/B",
+    viewer.downloadButtons.a.label.textContent === L.downloadA
+      && viewer.downloadButtons.b.label.textContent === L.downloadB,
+    `${viewer.downloadButtons.a.label.textContent}|${viewer.downloadButtons.b.label.textContent}`);
+
+  const capturedDownloads = [];
+  const originalClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function patchedClick(...args) {
+    if (this.download) {
+      capturedDownloads.push(this.download);
+      return undefined;
+    }
+    return originalClick.apply(this, args);
+  };
+  try {
+    viewer.downloadButtons.a.button.click();
+    await waitFor(() => capturedDownloads.length >= 1, 5000);
+    viewer.downloadButtons.b.button.click();
+    await waitFor(() => capturedDownloads.length >= 2, 5000);
+  } finally {
+    HTMLAnchorElement.prototype.click = originalClick;
+  }
+  check("download filenames keep image-a / image-b",
+    capturedDownloads[0] === "image-a_01.png" && capturedDownloads[1] === "image-b.png",
+    capturedDownloads.join(" | "));
+  check("no runtime errors", runtimeErrors.length === 0, runtimeErrors.join(" ;; "));
+} catch (error) {
+  fatal = `${error?.stack || error}`;
+  check("harness completed without exception", false, fatal);
+}
+
+await postResult(fatal ? { fatal } : {});
+</script>
+</body>
+</html>

@@ -1,0 +1,67 @@
+# 发布流程与固定版本约定
+
+本文档记录 AdaptiveTile 的发布前检查、提交打标签与“固定版本”约定，避免每次发布靠记忆临时拼检查步骤。
+
+## 1. 已发布版本不可变（固定版本）
+
+- 每个版本通过 **附注标签**（`git tag -a vX.Y.Z -m ...`）固定到具体提交；标签一旦推送不再移动或重建。
+- 已发布版本（例如 `v2.5.1` → `4a082d0`）不再改代码、不改标签；需要修正时发新版本号。
+- 标签之后的纯工程/文档提交（CI、测试脚本、文档整理）进入 `main`，**不回写旧标签**，也不改动运行时行为与 `pyproject.toml` 版本号，直到下一个版本发布。
+- 需要对外“固定”某个版本时，以该版本的 tag 与 `main` 上的文档为准；GitHub Releases 页面可由维护者按 tag 补充发布说明（不会改变 tag 指向）。
+
+## 2. 发布前检查
+
+### 2.1 本地一键检查
+
+```bash
+python scripts/release_check.py
+```
+
+依次执行：
+
+1. `node --check web/compare_viewer.js`（前端语法）
+2. `python -m unittest discover -s tests -p "test_*.py"`（全量单元测试）
+3. `python scripts/ui_smoke/run.py`（无头 Chrome 界面冒烟，中英文各一遍）
+
+可选参数：`--skip-node`、`--skip-ui`、`--ui-locale zh|en`、`--verbose`。
+
+### 2.2 真实 ComfyUI 冒烟（发布前建议执行）
+
+```bash
+python scripts/comfyui_smoke_test.py --url http://127.0.0.1:8188
+```
+
+ComfyUI 需正在运行并已加载本插件目录。脚本会检查节点注册、接口、列表透传、Compare 预览与 legacy 兼容等；会向 `ComfyUI/output` 写入 `adaptive_smoke` 前缀 PNG（不自动清理）。
+
+### 2.3 CI
+
+- `unittest` 作业：全量单测 + 前端语法检查。
+- `ui-smoke` 作业：无头 Chrome 界面冒烟（`scripts/ui_smoke/`，中英文各一遍）。
+
+任何用例被跳过都会导致作业失败。
+
+## 3. 版本发布步骤
+
+1. **版本号**：更新 `pyproject.toml` 的 `version`、README 徽章与更新日志（未发布段落改为 `### vX.Y.Z（当前版本）` 并移除旧版本的“当前版本”字样）、`docs/USAGE.md` 的适用版本与对应说明。
+2. **检查**：运行 `python scripts/release_check.py`；如有真实 ComfyUI 环境，再运行 `python scripts/comfyui_smoke_test.py --url ...`。
+3. **同步本机插件目录**（维护者环境）：把改动文件复制到 ComfyUI 的 `custom_nodes/eyeya-adaptive-tile/`，逐文件核对 md5 一致。
+4. **提交与标签**：
+   ```bash
+   git add -A
+   git commit -m "feat(...): ... (X.Y.Z)"
+   git push origin main
+   git tag -a vX.Y.Z -m "vX.Y.Z: ..."
+   git push origin vX.Y.Z
+   ```
+5. **产出文档**（维护者环境）：在工作区根目录导出 `ComfyUI-AdaptiveTile-变更说明-X.Y.Z.md` 与 `ComfyUI-AdaptiveTile-X.Y.Z-源码审阅.md`。
+6. **记录**：在工作区 `.workbuddy/memory/` 日志中记录版本、提交、标签、测试计数与同步状态。
+
+## 4. 界面冒烟脚本说明
+
+`scripts/ui_smoke/` 不依赖 ComfyUI 实例：
+
+- `harness.html` + `scripts/app.js` + `scripts/api.js`：最小 app/api 模拟，直接加载真实的 `web/compare_viewer.js`；
+- `run.py`：用 `media_preview.encode_sequence` 现场生成两段真实 MP4 与 PNG，启动本地 HTTP 服务（支持 Range 请求以便视频定位），驱动无头 Chrome 执行检查并汇总结果；
+- 覆盖：A/B 标签与下载命名、联动态同步逐帧、独立态主控侧 A↔B 切换与偏移保持、重新联动、帧号越界提示 / 失焦不生效 / Enter 改起点并 `queuePrompt(0, 1)`、下载文件名保持 `image-a*` / `image-b*`。
+
+需要本机有 Chrome / Chromium（自动探测，或 `--chrome` / `CHROME_PATH` 指定）与 `numpy`、`pillow`、`av`。
