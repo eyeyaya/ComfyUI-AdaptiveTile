@@ -13,6 +13,7 @@ import tempfile
 import types
 import unittest
 import unittest.mock
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -109,6 +110,59 @@ class TestCompareViewer(unittest.TestCase):
         self.assertEqual(start_options["default"], 1)
         self.assertEqual((start_options["min"], start_options["max"]), (1, 1000000))
         self.assertEqual(start_options["step"], 1)
+        # hidden 仅用于读取节点 ID 上报编码进度文本，不影响可选输入集合。
+        self.assertEqual(inputs["hidden"], {"unique_id": "UNIQUE_ID"})
+
+    @unittest.skipIf(np is None, "需要 numpy / Pillow")
+    def test_progress_reporter_formats_side_text_and_handles_missing_server(self):
+        self.assertIsNone(cv._build_progress_reporter(None))
+        messages = []
+
+        class FakeServer:
+            def send_progress_text(self, text, node_id):
+                messages.append((text, node_id))
+
+        fake = types.ModuleType("server")
+        fake.PromptServer = types.SimpleNamespace(instance=FakeServer())
+        with unittest.mock.patch.dict(sys.modules, {"server": fake}):
+            reporter = cv._build_progress_reporter(["node_7"])
+            self.assertTrue(callable(reporter))
+            with unittest.mock.patch.object(cv, "PROGRESS_UPDATE_INTERVAL_SECONDS", 0):
+                reporter("a", 1, 3)
+                reporter("a", 2, 3)
+                reporter("a", 3, 3)
+                reporter("b", 1, 2)
+        self.assertEqual(messages, [
+            ("编码 A 侧：1/3 帧", "node_7"),
+            ("编码 A 侧：2/3 帧", "node_7"),
+            ("编码 A 侧：3/3 帧", "node_7"),
+            ("编码 B 侧：1/2 帧", "node_7"),
+        ])
+
+        # 运行环境没有 PromptServer / send_progress_text 时返回 None，不抛错。
+        empty = types.ModuleType("server")
+        empty.PromptServer = types.SimpleNamespace(instance=None)
+        with unittest.mock.patch.dict(sys.modules, {"server": empty}):
+            self.assertIsNone(cv._build_progress_reporter(["node_7"]))
+
+    @unittest.skipUnless(ENCODER_OK, f"需要 PyAV / libx264：{ENCODER_REASON}")
+    def test_compare_reports_video_encoding_progress_with_unique_id(self):
+        messages = []
+
+        class FakeServer:
+            def send_progress_text(self, text, node_id):
+                messages.append((text, node_id))
+
+        fake = types.ModuleType("server")
+        fake.PromptServer = types.SimpleNamespace(instance=FakeServer())
+        batch = np.zeros((3, 4, 6, 3), dtype=np.float32)
+        batch[1] = 0.5
+        batch[2] = 1.0
+        with unittest.mock.patch.dict(sys.modules, {"server": fake}):
+            result = self.node.compare(image_a=batch, unique_id=["42"])
+        self.assertEqual(self._payload(result)["a"]["kind"], "video")
+        self.assertEqual(messages[0], ("编码 A 侧：1/3 帧", "42"))
+        self.assertEqual(messages[-1], ("编码 A 侧：3/3 帧", "42"))
 
     @unittest.skipIf(np is None, "需要 numpy / Pillow")
     def test_empty_inputs_return_empty_payload_and_wrapped_none_outputs(self):
@@ -692,7 +746,7 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
         for token in (
             "const independentPlayback = () => !state.linked && canLinkFrames();",
             "const sideFrameCount = (side) => {",
-            "const barMaster = (sides = videoSides()) => playbackMaster(sides);",
+            "const barMaster = (sides = videoSides()) => preferredMasterSide(sides);",
             "const barFrameCount = (sides = videoSides()) => {",
             "if (independentPlayback()) return sideFrameCount(barMaster(sides));",
             "const seekBarFrame = (frameIndex) => {",
@@ -705,7 +759,7 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
         # 播放条全部入口统一走 bar 作用范围，独立态只 seek 主时钟侧；联动态仍 seekAll。
         for token in (
             "if (independentPlayback()) {\n      seekSideTime(master, time);\n    } else {\n      seekAll(time);\n    }",
-            "const video = state.videos[playbackMaster(sides)];",
+            "const video = state.videos[preferredMasterSide(sides)];",
             "const duration = independentPlayback() ? sideDuration(master) : playbackDuration();",
             "const count = independentPlayback() ? sideFrameCount(primary) : playbackFrameCount(active);",
             "if (!independentPlayback()) {",
@@ -732,6 +786,44 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
         self.assertIn("拖动定位当前帧（按帧吸附；联动时同步两侧）", self.source)
 
 
+    def test_start_jump_side_badge_and_progress_contract(self):
+        # 1) 帧号输入超出当前预览窗口：实时提示，Enter 切换起点并重新运行（失焦不自动改）。
+        for token in (
+            "frameOutOfWindow",
+            "startApplying",
+            "startApplyFailed",
+            "parseFrameInputTarget",
+            "outOfWindowTarget",
+            "atc-pb-hint",
+            "showFrameHint",
+            "state.frameInput.addEventListener(\"input\"",
+            "finishFrameEdit(true, true)",
+            "finishFrameEdit(true, false)",
+            "applyStartValue(target);",
+            "queueWorkflow",
+            "app.queuePrompt(0, 1)",
+            "strings.frameOutOfWindow(target.target, target.first, target.last)",
+        ):
+            self.assertIn(token, self.source)
+        # 2) 独立态播放条侧别徽标：仅两侧都是视频且联动关闭时显示，点击切换主控侧并持久化。
+        for token in (
+            "atc-pb-side",
+            "controlSideButton",
+            "controlSideTitle",
+            "preferredMasterSide",
+            "state.controlSideButton.hidden = !canSwitchMaster",
+            "const canSwitchMaster = independentPlayback() && sides.length > 1;",
+            "state.playback.masterSide = next;",
+            "masterSide: state.playback.masterSide",
+            "state.playback.masterSide = (saved.masterSide === \"a\" || saved.masterSide === \"b\")",
+        ):
+            self.assertIn(token, self.source)
+        # 3) 编码进度：节点读取 hidden unique_id 并通过 PromptServer 上报文本。
+        self.assertIn("\"hidden\": {\"unique_id\": \"UNIQUE_ID\"}", Path(ROOT, "compare_viewer.py").read_text(encoding="utf-8"))
+        self.assertIn("send_progress_text", Path(ROOT, "compare_viewer.py").read_text(encoding="utf-8"))
+        self.assertIn("progress=_report_progress if callable(progress) else None",
+                      Path(ROOT, "media_preview.py").read_text(encoding="utf-8"))
+
     def test_p1_preview_range_contract(self):
         # payload 解析 0 起 start 偏移（旧 payload 缺省为 0），全局总数不小于窗口。
         for token in (
@@ -746,7 +838,7 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
             "playbackFrameMeta",
             "meta.start + frame + 1",
             "meta.start + frameCount",
-            "Number(match[1]) - meta.start - 1",
+            "target - meta.start - 1",
             "String(meta.start + frame + 1)",
             "strings.frameHover(meta.start + frame + 1, meta.total)",
             "strings.frameJumpLabel(globalFrame, meta.total)",
@@ -763,6 +855,49 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
         # 起点为 0 且未截断时仍保持旧的“当前帧/预览总帧数”与标题格式。
         self.assertIn("const fullRange = meta.start === 0 && frameCount >= meta.total", self.source)
         self.assertIn("? strings.frameJumpTitle(meta.total)", self.source)
+
+    def test_side_labels_use_a_b_and_keep_download_filenames(self):
+        # 界面统一显示 A / B（角标、提示、下载按钮、socket 标签）；下载文件名与 API 名保持不变。
+        for token in (
+            "download: (side) => `下载 ${side.toUpperCase()}`,",
+            "downloadTitle: (side) => `下载 ${side.toUpperCase()} 当前帧（PNG）`,",
+            "empty: \"连接 A 和 B 后运行工作流即可对比；只连接一侧也可以单独查看。\",",
+            "只控制 ${side.toUpperCase()} 侧",
+            "downloadVideoTitle: (side) => `下载 ${side.toUpperCase()} 当前预览帧（PNG，来自视频预览）`,",
+            "${side.toUpperCase()} 侧视频预览已缩小：",
+            "${side.toUpperCase()} 侧含不同尺寸帧，已按黑底居中",
+            "truncated: (side, count, total) => `${side.toUpperCase()} 侧仅预览前 ${count}/${total} 帧`,",
+            "createEl(\"span\", \"atc-caption-name\", side.toUpperCase())",
+            "setImage(state.overlayImgA, imgRefA, \"A\");",
+            "setImage(state.splitImgB, imgRefB, \"B\");",
+            "if (input.name === \"image_a\") input.label = \"A\";",
+            "else if (output.name === \"image_b\") output.label = \"B\";",
+            "download: (side) => `Download ${side.toUpperCase()}`,",
+            "empty: \"Connect A and B, then run the workflow to compare. One side can also be viewed alone.\",",
+        ):
+            self.assertIn(token, self.source)
+        for token in (
+            "\"image-a\"",
+            "\"image-b\"",
+            "`image-${side}`",
+            "image-${side} 当前帧",
+            "image-${side} 仅预览",
+            "image-${side} 视频预览",
+            "image-${side} 含不同尺寸",
+            "image-${side}：",
+        ):
+            self.assertNotIn(token, self.source)
+        # 下载文件名仍以 image-a / image-b 为前缀，保持既有命名约定。
+        self.assertIn("`image-${side}_frame_${String(startOffset + frameIndex + 1).padStart(4, \"0\")}.png`", self.source)
+        self.assertIn("`image-${side}_${String(startOffset + index + 1).padStart(2, \"0\")}.png`", self.source)
+        self.assertIn(": `image-${side}.png`;", self.source)
+        # Python 侧 tooltip / 描述改用 A / B，RETURN_NAMES 与 API 输入名仍是 image_a / image_b。
+        python_source = Path(ROOT, "compare_viewer.py").read_text(encoding="utf-8")
+        self.assertIn("节点内角标显示为 A", python_source)
+        self.assertIn("节点内角标显示为 B", python_source)
+        self.assertNotIn("显示为 image-a", python_source)
+        self.assertNotIn("显示为 image-b", python_source)
+        self.assertEqual(cv.AdaptiveTileCompare.RETURN_NAMES, ("image_a", "image_b"))
 
 
 if __name__ == "__main__":

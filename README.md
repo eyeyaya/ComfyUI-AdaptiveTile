@@ -4,15 +4,25 @@
 
 > Adaptive image tiling for ComfyUI: automatic grid/overlap calculation, pure tile slicing, unified geometry with scalar scaling, sine-feathered region reconstruction, a single Merge node for both batch and low-VRAM list inputs, tile / single-image color matching, and an in-node A/B image compare viewer for batch and tile-list inputs.
 
-> 详细操作说明（Alt+滚轮缩放、左键平移、复位判定、2.4 视频预览与播放器、2.4.2 媒体边界与稳健性修正、2.5 对比查看器界面交互与逐帧定位升级、2.3.1 预览生命周期与界面修正、颜色匹配选型、2.3 ColorMatch 统一入口、2.2 对比节点列表支持与 2.2.1 界面优化、2.1 升级、2.0 迁移与 FAQ）见 **[docs/USAGE.md](docs/USAGE.md)**。
+> 详细操作说明（Alt+滚轮缩放、左键平移、复位判定、2.4 视频预览与播放器、2.4.2 媒体边界与稳健性修正、2.5 对比查看器界面交互与逐帧定位升级、2.5.1 帧号越界切起点 / 侧别徽标 / 编码进度 / 界面标签 A·B 简化、2.3.1 预览生命周期与界面修正、颜色匹配选型、2.3 ColorMatch 统一入口、2.2 对比节点列表支持与 2.2.1 界面优化、2.1 升级、2.0 迁移与 FAQ）见 **[docs/USAGE.md](docs/USAGE.md)**。
 
 [![ComfyUI Registry](https://img.shields.io/badge/Registry-eyeya--adaptive--tile-2f6fed)](https://registry.comfy.org/nodes/eyeya-adaptive-tile)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-2.5.0-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
+[![Version](https://img.shields.io/badge/Version-2.5.1-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
 
 ## 更新日志
 
-### v2.5.0（当前版本）
+### v2.5.1（当前版本）
+
+对比查看节点 `AdaptiveTileCompare` 的交互增强与界面标识简化（`web/compare_viewer.js`、`compare_viewer.py`、`media_preview.py`）：
+
+- **帧号越界直接切起点**：点击帧号输入框输入当前预览窗口之外的全局帧号时，播放条上方即时提示「第 N 帧不在当前预览窗口（第 A–B 帧），回车将起点设为 N 并重新运行」；按 Enter 写回 `preview_start` 并调用 `app.queuePrompt(0, 1)` 重新运行工作流，失焦 / Esc 不改变起点、不自动重跑。
+- **独立态播放条侧别徽标**：联动关闭且两侧都是视频时，播放条显示可点击的 `A` / `B` 徽标，标明播放条当前控制的一侧；点击在 A / B 间切换主控侧，帧号、时间轴范围、悬停与逐帧步进随之切换，选择保存到节点 properties 的 `masterSide`（默认 A）。
+- **编码进度提示**：多帧视频编码时通过节点 `hidden.unique_id` 向 ComfyUI 节点进度区上报 `编码 A 侧：x/y 帧` / `编码 B 侧：x/y 帧`（0.1s 节流，首帧与末帧必发）；不改变编码结果与 payload。
+- **界面标识简化为 `A` / `B`**：角标名称、空态与提示条文案、下载按钮提示、图片 `alt` 与节点输入 / 输出 socket 显示名统一由 `image-a` / `image-b` 改为 `A` / `B`；输入 / 输出 API 名（`image_a` / `image_b`）、状态字段与**下载文件名**（`image-a.png`、`image-a_frame_0001.png` 等）保持不变。
+- 测试更新到 **291 项**（`tests/test_compare_viewer.py` 37 项、`tests/test_media_preview.py` 49 项）；前端 `node --check` 通过；无头 Chrome 实测交互 39/39 通过（帧号越界提示 / 失焦不生效 / Enter 切起点并重跑、独立态 A↔B 主控切换与帧偏移保持、重新联动与恢复），界面标签中英文各 14/14 通过（socket 标签、空态、角标、下载按钮与提示均显示 `A` / `B`，下载文件名保持 `image-a` / `image-b`）。
+
+### v2.5.0
 
 对比查看节点 `AdaptiveTileCompare` 的界面交互与逐帧定位升级（`compare_viewer.py`、`media_preview.py`、`web/compare_viewer.js`；分块几何、拼图与颜色匹配算法不变）。
 
@@ -239,7 +249,7 @@ git clone https://github.com/eyeyaya/ComfyUI-AdaptiveTile eyeya-adaptive-tile
 | `AdaptiveTileMerge` | 自适应分块拼图 | 统一入口（`INPUT_IS_LIST`），同时按 `tile_info` 重建 batch / list 链路结果 |
 | `AdaptiveTileColorMatch` | 分块颜色匹配 | 统一入口（`INPUT_IS_LIST`），拼图前逐块校正色差（参考图对齐 / 重叠区自洽），同时接收 batch 与逐块 list |
 | `AdaptiveTileImageColorMatch` | 图像颜色匹配 | 单张 / 批量整图向参考图调色（不经过分块），支持均值/标准差与直方图匹配 |
-| `AdaptiveTileCompare` | 图像对比查看 | 在节点内对比 image-a / image-b（支持单图、批次与逐块列表），支持下载当前帧，并原样透传输出 |
+| `AdaptiveTileCompare` | 图像对比查看 | 在节点内对比 A / B 两侧图像（支持单图、批次与逐块列表），支持下载当前帧，并原样透传输出 |
 
 ## 快速上手（Batch 链路，5 步）
 
@@ -337,10 +347,10 @@ Load Image（参考图）──────→ reference ├─→ AdaptiveTileI
 
 **输入 / 输出**
 
-- 输入（图像侧可选的类型只接受 `IMAGE`）：API 名为 `image_a`、`image_b`，节点 socket 上显示为 **`image-a`** / **`image-b`**。两侧都支持**单图、批次（`[B,H,W,C]`）与 List 链路的逐块列表**，列表项可以尺寸不同或自带多帧；两侧长度不必相同。预览时展平为帧序列：1 帧生成 PNG，2 帧及以上按 `fps` 编码为 MP4，从 `preview_start` 指定帧起最多预览 `min(剩余帧数, 300, floor(30 × fps))` 帧。
+- 输入（图像侧可选的类型只接受 `IMAGE`）：API 名为 `image_a`、`image_b`，节点 socket 上显示为 **`A`** / **`B`**（2.5.1 起由 `image-a` / `image-b` 简化，API 名不变）。两侧都支持**单图、批次（`[B,H,W,C]`）与 List 链路的逐块列表**，列表项可以尺寸不同或自带多帧；两侧长度不必相同。预览时展平为帧序列：1 帧生成 PNG，2 帧及以上按 `fps` 编码为 MP4，从 `preview_start` 指定帧起最多预览 `min(剩余帧数, 300, floor(30 × fps))` 帧。
 - 参数：`fps`（`INT`，默认 24，范围 1–60）——多帧序列播放预览的帧率，只影响预览视频的播放时间，不改变透传输出与原始帧率语义。节点中该参数的原生行已隐藏，改由工具栏右侧的紧凑 `fps` 输入框编辑（仅存在可播放视频时显示，单张预览时自动隐藏）；值仍随工作流保存并进入 API prompt，修改后需重新运行工作流生效。
 - 参数：`preview_start`（`INT`，默认 1，范围 1–1000000）——预览起始帧（从 1 开始），多帧序列从该帧起截取预览窗口，**只影响预览，不改变透传输出**，修改后需重新运行工作流生效。起点超出总帧数时夹到最后一帧；窗口只剩 1 帧（如起点在末帧）时按单帧 PNG 预览。帧号、角标与提示条按全局序号显示（如 `301/720`、`第 301–600 帧（共 720 帧）`）。该参数的原生行同样隐藏，**仅在预览被截断（序列超过编码上限）或起点非 1 时**工具栏才出现紧凑的「起点」输入框，短序列保持工具栏干净。它和帧号跳转互补：帧号跳转只能在已编码的预览窗口内定位，序列超过 300 帧时需要用「起点」切换窗口。
-- 输出：API 名为 `image_a`、`image_b`，socket 显示名同样统一为 **`image-a`** / **`image-b`**；内容就是两个输入的原始张量，**不做缩放、裁剪或复制**，可以继续接 `Merge`、`Save Image`、`ImageBlend` 等下游节点。预览编码失败或降级都不影响透传输出。
+- 输出：API 名为 `image_a`、`image_b`，socket 显示名同样统一为 **`A`** / **`B`**；内容就是两个输入的原始张量，**不做缩放、裁剪或复制**，可以继续接 `Merge`、`Save Image`、`ImageBlend` 等下游节点。预览编码失败或降级都不影响透传输出。
   - 节点声明 `INPUT_IS_LIST = True` 与 `OUTPUT_IS_LIST = (True, True)`：Batch 上游以 `[batch_tensor]` 进入，透传后下游普通节点仍只执行 1 次；List 上游以 `[tile1, tile2, ...]` 进入，透传后仍以列表交给下游按块执行（不 `cat`、不 `clone`）。
   - 输出端始终是列表容器（UI 显示列表图标），单图输入也会以 `[batch]` 透传（元素仍是同一张量对象，下游普通节点只会执行 1 次）。`OUTPUT_IS_LIST` 是 ComfyUI 节点类的静态声明，无法按单次输入在「单图 / 列表」之间动态切换；保持列表输出是同时兼容 Batch 与 List 链路的前提。
   - 只接一侧时，未连接一侧没有预览；按列表输出约定，该侧输出容器为 `[None]`，请不要把该侧接到下游节点。两侧都未连接时返回 `([None], [None])`；空列表原样透传。
@@ -351,19 +361,20 @@ Load Image（参考图）──────→ reference ├─→ AdaptiveTileI
 | 功能 | 说明 |
 |---|---|
 | 对比模式 | **滑动**（rgthree 风格：移动鼠标即跟随分割，细白差值混合线）、**左右**（固定双拼）、**上下**（固定双拼）三段式分段控件；**复位**是分段控件右侧独立的 24×24 图标按钮（`↺`），与模式按钮等高，只有存在缩放 / 平移或滑动分割线偏离中点时才点亮，点击恢复当前模式初始状态 |
-| 图像标识 | 角标显示 `image-a`、尺寸与帧数：图像为 `1238 × 1664`；视频为 `1568 × 2048 · 24 帧`（截断时 `300 帧（共 860）`；`preview_start` 非 1 时显示 `第 301–600 帧（共 860 帧）`，不显示帧率），悬停可看帧数、预览区间、缩小与混合尺寸详情；尚未运行但已接线时显示 `已连接` |
+| 图像标识 | 角标显示 `A` / `B`、尺寸与帧数：图像为 `1238 × 1664`；视频为 `1568 × 2048 · 24 帧`（截断时 `300 帧（共 860）`；`preview_start` 非 1 时显示 `第 301–600 帧（共 860 帧）`，不显示帧率），悬停可看帧数、预览区间、缩小与混合尺寸详情；尚未运行但已接线时显示 `已连接` |
 | 帧率控件 | 工具栏右侧紧凑 `fps` 输入框（1–60，默认 24；回车或失焦生效，非法值自动还原），仅存在可播放视频时显示，仅影响多帧视频预览；原生 `fps` 参数行隐藏 |
-| 起点控件 | 工具栏紧凑「起点」输入框（对应 `preview_start`，1–1000000，1 起），仅在预览被截断（超出编码上限）或起点非 1 时显示，短序列隐藏；原生 `preview_start` 参数行隐藏；修改后需重新运行工作流 |
-| 联动与翻页 | 两侧都至少有 2 帧（视频或旧版 PNG 序列）时，工具栏显示纯图标联动开关（默认开启，高亮表示联动）。**联动开启**：播放条与两侧角标翻页都按共享帧号同步切换两侧。**联动关闭（独立态）**：播放条（上一帧 / 下一帧、时间轴、帧号输入、`←/→`、`Home/End`）只控制播放条显示的主时钟侧（`image-a` 优先），不改变另一侧当前帧，帧号与时间轴范围按主侧自己的帧数计算；角标 `‹ k/N ›` 翻页器（视频侧显示全局帧号，如 `301/720`）各自操作本侧；播放时两侧从各自位置同时播放、不做强制同步，已到末帧的一侧再按播放从 0 重播；重新联动时以当前主帧对齐两侧 |
+| 起点控件 | 工具栏紧凑「起点」输入框（对应 `preview_start`，1–1000000，1 起），仅在预览被截断（超出编码上限）或起点非 1 时显示，短序列隐藏；原生 `preview_start` 参数行隐藏；修改后需重新运行工作流；在帧号输入框输入窗口外帧号后按 Enter 也会自动切换到该起点并重新运行 |
+| 编码进度 | 多帧视频编码时在 ComfyUI 节点进度区显示 `编码 A 侧：x/y 帧` / `编码 B 侧：x/y 帧`（0.1s 节流，首帧 / 末帧必发）；不影响编码结果与透传输出 |
+| 联动与翻页 | 两侧都至少有 2 帧（视频或旧版 PNG 序列）时，工具栏显示纯图标联动开关（默认开启，高亮表示联动）。**联动开启**：播放条与两侧角标翻页都按共享帧号同步切换两侧。**联动关闭（独立态）**：播放条（上一帧 / 下一帧、时间轴、帧号输入、`←/→`、`Home/End`）只控制播放条显示的主控侧（默认 A，两侧都是视频时播放条出现可点击的 `A` / `B` 徽标，点击切换并保存到 properties 的 `masterSide`），不改变另一侧当前帧，帧号与时间轴范围按主控侧自己的帧数计算；角标 `‹ k/N ›` 翻页器（视频侧显示全局帧号，如 `301/720`）各自操作本侧；播放时两侧从各自位置同时播放、不做强制同步，已到末帧的一侧再按播放从 0 重播；重新联动时以当前主帧对齐两侧 |
 | 界面配色 | 工具栏、预览区与播放条背景透明，直接透出节点底色，设置节点颜色后与光海节点一样自然融合；按钮使用中性半透明高光，不使用蓝色主色 |
 | 画布滚轮 | 鼠标悬停在节点上时普通滚轮转发给画布，正常缩放 / 平移画布 |
 | 图像缩放 / 平移 | **Alt + 滚轮**以指针为锚点只缩放图像显示窗口（1×–16×），画布不缩放；放大后**按住左键拖动**同步平移两侧图像（图像与视频均适用），不移动画布；滑动、左右、上下模式均支持 |
-| 播放控制条 | 至少一侧为视频预览时显示在预览区下方：播放 / 暂停、上一帧 / 下一帧（按整帧步进，内部定位到帧中点 `(frame + 0.5) / fps`，避免浏览器在帧边界吸附到上一帧）、按帧吸附的时间轴（不显示时间码与刻度线，悬停显示目标帧号）、可点击的帧序号（全局帧号 / 总帧数，如 `13/24` 或 `301/720`；点击后变输入框，支持 `20`、`301` 或 `13/24`，回车 / 失焦跳转、Esc 取消、超出当前预览区间夹到区间边界）、速度 `0.25× / 0.5× / 1× / 2× / 4×`、循环开关（默认开启）；不自动播放，两侧默认静音；**左键单击预览区（有视频时）可切换播放 / 暂停**（位移超过 4px 的拖动不会误触）；帧号标签使用等宽数字并固定最小宽度 `7.5ch`，不会随位数变化跳动 |
+| 播放控制条 | 至少一侧为视频预览时显示在预览区下方：播放 / 暂停、上一帧 / 下一帧（按整帧步进，内部定位到帧中点 `(frame + 0.5) / fps`，避免浏览器在帧边界吸附到上一帧）、按帧吸附的时间轴（不显示时间码与刻度线，悬停显示目标帧号）、独立态 `A` / `B` 主控侧徽标（两侧都是视频时显示，点击切换）、可点击的帧序号（全局帧号 / 总帧数，如 `13/24` 或 `301/720`；点击后变输入框，支持 `20`、`301` 或 `13/24`，回车 / 失焦在窗口内跳转、Esc 取消；输入窗口外的全局帧号时播放条上方即时提示，按 Enter 写回 `preview_start` 并重新运行工作流，失焦不生效）、速度 `0.25× / 0.5× / 1× / 2× / 4×`、循环开关（默认开启）；不自动播放，两侧默认静音；**左键单击预览区（有视频时）可切换播放 / 暂停**（位移超过 4px 的拖动不会误触）；帧号标签使用等宽数字并固定最小宽度 `7.5ch`，不会随位数变化跳动 |
 | 播放同步 | 两侧同时存在时以 A 为主时钟，每 150ms 检查一次 B 的时间偏差，超过半帧阈值（`0.5 / fps`）才 seek 校正；A 较短并到末尾后改由 B 推进；缩短侧停在末帧；两侧时长不一致时提示「时长不一致」，时间轴取较长一侧。联动关闭（独立态）时不做强制同步，保留两侧各自的帧偏移；播放条只控制主时钟侧，不改变另一侧帧位置 |
-| 当前帧下载 | 两个独立按钮分别下载 `image-a` / `image-b` 当前预览帧，格式固定为 PNG：单帧图命名 `image-a.png`；视频侧从当前播放画面导出 PNG，命名 `image-a_frame_0001.png`（按**全局帧号**补零四位，设置 `preview_start` 后仍从全局序号命名，来自视频预览，并非无损原始帧）；旧版 v1 多帧 PNG 序列仍按全局序号命名 `image-a_02.png` |
+| 当前帧下载 | 两个独立按钮（提示与 tooltip 显示为 `A` / `B`）分别下载 A / B 当前预览帧，格式固定为 PNG，**文件名沿用 `image-a` / `image-b` 前缀**：单帧图命名 `image-a.png`；视频侧从当前播放画面导出 PNG，命名 `image-a_frame_0001.png`（按**全局帧号**补零四位，设置 `preview_start` 后仍从全局序号命名，来自视频预览，并非无损原始帧）；旧版 v1 多帧 PNG 序列仍按全局序号命名 `image-a_02.png` |
 | 内容提示条 | 预览区下方以单行小字提示（超出省略，悬停 `title` 看全文）：编码降级（`视频预览不可用，已显示首帧`；起点非 1 时为 `已显示第 N 帧`）、视频缩小（源画布 → 预览尺寸）、混合尺寸帧、截断帧数（`仅预览前 N/M 帧`；起点非 1 时为 `仅预览第 A–B 帧（共 M 帧）`）、两侧时长不一致、`mediaError`（文件存在但浏览器无法解码 / 播放）；多条同时出现时折叠为「首条 +（另有 N 条，点击展开）」，点击或回车 / 空格展开 / 收起 |
 | 自动中英文 | 优先读取 ComfyUI 设置 `Comfy.Locale`，否则回退到浏览器语言；`zh*` 显示中文，其余显示英文，切换语言设置后实时更新 |
-| 状态恢复 | 模式、滑动分割线位置与联动开关保存在节点 properties 中，重新打开工作流即可恢复；所有预览媒体（PNG / MP4）仅在当前会话有效，不随工作流保存 |
+| 状态恢复 | 模式、滑动分割线位置、联动开关与独立态主控侧（`masterSide`）保存在节点 properties 中，重新打开工作流即可恢复；所有预览媒体（PNG / MP4）仅在当前会话有效，不随工作流保存 |
 
 **数据与临时文件**
 
@@ -372,7 +383,7 @@ Load Image（参考图）──────→ reference ├─→ AdaptiveTileI
 - **编码降级**：运行环境缺少 PyAV 或 `libx264` / 编码失败时，降级为首帧 PNG 并附带 `fallback` 提示，不会让整块预览空白，也不影响透传输出；单帧 PNG 不依赖编码器。
 - **错误状态分层**：`stale`（预览文件失效，如重启后 temp 被清理 / 404）、`runFailed`（上游执行失败且本节点未产出预览）、`mediaError`（文件仍存在但浏览器无法解码或播放）、编码降级（`fallback`）互相独立；任一侧加载失败只丢弃该侧，不遮挡另一侧。
 - 不再把预览 payload 写入节点 properties：每次运行使用带随机后缀的临时文件，重新执行且视频文件变化时停止播放并从起点开始；上游重新执行时预览自动刷新；打开旧工作流会自动清除历史遗留的 `adaptive_compare_payload_v1` 属性。
-- 滑动模式下 `image-a` 在左半、`image-b` 在右半，分割线随鼠标移动；左右 / 上下模式各自完整显示一张图，均按 `object-fit: contain` 不拉伸。缩放与平移对两侧同步生效，滑动模式下分割线始终固定在视口内。
+- 滑动模式下 A 在左半、B 在右半，分割线随鼠标移动；左右 / 上下模式各自完整显示一张图，均按 `object-fit: contain` 不拉伸。缩放与平移对两侧同步生效，滑动模式下分割线始终固定在视口内。
 - 键盘：焦点在预览区且处于滑动对比模式时，`←` / `→` 微调分割线 2%，按住 `Shift` 调整 10%，`Home` / `End` 跳到两端；焦点在预览区（非滑动对比模式）或播放条时，`Space` 播放 / 暂停，`←` / `→` 逐帧，`Shift + ←/→` 步进 10 帧，`Home` / `End` 首末帧（滑动模式下播放条聚焦时方向键仍逐帧）；帧号输入框回车确认、Esc 取消；多条提示可聚焦后回车 / 空格展开。
 
 **推荐接法**
@@ -662,13 +673,13 @@ python tests/test_benchmark.py
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-当前全量 **285 项**（0 skipped）：
+当前全量 **291 项**（0 skipped）：
 
 - `tests/test_adaptive_tile.py`（30 项）：用 stub 模拟 torch / ComfyUI，验证公式、坐标、Params 输出槽位与弃用占位、Split / SplitList 纯切片与 v2 `tile_info`、统一 Merge 的 `INPUT_IS_LIST` 与严格解包、接口校验与参数报错等，无需安装 ComfyUI。
 - `tests/test_tile_geometry.py`（50 项）：纯 Python 验证 `map_coord` half-up、`resolve_uniform_scale` 最小二乘与 2px 容差、画布尺寸、`build_tile_info` / `validate_tile_info` 的结构与覆盖两层校验、`resolve_output_geometry` 的 split / auto / 取整 Region / 邻接标记 / 零尺寸与越界拒绝，以及 `actual_overlap_stats` 网格邻接重叠统计（含零重叠、1px / 2px、映射后无重叠、单块与数量不匹配）。
 - `tests/test_node_utils.py`（11 项）：严格单值解包边界（单元素、空 list 默认 / 报错、多元素报错、`hint` 追加提示、原值透传）与共享校验 `validate_option` / `validate_unit_interval`（含 bool、非数、NaN、inf、越界）。
-- `tests/test_media_preview.py`（47 项）：payload v2 媒体生成——`validate_fps` / `validate_preview_start`、帧计数与生成器、按 `start` 偏移取窗口（跨容器跳过、越界夹到末帧、窗口仅 1 帧按 PNG）、截断（帧数上限 / 时长上限）、单帧 PNG 与多帧 MP4（PyAV `libx264` / `yuv420p` / `+faststart` / `moov` 前置 / 解码读回）、混合尺寸最大画布黑底居中、奇数画布补偶（可见像素不变、补边 ≤1px 且为边缘复制、常规尺寸宽高比误差 < 0.2%）、超大画布（`MAX_PREVIEW_EDGE`）等比缩小且单帧与降级 PNG 不缩小、缩小后主体居中与黑边对称（误差 ≤1px）、A / B 同源画布预览尺寸一致、`encode_sequence` 预览尺寸与失败清理、编码器缺失 / 编码失败降级窗口首帧 PNG 与 `fallback` 字段（含起点非 0）；RGBA / 灰度 + Alpha 视频黑底合成、单帧 / 降级 PNG 保留 Alpha（`RGBA` / `LA`）与 3 通道不变；缺少 PyAV 时跳过编码类用例。
-- `tests/test_compare_viewer.py`（33 项）：对比节点接口与列表声明（`INPUT_IS_LIST` / `OUTPUT_IS_LIST`）、`fps` 与 `preview_start` 控件及非法参数、预览起点偏移 / 截断 / 越界夹到末帧 / 降级窗口首帧、Batch / List 透传与未连接侧 `[None]` 容器、单帧 PNG / 多帧 MP4（Batch 与 List 等价）、List 展平与混合尺寸、嵌套 list / None 跳过、空列表与非法秩、输入规范化、0 帧批次、编码器缺失与编码失败降级且保留透传、注册信息；前端契约（payload 不持久化、无圆角 / 错误遮罩、断线清理、运行失败提示、payload v2 媒体层与播放器关键符号、原生 `fps` / `preview_start` 行隐藏与工具栏控件、循环默认开启、点击预览区切换播放、播放条固定宽度、角标不显示帧率、单张隐藏 `fps` 与「起点」控件 / 角标帧数 / 按帧吸附与悬停全局帧号 / 帧号输入跳转 / 速度 0.25×–4× / 键盘快捷键 / 时间码与刻度线已移除 / 提示条折叠、`start` 偏移与全局帧号 / 区间角标 / 预览区间提示 / 全局帧号跳转夹取 / 全局帧号下载命名、帧中点逐帧定位 `frameSeekTime`、纯图标联动开关与视频侧角标翻页器 `sidePreviewFrameCount` / `sidePagerInfo` / `stepSide`、独立态不强同步、独立态播放条作用范围 `independentPlayback` / `barMaster` / `barFrameCount` / `seekBarFrame` / `seekSideFrame`（只动主侧、帧号与时间轴按主侧帧数、独立播放保持偏移））；缺少 numpy / Pillow 时跳过依赖图像库的用例。
+- `tests/test_media_preview.py`（49 项）：payload v2 媒体生成——`validate_fps` / `validate_preview_start`、帧计数与生成器、按 `start` 偏移取窗口（跨容器跳过、越界夹到末帧、窗口仅 1 帧按 PNG）、截断（帧数上限 / 时长上限）、单帧 PNG 与多帧 MP4（PyAV `libx264` / `yuv420p` / `+faststart` / `moov` 前置 / 解码读回）、混合尺寸最大画布黑底居中、奇数画布补偶（可见像素不变、补边 ≤1px 且为边缘复制、常规尺寸宽高比误差 < 0.2%）、超大画布（`MAX_PREVIEW_EDGE`）等比缩小且单帧与降级 PNG 不缩小、缩小后主体居中与黑边对称（误差 ≤1px）、A / B 同源画布预览尺寸一致、`encode_sequence` 预览尺寸与失败清理、编码进度回调（逐帧 `1..N`、回调异常不影响编码）、编码器缺失 / 编码失败降级窗口首帧 PNG 与 `fallback` 字段（含起点非 0）；RGBA / 灰度 + Alpha 视频黑底合成、单帧 / 降级 PNG 保留 Alpha（`RGBA` / `LA`）与 3 通道不变；缺少 PyAV 时跳过编码类用例。
+- `tests/test_compare_viewer.py`（37 项）：对比节点接口与列表声明（`INPUT_IS_LIST` / `OUTPUT_IS_LIST`）、`hidden.unique_id`、`fps` 与 `preview_start` 控件及非法参数、预览起点偏移 / 截断 / 越界夹到末帧 / 降级窗口首帧、Batch / List 透传与未连接侧 `[None]` 容器、单帧 PNG / 多帧 MP4（Batch 与 List 等价）、List 展平与混合尺寸、嵌套 list / None 跳过、空列表与非法秩、输入规范化、0 帧批次、编码器缺失与编码失败降级且保留透传、编码进度上报（`_build_progress_reporter` 文本 / 节点 ID / 缺失 server 兜底、`compare` 传入 `unique_id` 上报首帧与末帧）、注册信息；前端契约（payload 不持久化、无圆角 / 错误遮罩、断线清理、运行失败提示、payload v2 媒体层与播放器关键符号、原生 `fps` / `preview_start` 行隐藏与工具栏控件、循环默认开启、点击预览区切换播放、播放条固定宽度、角标不显示帧率、单张隐藏 `fps` 与「起点」控件 / 角标帧数 / 按帧吸附与悬停全局帧号 / 帧号输入跳转 / 速度 0.25×–4× / 键盘快捷键 / 时间码与刻度线已移除 / 提示条折叠、`start` 偏移与全局帧号 / 区间角标 / 预览区间提示 / 全局帧号跳转夹取 / 全局帧号下载命名、帧中点逐帧定位 `frameSeekTime`、纯图标联动开关与视频侧角标翻页器 `sidePreviewFrameCount` / `sidePagerInfo` / `stepSide`、独立态不强同步、独立态播放条作用范围 `independentPlayback` / `barMaster` / `barFrameCount` / `seekBarFrame` / `seekSideFrame`（只动主侧、帧号与时间轴按主侧帧数、独立播放保持偏移）、帧号越界提示与 Enter 切起点并 `queuePrompt` / 失焦不生效、独立态 `A` / `B` 侧别徽标与 `masterSide` 持久化、界面标签简化 `A` / `B` 且下载文件名与 API 名保持不变）；缺少 numpy / Pillow 时跳过依赖图像库的用例。
 - `tests/test_color_match.py`（44 项）：参考图对齐、重叠区自洽、强度混合、增益限幅、单块 / 无重叠跳过、多 batch 与参考图广播、统一入口 Batch / List 等价（含 ComfyUI `[batch_tensor]` 形态、`strength=0` 容器保持）、重叠求解异常 / 非有限结果 / 转低精度 dtype 溢出回退恒等变换（Batch 与 List 链路、多 batch 单批失败仅透传失败批、全失败透传且提示只出现一次）、同批块尺寸与数量一致性校验、`resample_method` 校验与透传、与 Merge 共用同一几何入口的跨节点一致性、严格解包与 reference 多元素提示、v1 元数据拒绝、非法参数报错与注册信息。
 - `tests/test_image_color_match.py`（12 项）：单图均值/标准差匹配、直方图分布匹配、参考图缩放、batch 广播与循环取帧、通道保持、强度线性混合、缺少参考图报错及注册信息。
 - `tests/test_pixel_regression.py`（36 项）：Split 纯切片与原图逐像素一致、Split → Merge 像素级往返、多 batch、极端宽高比、overlap=0 与混合模式、Batch / List 逐元素一致、Region 级 Mask（只羽化邻接边 / 1px 重叠安全 / 缓存）、映射后重叠提示（无实际重叠 / 不足 2px）、模型改变块分辨率后的 `resample_method` 缩放、无效权重 / NaN 结果报错与包围盒统计、v2 元数据校验报错、fp32 / fp16 / bf16 行为以及 List 链路不做整批 `cat` 等内存特性。

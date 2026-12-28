@@ -370,6 +370,7 @@ def encode_sequence(
     preset=VIDEO_PRESET,
     preview_width=None,
     preview_height=None,
+    progress=None,
 ):
     """逐帧把可迭代帧序列编码为 H.264 / yuv420p / faststart MP4。
 
@@ -378,6 +379,9 @@ def encode_sequence(
     可选 ``preview_width`` / ``preview_height`` 用于把源画布等比缩小后编码
     （缺省与源画布一致，不缩放）。编码画布奇数边长会在编码侧用 1px 边缘补齐到
     偶数，元数据尺寸仍由调用方保留为可见尺寸。
+
+    可选 ``progress`` 为每写入一帧后回调 ``progress(written)``（回调异常不影响编码），
+    用于向 ComfyUI 上报编码进度。
 
     返回实际写入的帧数；编码器不可用抛 ``EncoderUnavailable``，编码失败抛
     ``EncodeError``，并尽量清理失败的半成品输出文件。
@@ -428,6 +432,12 @@ def encode_sequence(
             for packet in stream.encode(video_frame):
                 container.mux(packet)
             written += 1
+            if progress is not None:
+                try:
+                    progress(written)
+                except Exception:
+                    # 进度回调只用于界面提示，不应影响编码结果。
+                    pass
 
         if written <= 0:
             raise EncodeError("没有可编码的视频帧。")
@@ -508,7 +518,7 @@ def _fallback_image_payload(tensors, temp_dir, side, token, total, code, start=0
         return {"kind": "error", "code": code}
 
 
-def build_side_media(frames, side, fps=DEFAULT_FPS, temp_dir=None, crf=DEFAULT_CRF, start=0):
+def build_side_media(frames, side, fps=DEFAULT_FPS, temp_dir=None, crf=DEFAULT_CRF, start=0, progress=None):
     """为对比节点的一侧生成媒体预览 payload（payload v2 的单侧结构）。
 
     ``frames`` 必须是已规范化的帧容器列表（3D/4D，不含 None 与嵌套 list）；
@@ -520,6 +530,7 @@ def build_side_media(frames, side, fps=DEFAULT_FPS, temp_dir=None, crf=DEFAULT_C
       PNG 并附带 ``fallback`` 信息；
     - 空输入：``{"kind": "empty"}``。
     ``truncated`` 表示预览窗口未覆盖完整序列（起点非 0 或窗口未到末尾）。
+    可选 ``progress`` 在视频编码时逐帧回调 ``progress(written, limit)``。
     """
     fps_value = validate_fps(fps)
     tensors = list(frames)
@@ -552,6 +563,14 @@ def build_side_media(frames, side, fps=DEFAULT_FPS, temp_dir=None, crf=DEFAULT_C
         canvas_width, canvas_height
     )
 
+    def _report_progress(written):
+        if not callable(progress):
+            return
+        try:
+            progress(written, limit)
+        except Exception:
+            pass
+
     try:
         encoded = encode_sequence(
             iter_preview_frames(tensors, limit, start=offset),
@@ -562,6 +581,7 @@ def build_side_media(frames, side, fps=DEFAULT_FPS, temp_dir=None, crf=DEFAULT_C
             crf=crf,
             preview_width=preview_width,
             preview_height=preview_height,
+            progress=_report_progress if callable(progress) else None,
         )
     except EncoderUnavailable as exc:
         logger.warning("AdaptiveTile compare video encoder unavailable: %s", exc)

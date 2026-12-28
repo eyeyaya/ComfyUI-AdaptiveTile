@@ -638,6 +638,33 @@ class TestBuildSideMedia(unittest.TestCase):
         second = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir)
         self.assertNotEqual(side["filename"], second["filename"])
 
+    def test_build_side_media_reports_encoding_progress(self):
+        ok, reason = mp.probe_encoder()
+        if not ok:
+            self.skipTest(f"PyAV / libx264 不可用：{reason}")
+        frames = [np.full((1, 4, 4, 3), level, dtype=np.float32) for level in (0.0, 0.5, 1.0)]
+        calls = []
+        side = mp.build_side_media(
+            frames, "a", 24, temp_dir=self.temp_dir,
+            progress=lambda done, total: calls.append((done, total)),
+        )
+        self.assertEqual(side["kind"], "video")
+        self.assertEqual(calls[-1], (3, 3))
+        self.assertEqual([done for done, _ in calls], [1, 2, 3])
+        self.assertTrue(all(total == 3 for _, total in calls))
+
+        # 进度回调抛错不影响编码结果。
+        broken_calls = []
+
+        def broken(done, total):
+            broken_calls.append(done)
+            raise RuntimeError("progress failed")
+
+        side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir, progress=broken)
+        self.assertEqual(side["kind"], "video")
+        self.assertEqual(side["frame_count"], 3)
+        self.assertEqual(broken_calls, [1, 2, 3])
+
 
 @unittest.skipIf(np is None, "需要 numpy / Pillow（ComfyUI 自带依赖）")
 class TestEncodeSequence(unittest.TestCase):
@@ -699,6 +726,23 @@ class TestEncodeSequence(unittest.TestCase):
             mp.encode_sequence(iter([]), output, 24, 0, 4)
         with self.assertRaises(mp.EncodeError):
             mp.encode_sequence(iter([]), output, 24, 4, 4, preview_width=0)
+
+    def test_encode_sequence_reports_progress_per_frame(self):
+        output = os.path.join(self.temp_dir, "progress.mp4")
+        frames = [np.full((4, 4, 3), level, dtype=np.float32) for level in (0.0, 0.5, 1.0)]
+        seen = []
+        written = mp.encode_sequence(
+            iter(frames), output, 12, 4, 4, progress=lambda done: seen.append(done),
+        )
+        self.assertEqual(written, 3)
+        self.assertEqual(seen, [1, 2, 3])
+
+        # 回调异常不中断编码。
+        def broken(done):
+            raise RuntimeError("boom")
+
+        written = mp.encode_sequence(iter(frames), output, 12, 4, 4, progress=broken)
+        self.assertEqual(written, 3)
 
 
 if __name__ == "__main__":

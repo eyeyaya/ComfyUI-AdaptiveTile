@@ -68,7 +68,7 @@ def _passthrough_output(value):
     return [value]
 
 
-def _build_side(raw_input, side, fps, temp_dir, start=0):
+def _build_side(raw_input, side, fps, temp_dir, start=0, progress=None):
     """规范化输入并生成一侧媒体 payload（空输入返回空侧）。"""
     frames = _normalize_image_input(raw_input)
     if not frames:
@@ -80,7 +80,61 @@ def _build_side(raw_input, side, fps, temp_dir, start=0):
         temp_dir=temp_dir,
         crf=media_preview.DEFAULT_CRF,
         start=start,
+        progress=progress,
     )
+
+
+PROGRESS_UPDATE_INTERVAL_SECONDS = 0.1
+
+
+def _side_display_label(side):
+    """进度文本里的侧别简称（与界面的 A / B 角标一致）。"""
+    return "A" if side == "a" else "B"
+
+
+def _build_progress_reporter(unique_id):
+    """创建编码进度上报回调：``report(side, done, total)`` -> None。
+
+    通过 ComfyUI ``PromptServer.instance.send_progress_text`` 把「编码 A 侧：x/y 帧」
+    显示在节点进度区域；运行环境没有 server / 进度文本接口时返回 None（静默跳过）。
+    发送做 0.1s 节流，首帧与最后一帧总是发送。
+    """
+    node_id = _unwrap_single_input(unique_id, "unique_id", default=None)
+    if node_id is None:
+        return None
+    try:
+        from server import PromptServer
+    except Exception:
+        return None
+    server = getattr(PromptServer, "instance", None)
+    send = getattr(server, "send_progress_text", None)
+    if not callable(send):
+        return None
+
+    last = {"at": 0.0}
+
+    def report(side, done, total):
+        import time
+
+        try:
+            done = int(done)
+            total = int(total)
+        except (TypeError, ValueError):
+            return
+        if total <= 0 or done <= 0:
+            return
+        now = time.monotonic()
+        if 1 < done < total and now - last["at"] < PROGRESS_UPDATE_INTERVAL_SECONDS:
+            return
+        last["at"] = now
+        text = f"编码 {_side_display_label(side)} 侧：{done}/{total} 帧"
+        try:
+            send(text, node_id)
+        except Exception:
+            # 进度文本仅用于界面提示，发送失败不影响预览生成。
+            pass
+
+    return report
 
 
 class AdaptiveTileCompare:
@@ -92,10 +146,10 @@ class AdaptiveTileCompare:
             "required": {},
             "optional": {
                 "image_a": ("IMAGE", {
-                    "tooltip": "左侧 / A 图，可选；支持单图、批次或逐块列表，在节点内显示为 image-a",
+                    "tooltip": "左侧 / A 图，可选；支持单图、批次或逐块列表，节点内角标显示为 A",
                 }),
                 "image_b": ("IMAGE", {
-                    "tooltip": "右侧 / B 图，可选；支持单图、批次或逐块列表，在节点内显示为 image-b",
+                    "tooltip": "右侧 / B 图，可选；支持单图、批次或逐块列表，节点内角标显示为 B",
                 }),
                 "fps": ("INT", {
                     "default": DEFAULT_FPS,
@@ -116,6 +170,8 @@ class AdaptiveTileCompare:
                     ),
                 }),
             },
+            # 仅用于读取节点 ID 以在界面进度区显示编码进度，不进入 API prompt。
+            "hidden": {"unique_id": "UNIQUE_ID"},
         }
 
     RETURN_TYPES = ("IMAGE", "IMAGE")
@@ -128,14 +184,14 @@ class AdaptiveTileCompare:
     DESCRIPTION = (
         "在节点内对比两张图像 / 帧序列（滑动 / 左右 / 上下），支持单图、批次与逐块列表，"
         "多帧序列按 fps 生成视频预览（preview_start 可指定预览起始帧），可下载当前帧；"
-        "输出槽原样透传 image_a 与 image_b。"
+        "输出槽原样透传 A / B 两侧输入（API 名仍为 image_a 与 image_b）。"
     )
     SEARCH_ALIASES = [
         "compare", "image compare", "comparer", "before after", "diff",
         "video compare", "对比", "图像对比", "对比查看",
     ]
 
-    def compare(self, image_a=None, image_b=None, fps=None, preview_start=None):
+    def compare(self, image_a=None, image_b=None, fps=None, preview_start=None, unique_id=None):
         fps_value = media_preview.validate_fps(
             _unwrap_single_input(fps, "fps", default=DEFAULT_FPS)
         )
@@ -146,10 +202,17 @@ class AdaptiveTileCompare:
         )
         start_offset = start_value - 1
         temp_dir = folder_paths.get_temp_directory()
+        reporter = _build_progress_reporter(unique_id)
         payload = {
             "version": media_preview.MEDIA_PAYLOAD_VERSION,
-            "a": _build_side(image_a, "a", fps_value, temp_dir, start_offset),
-            "b": _build_side(image_b, "b", fps_value, temp_dir, start_offset),
+            "a": _build_side(
+                image_a, "a", fps_value, temp_dir, start_offset,
+                progress=(lambda done, total: reporter("a", done, total)) if reporter else None,
+            ),
+            "b": _build_side(
+                image_b, "b", fps_value, temp_dir, start_offset,
+                progress=(lambda done, total: reporter("b", done, total)) if reporter else None,
+            ),
         }
         return {
             "ui": {UI_KEY: [payload]},

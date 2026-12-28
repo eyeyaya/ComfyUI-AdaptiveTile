@@ -45,11 +45,11 @@ const STRINGS = {
     pendingRun: "已接线，运行工作流后显示预览。",
     stale: "预览已失效，请重新运行工作流。",
     runFailed: "上次运行未生成预览，请检查上游节点（如 Load Image）。",
-    download: (side) => `下载 image-${side}`,
-    downloadTitle: (side) => `下载 image-${side} 当前帧（PNG）`,
+    download: (side) => `下载 ${side.toUpperCase()}`,
+    downloadTitle: (side) => `下载 ${side.toUpperCase()} 当前帧（PNG）`,
     downloading: "下载中…",
     downloadFailed: "下载失败",
-    empty: "连接 image-a 和 image-b 后运行工作流即可对比；只连接一侧也可以单独查看。",
+    empty: "连接 A 和 B 后运行工作流即可对比；只连接一侧也可以单独查看。",
     batchPrev: "上一帧",
     batchNext: "下一帧",
     batchHint: (current, previewCount, total) => (
@@ -65,7 +65,7 @@ const STRINGS = {
     linkTitleOn: "当前联动：点击任一侧帧翻页按钮会同步切换两侧（点击改为独立切换）",
     linkTitleOff: (side) => (
       side
-        ? `当前独立：播放条（逐帧 / 时间轴 / 帧号）只控制 image-${side}，角标翻页各自操作本侧（点击改为联动切换）`
+        ? `当前独立：播放条（逐帧 / 时间轴 / 帧号）只控制 ${side.toUpperCase()} 侧，角标翻页各自操作本侧（点击改为联动切换）`
         : "当前独立：两侧帧翻页互不影响（点击改为联动切换）"
     ),
     stageLabel: "图像对比区域，移动鼠标或使用左右方向键调整分割线；点击或按空格暂停/播放视频；非滑动模式下 ←/→ 逐帧、Shift+←/→ 步进 10 帧、Home/End 首末帧；按住 Alt 滚动滚轮缩放图像，放大后按住左键拖动平移",
@@ -79,7 +79,15 @@ const STRINGS = {
       `点击输入帧号跳转（可预览${last > first ? `第 ${first}–${last} 帧` : `第 ${first} 帧`}，共 ${total} 帧），回车确认、Esc 取消`
     ),
     frameJumpLabel: (current, total) => `第 ${current}/${total} 帧（点击输入帧号跳转）`,
-    frameInputTitle: "输入全局帧号后回车跳转（超出预览区间夹到边界），Esc 取消",
+    frameInputTitle: "输入全局帧号后回车跳转；超出当前预览窗口时回车会切换起点并重新运行，Esc 取消",
+    frameOutOfWindow: (target, first, last) => (
+      last > first
+        ? `第 ${target} 帧不在当前预览窗口（第 ${first}–${last} 帧），回车将起点设为 ${target} 并重新运行`
+        : `第 ${target} 帧不在当前预览窗口（第 ${first} 帧），回车将起点设为 ${target} 并重新运行`
+    ),
+    startApplying: (target) => `已将起点设为第 ${target} 帧，正在重新运行工作流…`,
+    startApplyFailed: (target) => `已将起点设为第 ${target} 帧，请手动重新运行工作流`,
+    controlSideTitle: (side, other) => `播放条当前控制 ${side} 侧（点击切换为 ${other} 侧）`,
     frameHover: (frame, total) => `帧 ${frame} / ${total}`,
     framesMeta: (count) => `${count} 帧`,
     framesMetaTruncated: (count, total) => `${count} 帧（共 ${total}）`,
@@ -89,7 +97,7 @@ const STRINGS = {
     noticeMore: (count) => `（另有 ${count} 条，点击展开）`,
     loopOnTitle: "循环播放：开启（点击关闭）",
     loopOffTitle: "循环播放：关闭（点击开启）",
-    downloadVideoTitle: (side) => `下载 image-${side} 当前预览帧（PNG，来自视频预览）`,
+    downloadVideoTitle: (side) => `下载 ${side.toUpperCase()} 当前预览帧（PNG，来自视频预览）`,
     videoUnavailable: (total, start = 0) => (
       start > 0
         ? `视频预览不可用，已显示第 ${start + 1} 帧（共 ${total} 帧）`
@@ -98,12 +106,12 @@ const STRINGS = {
     mediaError: "视频预览无法解码或播放，请重新运行工作流。",
     mediaErrorShort: "视频无法播放",
     downscaled: (side, sourceW, sourceH, width, height) => (
-      `image-${side} 视频预览已缩小：${sourceW} × ${sourceH} → ${width} × ${height}`
+      `${side.toUpperCase()} 侧视频预览已缩小：${sourceW} × ${sourceH} → ${width} × ${height}`
     ),
-    mixedSizes: (side) => `image-${side} 含不同尺寸帧，已按黑底居中`,
-    truncated: (side, count, total) => `image-${side} 仅预览前 ${count}/${total} 帧`,
+    mixedSizes: (side) => `${side.toUpperCase()} 侧含不同尺寸帧，已按黑底居中`,
+    truncated: (side, count, total) => `${side.toUpperCase()} 侧仅预览前 ${count}/${total} 帧`,
     truncatedRange: (side, first, last, total) => (
-      `image-${side} 仅预览${last > first ? `第 ${first}–${last} 帧` : `第 ${first} 帧`}（共 ${total} 帧）`
+      `${side.toUpperCase()} 侧仅预览${last > first ? `第 ${first}–${last} 帧` : `第 ${first} 帧`}（共 ${total} 帧）`
     ),
     durationMismatch: "两侧时长不一致，时间轴以较长一侧为准",
     framesTitle: (count) => `共 ${count} 帧`,
@@ -120,11 +128,11 @@ const STRINGS = {
     pendingRun: "Inputs wired. Run the workflow to show the preview.",
     stale: "Preview expired. Please run the workflow again.",
     runFailed: "The last run produced no preview. Check the upstream nodes (for example, Load Image).",
-    download: (side) => `Download image-${side}`,
-    downloadTitle: (side) => `Download the current image-${side} frame as PNG`,
+    download: (side) => `Download ${side.toUpperCase()}`,
+    downloadTitle: (side) => `Download the current ${side.toUpperCase()} frame as PNG`,
     downloading: "Downloading…",
     downloadFailed: "Download failed",
-    empty: "Connect image-a and image-b, then run the workflow to compare. One side can also be viewed alone.",
+    empty: "Connect A and B, then run the workflow to compare. One side can also be viewed alone.",
     batchPrev: "Previous frame",
     batchNext: "Next frame",
     batchHint: (current, previewCount, total) => (
@@ -140,7 +148,7 @@ const STRINGS = {
     linkTitleOn: "Linked: stepping either side changes both (click to switch to independent stepping)",
     linkTitleOff: (side) => (
       side
-        ? `Independent: playback bar (frame step / timeline / frame input) controls image-${side} only; corner pagers step each side separately (click to link)`
+        ? `Independent: playback bar (frame step / timeline / frame input) controls side ${side.toUpperCase()} only; corner pagers step each side separately (click to link)`
         : "Independent: each side steps on its own (click to link them)"
     ),
     stageLabel: "Image comparison area. Move the pointer or use the left and right arrow keys to move the divider. Click or press Space to pause or play the video. Outside slide compare mode, use the left and right arrows to step frames, Shift plus arrows for 10 frames, and Home or End for the first or last frame. Hold Alt and scroll to zoom the image; drag with the left button to pan.",
@@ -154,7 +162,15 @@ const STRINGS = {
       `Click to type a frame number (preview ${last > first ? `frames ${first}–${last}` : `frame ${first}`} of ${total}); Enter to jump, Esc to cancel`
     ),
     frameJumpLabel: (current, total) => `Frame ${current}/${total} (click to type a frame number)`,
-    frameInputTitle: "Type a global frame number and press Enter to jump (clamped to the preview range); Esc cancels",
+    frameInputTitle: "Type a global frame number and press Enter to jump; outside the current preview window Enter sets the start frame and re-runs; Esc cancels",
+    frameOutOfWindow: (target, first, last) => (
+      last > first
+        ? `Frame ${target} is outside the current preview window (${first}–${last}); press Enter to set the start to ${target} and re-run`
+        : `Frame ${target} is outside the current preview window (frame ${first}); press Enter to set the start to ${target} and re-run`
+    ),
+    startApplying: (target) => `Start set to frame ${target}; re-running the workflow…`,
+    startApplyFailed: (target) => `Start set to frame ${target}; please re-run the workflow manually`,
+    controlSideTitle: (side, other) => `Playback bar controls side ${side} (click to switch to side ${other})`,
     frameHover: (frame, total) => `Frame ${frame} / ${total}`,
     framesMeta: (count) => `${count} frame${count === 1 ? "" : "s"}`,
     framesMetaTruncated: (count, total) => `${count} of ${total} frames`,
@@ -164,7 +180,7 @@ const STRINGS = {
     noticeMore: (count) => ` (+${count} more, click to expand)`,
     loopOnTitle: "Loop playback: on (click to turn off)",
     loopOffTitle: "Loop playback: off (click to turn on)",
-    downloadVideoTitle: (side) => `Download the current image-${side} preview frame as PNG (from the video preview)`,
+    downloadVideoTitle: (side) => `Download the current ${side.toUpperCase()} preview frame as PNG (from the video preview)`,
     videoUnavailable: (total, start = 0) => (
       start > 0
         ? `Video preview unavailable — showing frame ${start + 1} (${total} total)`
@@ -173,12 +189,12 @@ const STRINGS = {
     mediaError: "The video preview could not be decoded or played. Please run the workflow again.",
     mediaErrorShort: "Video unavailable",
     downscaled: (side, sourceW, sourceH, width, height) => (
-      `image-${side} video preview downscaled: ${sourceW} × ${sourceH} → ${width} × ${height}`
+      `${side.toUpperCase()} preview downscaled: ${sourceW} × ${sourceH} → ${width} × ${height}`
     ),
-    mixedSizes: (side) => `image-${side} contains mixed frame sizes (centered on black)`,
-    truncated: (side, count, total) => `image-${side} shows the first ${count}/${total} frames`,
+    mixedSizes: (side) => `${side.toUpperCase()} contains mixed frame sizes (centered on black)`,
+    truncated: (side, count, total) => `${side.toUpperCase()} shows the first ${count}/${total} frames`,
     truncatedRange: (side, first, last, total) => (
-      `image-${side} shows ${last > first ? `frames ${first}–${last}` : `frame ${first}`} of ${total}`
+      `${side.toUpperCase()} shows ${last > first ? `frames ${first}–${last}` : `frame ${first}`} of ${total}`
     ),
     durationMismatch: "Durations differ; the timeline follows the longer side",
     framesTitle: (count) => `${count} frames`,
@@ -795,6 +811,7 @@ function installStyle() {
 
     /* 视频播放控制条：仅在存在视频预览时显示，贴在预览区下方。 */
     .atc-playback {
+      position: relative;
       flex: 0 0 auto;
       display: flex;
       align-items: center;
@@ -891,6 +908,49 @@ function installStyle() {
       white-space: nowrap;
       pointer-events: none;
       font-variant-numeric: tabular-nums;
+    }
+    .atc-pb-hint {
+      position: absolute;
+      right: 62px;
+      bottom: calc(100% + 6px);
+      z-index: 14;
+      width: max-content;
+      max-width: min(280px, 82%);
+      padding: 3px 7px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 4px;
+      background: rgba(17, 19, 24, 0.9);
+      color: #f5f6f8;
+      font-size: 10px;
+      line-height: 1.4;
+      text-align: right;
+      white-space: normal;
+      pointer-events: none;
+      font-variant-numeric: tabular-nums;
+    }
+    .atc-pb-side {
+      flex: none;
+      min-width: 20px;
+      height: 20px;
+      padding: 0 4px;
+      border: 1px solid var(--atc-focus);
+      border-radius: 4px;
+      background: var(--atc-active-bg);
+      color: inherit;
+      font: inherit;
+      font-size: 10px;
+      font-weight: 600;
+      line-height: 1;
+      cursor: pointer;
+      opacity: 0.95;
+    }
+    .atc-pb-side:hover {
+      background: var(--atc-hover-bg);
+      opacity: 1;
+    }
+    .atc-pb-side:focus-visible {
+      outline: 2px solid var(--atc-focus);
+      outline-offset: 1px;
     }
     .atc-pb-frame {
       flex: none;
@@ -1158,7 +1218,7 @@ function mediaUrl(ref) {
 function buildCaption(side) {
   const el = createEl("div", "atc-caption");
   el.dataset.side = side;
-  const name = createEl("span", "atc-caption-name", `image-${side}`);
+  const name = createEl("span", "atc-caption-name", side.toUpperCase());
   const meta = createEl("span", "atc-caption-meta");
   const batch = createEl("span", "atc-batch");
   const prev = createEl("button", "atc-batch-btn", "‹");
@@ -1237,6 +1297,8 @@ function createCompareViewer(node) {
     persistState();
     renderChrome();
     renderImages();
+    // 联动切换会改变播放条作用范围（整段 / 仅主控侧）与侧别徽标显隐，立即刷新。
+    updatePlaybackUI();
     linkButton.blur();
   });
   const fpsControl = createEl("label", "atc-fps");
@@ -1379,6 +1441,9 @@ function createCompareViewer(node) {
   const hoverTip = createEl("div", "atc-pb-tip");
   hoverTip.hidden = true;
   timelineWrap.append(timeline, hoverTip);
+  const controlSideButton = createEl("button", "atc-pb-side");
+  controlSideButton.type = "button";
+  controlSideButton.hidden = true;
   const frameButton = createEl("button", "atc-pb-frame atc-pb-frame-btn");
   frameButton.type = "button";
   const frameInput = createEl("input", "atc-pb-frame atc-pb-frame-input");
@@ -1393,9 +1458,13 @@ function createCompareViewer(node) {
   const loopButton = createEl("button", "atc-pb-btn atc-pb-loop");
   loopButton.type = "button";
   loopButton.innerHTML = LOOP_ICON;
+  const frameHint = createEl("div", "atc-pb-hint");
+  frameHint.hidden = true;
+  frameHint.setAttribute("role", "status");
+  frameHint.setAttribute("aria-live", "polite");
   playbackBar.append(
-    playButton, stepPrevBtn, stepNextBtn, timelineWrap, frameButton, frameInput,
-    speedButton, loopButton,
+    playButton, stepPrevBtn, stepNextBtn, timelineWrap, controlSideButton, frameButton, frameInput,
+    speedButton, loopButton, frameHint,
   );
 
   root.append(stage, notice, playbackBar);
@@ -1444,10 +1513,13 @@ function createCompareViewer(node) {
     timeline,
     timelineWrap,
     hoverTip,
+    controlSideButton,
     frameButton,
     frameInput,
+    frameHint,
     speedButton,
     loopButton,
+    hintTimer: 0,
     playback: {
       playing: false,
       speed: 1,
@@ -1455,6 +1527,9 @@ function createCompareViewer(node) {
       raf: 0,
       lastSyncAt: 0,
       wasPlaying: false,
+      masterSide: (savedState.masterSide === "a" || savedState.masterSide === "b")
+        ? savedState.masterSide
+        : null,
     },
     scrubbing: false,
     editingFrame: false,
@@ -1680,6 +1755,7 @@ function createCompareViewer(node) {
       mode: state.mode,
       split: Number(state.restingSplit.toFixed(4)),
       linked: state.linked,
+      masterSide: state.playback.masterSide,
     };
   };
 
@@ -1951,9 +2027,9 @@ function createCompareViewer(node) {
       const video = state.videos[sides[0]];
       return Number.isFinite(video?.currentTime) ? video.currentTime : 0;
     }
-    // 独立态播放条只反映主时钟侧（A 优先），不因 A 先播完而切到 B，避免帧号跳变。
+    // 独立态播放条只反映当前主控侧（默认 A，可用播放条侧别按钮切换），不因先播完而切换，避免帧号跳变。
     if (independentPlayback()) {
-      const video = state.videos[playbackMaster(sides)];
+      const video = state.videos[preferredMasterSide(sides)];
       return Number.isFinite(video?.currentTime) ? video.currentTime : 0;
     }
     const videoA = state.videos.a;
@@ -2093,7 +2169,7 @@ function createCompareViewer(node) {
   const updateNotice = () => {
     const lang = currentLanguage();
     const strings = STRINGS[lang];
-    const prefix = (side) => (lang === "zh" ? `image-${side}：` : `image-${side}: `);
+    const prefix = (side) => (lang === "zh" ? `${side.toUpperCase()} 侧：` : `${side.toUpperCase()}: `);
     const parts = [];
     const anyMedia = Boolean(currentRef("a") || currentRef("b"));
     for (const side of ["a", "b"]) {
@@ -2150,6 +2226,15 @@ function createCompareViewer(node) {
 
   const playbackMaster = (sides = videoSides()) => (sides.includes("a") ? "a" : "b");
 
+  // 独立态播放条的主控侧：默认 A 优先，可由播放条侧别徽标在 A / B 间切换；联动态始终 A 优先。
+  const preferredMasterSide = (sides = videoSides()) => {
+    if (independentPlayback()) {
+      const chosen = state.playback.masterSide;
+      if ((chosen === "a" || chosen === "b") && sides.includes(chosen)) return chosen;
+    }
+    return playbackMaster(sides);
+  };
+
   // 单侧预览帧数：优先用后端编码帧数，缺失时按 时长 × fps 估算。
   const sideFrameCount = (side) => {
     const count = Number(state.payload[side].frame_count);
@@ -2160,8 +2245,8 @@ function createCompareViewer(node) {
   const playbackFrameCount = (sides) => Math.max(1, ...sides.map((side) => sideFrameCount(side)));
 
   // 播放条作用范围：联动开启时覆盖全部视频侧（游标 / 范围取两侧最大帧数）；
-  // 独立模式只覆盖主时钟侧（A 优先），帧数上限按该侧自己的 frame_count 计算。
-  const barMaster = (sides = videoSides()) => playbackMaster(sides);
+  // 独立模式只覆盖主控侧（A 优先，可切换），帧数上限按该侧自己的 frame_count 计算。
+  const barMaster = (sides = videoSides()) => preferredMasterSide(sides);
   const barFrameCount = (sides = videoSides()) => {
     if (!sides.length) return 1;
     if (independentPlayback()) return sideFrameCount(barMaster(sides));
@@ -2175,8 +2260,8 @@ function createCompareViewer(node) {
   const playbackFrameMeta = (sides = videoSides()) => {
     const active = sides.length ? sides : videoSides();
     if (!active.length) return { start: 0, count: 1, total: 1 };
-    const master = playbackMaster(active);
-    let primary = master;
+    // 独立态播放条只反映当前主控侧（可切换）；联动态取预览帧数更多的一侧（并列取 A）。
+    let primary = independentPlayback() ? barMaster(active) : playbackMaster(active);
     if (!independentPlayback()) {
       for (const side of active) {
         const count = Number(state.payload[side].frame_count) || 0;
@@ -2327,6 +2412,34 @@ function createCompareViewer(node) {
     state.hoverTip.hidden = false;
   };
 
+  const showFrameHint = (text, autoHideMs = 0) => {
+    if (state.hintTimer) {
+      clearTimeout(state.hintTimer);
+      state.hintTimer = 0;
+    }
+    state.frameHint.textContent = text || "";
+    state.frameHint.hidden = !text;
+    if (text && autoHideMs > 0) {
+      state.hintTimer = setTimeout(() => {
+        state.hintTimer = 0;
+        state.frameHint.hidden = true;
+      }, autoHideMs);
+    }
+  };
+
+  const queueWorkflow = () => {
+    // 仅用于「帧号越界 -> 切换起点」后的自动重跑；前端没有该接口时提示用户手动运行。
+    try {
+      if (typeof app?.queuePrompt !== "function") return false;
+      const result = app.queuePrompt(0, 1);
+      if (result && typeof result.catch === "function") result.catch(() => {});
+      return true;
+    } catch (error) {
+      console.warn("[AdaptiveTile] queue prompt failed", error);
+      return false;
+    }
+  };
+
   const updatePlaybackUI = (forcedTime) => {
     const sides = videoSides();
     const showBar = sides.length > 0;
@@ -2345,6 +2458,8 @@ function createCompareViewer(node) {
       state.frameButton.hidden = false;
       state.hoverTip.hidden = true;
       state.hoverClientX = null;
+      state.controlSideButton.hidden = true;
+      showFrameHint("", 0);
       return;
     }
     const strings = STRINGS[currentLanguage()];
@@ -2352,7 +2467,7 @@ function createCompareViewer(node) {
     const fps = sideFps(master);
     const frameCount = barFrameCount(sides);
     const meta = playbackFrameMeta(sides);
-    // 独立态播放条只反映主时钟侧，时长也取主时钟侧；联动态取较长一侧。
+    // 独立态播放条只反映主控侧，时长也取主控侧；联动态取较长一侧。
     const duration = independentPlayback() ? sideDuration(master) : playbackDuration();
     const lastFrame = Math.max(0, frameCount - 1);
     let time;
@@ -2400,6 +2515,21 @@ function createCompareViewer(node) {
     state.stepNextBtn.disabled = frame >= frameCount - 1;
     state.timeline.title = strings.timelineTitle;
     state.timeline.setAttribute("aria-label", strings.timelineTitle);
+    // 独立态且两侧都是视频时，播放条只控制当前主控侧：用 A / B 徽标标明并可点击切换。
+    const canSwitchMaster = independentPlayback() && sides.length > 1;
+    state.controlSideButton.hidden = !canSwitchMaster;
+    if (canSwitchMaster) {
+      const sideLabel = master.toUpperCase();
+      const otherLabel = (master === "a" ? "b" : "a").toUpperCase();
+      const sideTitle = strings.controlSideTitle(sideLabel, otherLabel);
+      state.controlSideButton.textContent = sideLabel;
+      state.controlSideButton.title = sideTitle;
+      state.controlSideButton.setAttribute("aria-label", sideTitle);
+    } else {
+      state.controlSideButton.textContent = "";
+      state.controlSideButton.removeAttribute("title");
+      state.controlSideButton.removeAttribute("aria-label");
+    }
     state.speedButton.textContent = `${state.playback.speed}×`;
     state.speedButton.title = strings.speedTitle;
     state.speedButton.setAttribute("aria-label", strings.speedTitle);
@@ -2998,13 +3128,13 @@ function createCompareViewer(node) {
     const imgRefA = sideKind("a") === "image" ? refA : null;
     const imgRefB = sideKind("b") === "image" ? refB : null;
     if (overlayMode) {
-      setImage(state.overlayImgA, imgRefA, "image-a");
-      setImage(state.overlayImgB, imgRefB, "image-b");
+      setImage(state.overlayImgA, imgRefA, "A");
+      setImage(state.overlayImgB, imgRefB, "B");
       state.splitImgA.hidden = true;
       state.splitImgB.hidden = true;
     } else {
-      setImage(state.splitImgA, imgRefA, "image-a");
-      setImage(state.splitImgB, imgRefB, "image-b");
+      setImage(state.splitImgA, imgRefA, "A");
+      setImage(state.splitImgB, imgRefB, "B");
       state.splitView.classList.toggle("is-vertical", state.mode === "top_bottom");
       state.overlayImgA.hidden = true;
       state.overlayImgB.hidden = true;
@@ -3532,6 +3662,32 @@ function createCompareViewer(node) {
     }
   };
 
+  // 解析帧号输入（全局帧号 1 起，或从标签复制的“全局帧号/总帧数”），返回目标全局帧号与当前预览窗口。
+  const parseFrameInputTarget = (raw, meta) => {
+    const match = String(raw || "").trim().match(/^(\d+)(?:\s*\/\s*\d+)?$/);
+    if (!match) return null;
+    const requested = Number(match[1]);
+    if (!Number.isFinite(requested) || requested < 1) return null;
+    const total = Math.max(1, Math.round(Number(meta.total) || meta.count || 1));
+    const target = clamp(Math.round(requested), 1, total);
+    return {
+      target,
+      first: meta.start + 1,
+      last: meta.start + Math.max(1, meta.count),
+      total,
+    };
+  };
+
+  const outOfWindowTarget = (raw) => {
+    const sides = videoSides();
+    if (!sides.length) return null;
+    const meta = playbackFrameMeta(sides);
+    const parsed = parseFrameInputTarget(raw, meta);
+    if (!parsed) return null;
+    if (parsed.target < parsed.first || parsed.target > parsed.last) return parsed;
+    return null;
+  };
+
   const beginFrameEdit = () => {
     const sides = videoSides();
     if (!sides.length) return;
@@ -3539,6 +3695,7 @@ function createCompareViewer(node) {
     if (frameCount <= 1) return;
     const meta = playbackFrameMeta(sides);
     const frame = currentPlaybackFrame();
+    showFrameHint("", 0);
     state.editingFrame = true;
     state.frameButton.hidden = true;
     state.frameInput.hidden = false;
@@ -3551,7 +3708,7 @@ function createCompareViewer(node) {
     }
   };
 
-  const finishFrameEdit = (commit) => {
+  const finishFrameEdit = (commit, explicit = false) => {
     if (!state.editingFrame) return;
     state.editingFrame = false;
     const raw = state.frameInput.value.trim();
@@ -3559,19 +3716,39 @@ function createCompareViewer(node) {
     state.frameButton.hidden = false;
     const sides = videoSides();
     if (!commit || !sides.length) {
+      showFrameHint("", 0);
       updatePlaybackUI();
       return;
     }
+    const strings = STRINGS[currentLanguage()];
     const meta = playbackFrameMeta(sides);
-    const frameCount = meta.count;
-    // 输入全局帧号（1 起）或从标签复制的“全局帧号/总帧数”；超出当前预览区间时
-    // 夹到最近的可预览帧（区间首 / 末帧），非法输入还原。
-    const match = raw.match(/^(\d+)(?:\s*\/\s*\d+)?$/);
-    if (!match) {
+    const parsed = parseFrameInputTarget(raw, meta);
+    if (!parsed) {
+      showFrameHint("", 0);
       updatePlaybackUI();
       return;
     }
-    const targetFrame = clamp(Number(match[1]) - meta.start - 1, 0, Math.max(0, frameCount - 1));
+    const { target, first, last } = parsed;
+    if (target < first || target > last) {
+      // 目标帧在当前预览窗口之外：按 Enter 时把起点切到该帧并重新运行工作流；
+      // 仅失焦（非 Enter）不自动改起点 / 重跑，避免误触。
+      if (!explicit) {
+        showFrameHint("", 0);
+        updatePlaybackUI();
+        return;
+      }
+      if (state.playback.playing) pauseAll({ quiet: true });
+      applyStartValue(target);
+      updatePlaybackUI();
+      const queued = queueWorkflow();
+      showFrameHint(
+        queued ? strings.startApplying(target) : strings.startApplyFailed(target),
+        queued ? 3500 : 5000,
+      );
+      return;
+    }
+    showFrameHint("", 0);
+    const targetFrame = clamp(target - meta.start - 1, 0, Math.max(0, meta.count - 1));
     seekToFrame(targetFrame);
   };
 
@@ -3591,15 +3768,36 @@ function createCompareViewer(node) {
     stepFrame(1);
     state.stepNextBtn.blur();
   });
+  state.controlSideButton.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const sides = videoSides();
+    if (sides.length < 2) return;
+    const current = barMaster(sides);
+    const next = sides.find((side) => side !== current) || current;
+    state.playback.masterSide = next;
+    persistState();
+    updatePlaybackUI();
+    state.controlSideButton.blur();
+  });
   state.frameButton.addEventListener("click", (event) => {
     event.stopPropagation();
     beginFrameEdit();
+  });
+  state.frameInput.addEventListener("input", () => {
+    if (!state.editingFrame) return;
+    const target = outOfWindowTarget(state.frameInput.value);
+    if (!target) {
+      showFrameHint("", 0);
+      return;
+    }
+    const strings = STRINGS[currentLanguage()];
+    showFrameHint(strings.frameOutOfWindow(target.target, target.first, target.last), 0);
   });
   state.frameInput.addEventListener("keydown", (event) => {
     event.stopPropagation();
     if (event.key === "Enter") {
       event.preventDefault();
-      finishFrameEdit(true);
+      finishFrameEdit(true, true);
       state.frameInput.blur();
     } else if (event.key === "Escape") {
       event.preventDefault();
@@ -3608,7 +3806,7 @@ function createCompareViewer(node) {
     }
   });
   state.frameInput.addEventListener("blur", () => {
-    finishFrameEdit(true);
+    finishFrameEdit(true, false);
   });
   state.timelineWrap.addEventListener("pointerenter", (event) => {
     updateHoverTip(event);
@@ -3703,6 +3901,9 @@ function createCompareViewer(node) {
     state.split = state.restingSplit;
     state.dragging = false;
     state.linked = saved.linked !== false;
+    state.playback.masterSide = (saved.masterSide === "a" || saved.masterSide === "b")
+      ? saved.masterSide
+      : null;
     state.indexA = 0;
     state.indexB = 0;
     // 预览媒体（PNG / MP4）存放在 ComfyUI temp 目录，重启/清理后不可访问；因此预览只在当前会话有效，
@@ -3714,6 +3915,7 @@ function createCompareViewer(node) {
     state.playback.wasPlaying = false;
     state.hoverClientX = null;
     state.hoverTip.hidden = true;
+    showFrameHint("", 0);
     state.noticeExpanded = false;
     stopTicking();
     for (const side of ["a", "b"]) resetVideo(side);
@@ -3788,12 +3990,12 @@ function ensureViewer(node) {
 
 function applySocketLabels(node) {
   for (const input of node.inputs || []) {
-    if (input.name === "image_a") input.label = "image-a";
-    else if (input.name === "image_b") input.label = "image-b";
+    if (input.name === "image_a") input.label = "A";
+    else if (input.name === "image_b") input.label = "B";
   }
   for (const output of node.outputs || []) {
-    if (output.name === "image_a") output.label = "image-a";
-    else if (output.name === "image_b") output.label = "image-b";
+    if (output.name === "image_a") output.label = "A";
+    else if (output.name === "image_b") output.label = "B";
   }
 }
 
