@@ -1,15 +1,16 @@
 # Adaptive Tile 使用说明与交互细节
 
-本文档补充 [README](../README.md) 里没有展开的操作细节，重点说明**图像对比查看器的手势 / 快捷键与列表支持**、**2.4 多帧视频预览与同步播放器**、**两种颜色匹配节点的适用场景与参数含义**、**2.0 迁移指南、2.1 升级、2.2 对比节点列表支持、2.2.1 界面优化、2.3 颜色匹配统一入口、2.3.1 预览生命周期修正、2.4.2 媒体边界修正与 2.5 对比查看器交互升级**，以及常见问题的排查方式。适用于插件 2.5.1 及后续版本（各版本变更见 [README 更新日志](../README.md#更新日志)，接口与工作流迁移见 [§6](#6-20-迁移指南)）。
+本文档补充 [README](../README.md) 里没有展开的操作细节，重点说明**图像对比查看器的手势 / 快捷键与列表支持**、**2.4 多帧视频预览与同步播放器**、**2.6 原生 VIDEO 对比节点（`AdaptiveTileVideoCompare`）的预览规则、时间语义与透传**、**两种颜色匹配节点的适用场景与参数含义**、**2.0 迁移指南、2.1 升级、2.2 对比节点列表支持、2.2.1 界面优化、2.3 颜色匹配统一入口、2.3.1 预览生命周期修正、2.4.2 媒体边界修正与 2.5 对比查看器交互升级**，以及常见问题的排查方式。适用于插件 2.6.0 及后续版本（各版本变更见 [README 更新日志](../README.md#更新日志)，接口与工作流迁移见 [§7](#7-20-迁移指南)）。
 
 ## 目录
 
 - [1. 图像对比查看（AdaptiveTileCompare）交互说明](#1-图像对比查看adaptivetilecompare交互说明)
-- [2. 分块颜色匹配（AdaptiveTileColorMatch）](#2-分块颜色匹配adaptivetilecolormatch)
-- [3. 图像颜色匹配（AdaptiveTileImageColorMatch）](#3-图像颜色匹配adaptivetileimagecolormatch)
-- [4. 示例工作流说明](#4-示例工作流说明)
-- [5. 常见问题（FAQ）](#5-常见问题faq)
-- [6. 迁移指南：2.0 迁移、2.1 升级、2.2 对比节点列表、2.3 颜色匹配统一与 2.4 视频预览](#6-20-迁移指南)
+- [2. 视频对比查看（AdaptiveTileVideoCompare）交互说明](#2-视频对比查看adaptivetilevideocompare交互说明)
+- [3. 分块颜色匹配（AdaptiveTileColorMatch）](#3-分块颜色匹配adaptivetilecolormatch)
+- [4. 图像颜色匹配（AdaptiveTileImageColorMatch）](#4-图像颜色匹配adaptivetileimagecolormatch)
+- [5. 示例工作流说明](#5-示例工作流说明)
+- [6. 常见问题（FAQ）](#6-常见问题faq)
+- [7. 迁移指南：2.0 迁移、2.1 升级、2.2 对比节点列表、2.3 颜色匹配统一、2.4 视频预览与 2.6 原生 VIDEO 对比](#7-20-迁移指南)
 
 ## 1. 图像对比查看（AdaptiveTileCompare）交互说明
 
@@ -192,7 +193,62 @@
 | 节点参数 `fps` | 是，保存在工作流节点控件 | 默认 24；原生 `fps` 参数行已隐藏，由工具栏紧凑 `fps` 输入框编辑，修改后需重新运行工作流生效 |
 | 节点参数 `preview_start` | 是，保存在工作流节点控件 | 默认 1（1 起）；多帧预览起始帧，只影响预览窗口、不改变透传输出，修改后需重新运行工作流生效；原生行隐藏，由工具栏「起点」输入框编辑（仅预览截断或起点非 1 时显示） |
 
-## 2. 分块颜色匹配（AdaptiveTileColorMatch）
+## 2. 视频对比查看（AdaptiveTileVideoCompare）交互说明
+
+`AdaptiveTileVideoCompare`（显示名「视频对比查看 (Video Compare)」）是 2.6.0 新增的独立节点，用于在节点内对比两段**原生 `VIDEO`**（如 `Load Video` / `Create Video` 的输出），并把两侧 `VIDEO` 对象原样透传给下游。它与图像对比节点 `AdaptiveTileCompare` **共享同一套查看器与播放器界面**（三种对比模式、Alt+滚轮缩放、左键平移、播放条、联动 / 独立切换、下载等），但**时间语义不共享**：图像节点使用节点 `fps` 控件与「两侧较长一侧」时间轴；视频节点使用每侧源视频帧率与实际预览窗口时长，时间轴 / 时长只跟随主控侧（联动态 A 为主控，独立态 `masterSide`）。音频不进入节点内预览，但随原始 `VIDEO` 对象完整透传。
+
+### 2.1 输入与输出
+
+- **输入**（可选，类型只接受 `VIDEO`）：API 名为 `video_a`、`video_b`，节点 socket 显示为 **`A`** / **`B`**；每侧只支持**单个 `VIDEO` 对象**（ComfyUI 列表包装 `[video]` 或直接调用传入裸 `VIDEO` 均可）。收到 `[None]`、多个元素（多 `VIDEO` 或混合类型）或非 `VIDEO` 输入会明确报错，不静默取第一个；两侧都未连接（省略或 `None` / `[]`）时该侧为空。
+- **参数 `preview_start`**（`INT`，默认 1，范围 1–1000000，步长 1）：预览起始帧，A / B 两侧分别按**各自源视频帧序号**定位（从 1 开始）；越界时夹到该侧最后一帧；**只影响预览，不改变透传输出**，修改后需重新运行工作流生效。原生参数行隐藏，由工具栏「起点」输入框编辑（仅在预览被截断或起点非 1 时显示）。起点落在末尾等窗口只剩 1 帧的场景按单帧 PNG 预览。
+- **节点没有 `fps` 控件**：预览视频按每侧源视频帧率编码（payload 同时给出有理数 `source_fps: {numerator, denominator}` 与兼容浮点 `fps`）；同一节点内的 A / B 可以是不同帧率、不同分辨率、不同时长的视频，互不影响。
+- **输出**：API 名为 `video_a`、`video_b`，socket 显示为 **`A`** / **`B`**；输出就是输入两侧的**原始 `VIDEO` 对象**（不重新封装、不重编码、不复制，音频等轨道完整保留），可继续接 `Save Video`、`Get Video Components` 等下游节点。预览解码 / 编码失败、降级都不影响透传。
+  - 节点声明 `INPUT_IS_LIST = True`、`OUTPUT_IS_LIST = (True, True)`、`OUTPUT_NODE = True`：与 `AdaptiveTileCompare` 一致，输出端始终是列表容器（`[video]` 为浅拷贝的新列表，元素仍是同一 `VIDEO` 对象），单侧输入也会以 `[video]` 透传；未连接侧为 `[None]`（请不要接到下游）；即使两个输出都不接线，运行工作流也会执行并刷新节点内预览。
+  - 节点不修改输入 `VIDEO` 对象本身；预览失败只记录在界面与日志，工作流仍可成功结束。
+
+### 2.2 预览生成与诊断规则
+
+- **按侧独立生成**：A / B 各自读取元数据、规划预览窗口并解码，互不影响；某侧展平后 1 帧生成 PNG，2 帧及以上按该侧源帧率编码为 H.264 / `yuv420p` / `+faststart` 临时 MP4（与图像节点相同的编码参数）。
+- **预览窗口上限**：起点之后剩余帧数取上限 `min(剩余帧数, 300, floor(30 × 源帧率))`，再按**单侧解码内存预算**收紧：预算按「解码后 RGB float32 帧张量」的理论字节数 `768 MiB ÷ (宽 × 高 × 3 × 4)` 计算，即约 1080p **32 帧**、720p **72 帧**、4K **8 帧**（A / B 两侧独立计算）。超出时只解码预算内帧数，窗口被截断（`truncated=true`），并在日志中记录 `memory_limited`（不写入 payload 字段）；若单帧就超出预算，该侧返回 `preview_resource_limit` 错误，不进行解码。
+- **只解码预览窗口**：通过 `VIDEO.as_trimmed()` 只解码窗口内帧，不使用整段 `get_components()` 兜底；对象不支持 `as_trimmed()` 或返回空窗口时该侧报错 `trim_unavailable`，调用失败报 `trim_failed`，元数据读取失败报 `metadata_failed`。
+- **帧定位与诊断**：起点使用精确帧边界（不提前带回上一帧）；终点保留 1/4 帧容差避免末帧被漏掉，因此最多多带回 1 帧尾部帧，由解码端裁掉并记录 `trimmed_tail_frames`。如果窗口已到视频末尾仍多帧，或尾部多出超过 1 帧，说明无法确认首帧位置，该侧返回 `frame_position_uncertain` 而不猜测。实际解码少于预期时按实际帧数生成预览、**不补帧**，payload 记录 `expected_frame_count`、`decoded_frame_count`、`trimmed_tail_frames`、`shortfall_frames` 与 `shortfall_reason`（`end_of_stream` 表示窗口已到源末尾仍少帧 / 元数据帧数偏差；`decode_shortfall` 表示未到末尾却少帧）。
+- **Alpha**：带 Alpha 的视频（例如 ProRes 4444 `yuva444p12le`，可被 `VideoFromFile` 识别）逐帧按黑底预乘合成（全透明 → 黑，半透明按比例变暗），不一次性生成整个窗口的第二份帧序列；窗口只剩 1 帧或编码降级 PNG 时同样按黑底合成。注意部分容器（如 VP9 Alpha 的 WebM）不被 ComfyUI `VideoFromFile` 返回 Alpha，节点内会按不透明视频显示，这是上游解码能力限制。
+- **编码降级**：运行环境缺少 PyAV / `libx264` 或编码失败时，该侧降级为预览窗口首帧 PNG 并附带降级提示，不影响另一侧与透传输出。
+- **VFR 说明**：第一版以 CFR（恒定帧率）为准确支持目标；VFR 视频按平均帧率近似定位，不承诺源视频帧级精确定位。联动播放按**预览窗口相对时间**同步，不承诺两侧源视频绝对时间一致。
+- **错误码**：`metadata_failed`、`invalid_video`、`invalid_preview_start`、`preview_resource_limit`、`trim_unavailable`、`trim_failed`、`decode_failed`、`frame_position_uncertain`；单侧失败时该侧 payload 为 `{kind: "error", code, message, ...}`，另一侧仍正常显示与透传。
+
+### 2.3 界面与时间语义
+
+界面元素（滑动 / 左右 / 上下、复位、Alt+滚轮缩放、左键平移、播放条、速度、循环、点击预览区切换播放、联动开关、独立态侧别徽标、提示条、快捷键、中英文切换、下载按钮与文件名规则）与 [§1](#1-图像对比查看adaptivetilecompare交互说明) 完全一致，下面只列出与图像节点的差异。
+
+| 项目 | 图像对比（`AdaptiveTileCompare`） | 视频对比（`AdaptiveTileVideoCompare`） |
+|---|---|---|
+| 输入类型 | `IMAGE`（单图 / 批次 / 逐块列表） | `VIDEO`（每侧单个原生 `VIDEO` 对象） |
+| 帧率 | 节点 `fps` 控件（默认 24，只影响预览） | 无 `fps` 控件，按每侧源视频帧率 |
+| 预览上限 | `min(剩余帧数, 300, floor(30 × fps))` | `min(剩余帧数, 300, floor(30 × 源帧率))` 再过单侧解码内存预算（1080p 32 帧 / 720p 72 帧 / 4K 8 帧） |
+| `preview_start` 语义 | 节点展平后帧序列的全局帧序号 | 每侧源视频各自的帧序号 |
+| 联动态时间轴（时长 / 最大帧数） | 两侧较长一侧 / 较大帧数；A 先播完时改由 B 推进 | 只跟随主控侧（A 优先），不取两侧最大；A 播完即结束，另一侧不会接管时间轴 |
+| 独立态时间轴 | 跟随 `masterSide`（`A` / `B` 徽标切换） | 同左；两侧都至少 2 帧时显示可点击侧别徽标 |
+| 两侧时长不一致提示 | 「两侧时长不一致，时间轴以较长一侧为准」 | 「两侧时长不一致，时间轴以主控侧为准」 |
+| 单侧预览失败 | 取决于 payload；该侧丢弃 | 该侧角标显示「预览失败」，悬停看具体 `message`；另一侧可用时提示条显示「A 侧：预览失败：<原因>」；两侧都失败时由空态正文显示 |
+| 运行失败提示 | 「请检查上游节点（如 Load Image）」 | 「请检查上游节点（如 Load Video）」 |
+| 状态持久化键 | `adaptive_compare_state_v1` | `adaptive_video_compare_state_v1`（与图像节点互不干扰） |
+
+- 联动态两侧时间同步按预览窗口相对时间进行：播放中每 150ms 检查一次时间偏差，超过 `0.5 / min(两侧源帧率)` 才 seek 校正；较短一侧停在末帧；主控侧播完即判定结束（循环开启时回绕）。
+- 独立态播放条（逐帧 / 时间轴 / 帧号 / 快捷键）只控制 `masterSide`，角标翻页器各自控制本侧；重新联动时以主控侧当前帧对齐另一侧。
+- 节点内预览临时媒体仍写入 ComfyUI `temp` 目录、不随工作流保存；模式、滑动分割线、联动开关与 `masterSide` 保存在节点 properties；旧 `adaptive_video_compare_payload_v1` 属性在打开时清理。
+- 当前帧下载仍输出 PNG：视频侧从当前预览画面导出（来自视频预览，分辨率同预览画布，并非无损源帧），文件名沿用 `image-a_frame_0001.png` / `image-b_frame_0001.png`（按源视频全局帧号补零四位；`preview_start` 非 1 时首帧为对应全局帧号）。
+
+**推荐接法**
+
+```text
+Load Video A ─→ AdaptiveTileVideoCompare.video_a ──→ video_a（可继续接 Save Video / Get Video Components）
+Load Video B ─→ AdaptiveTileVideoCompare.video_b ──→ video_b
+```
+
+如果要把视频解码为帧序列后按图像节点对比（使用节点 `fps` 与图像级时间轴），先用原生 `Get Video Components` 取出 `images`，再接入 `AdaptiveTileCompare`。
+
+## 3. 分块颜色匹配（AdaptiveTileColorMatch）
 
 用于**分块采样 + 拼图链路**：每块被模型独立处理后可能出现亮度、偏色、对比度不一致，即使有 sine 羽化也会在接缝处留下色带。颜色匹配必须放在**采样之后、拼图之前**，拼完后再调只能改整体色调，无法消除接缝。
 
@@ -206,7 +262,7 @@ AdaptiveTileSplit ─ tiles ─→ 模型链 ─→ AdaptiveTileColorMatch ─ t
 
 > 2.0 起 Split 只做纯切片，不再输出 `scaled_image`；参考图请直接接 Split 输入端的原图（`Load Image` 输出）。
 
-### 2.1 两种校正方式
+### 3.1 两种校正方式
 
 | 方法 | 原理 | 什么时候用 |
 |---|---|---|
@@ -214,7 +270,7 @@ AdaptiveTileSplit ─ tiles ─→ 模型链 ─→ AdaptiveTileColorMatch ─ t
 | `overlap` 重叠区自洽 | 用相邻块的重叠区域建立「均值一致 + 相对标准差一致」的约束，同时锚定「整体均值 / 对比度不漂移」，全局最小二乘解出每块 gain / bias | 没有参考图（纯 txt2img、或参考图已丢弃）时使用；不依赖块的顺序，3×3 及以上网格稳定 |
 | `auto`（默认） | 接入 `reference` 就走参考图对齐，否则走重叠区自洽；`method=reference` 但没接参考图时自动回退 `overlap` 并在 `info` 提示 | 大多数场景保持默认即可 |
 
-### 2.2 参数与输出
+### 3.2 参数与输出
 
 - `method`：`auto` / `reference` / `overlap`，默认 `auto`；传入其他值会直接报错（不再静默回退）。
 - `strength`：0–1，默认 1.0；线性混合校正量。超出 `[0,1]` 或不是数字会报错。觉得校正过头（画面变灰、反差被抹平）可以降到 0.3–0.7 再看效果。
@@ -224,7 +280,7 @@ AdaptiveTileSplit ─ tiles ─→ 模型链 ─→ AdaptiveTileColorMatch ─ t
 - 输出：`tiles`（与输入同数量、同尺寸，直接接 `AdaptiveTileMerge`）与 `info` 摘要。Batch 上游（`[batch_tensor]`）按整批计算并返回 `[整批张量]`（下游普通节点仍只执行 1 次），List 上游（`[tile1, tile2, ...]`）按块视图计算并返回逐块 list（不 `cat` 整批）；`info` 始终是单个字符串。
 - 几何一致性：`output_scale=auto` 时颜色匹配与 Merge 使用同一套统一倍率、坐标映射（half-up）与 Region；只要两边 `output_scale` 一致，裁切参考图所用的坐标就与最终拼接坐标一致。
 
-### 2.3 保护机制与 `info` 提示
+### 3.3 保护机制与 `info` 提示
 
 - 增益限制在 `1/1.6–1.6`，防止极端色块过曝或压黑；纯色块（标准差低于阈值）只调偏置不加增益。
 - 只校正公共通道；参考图多出来的通道会被忽略，输入多出来的通道（如 alpha）保持原值。
@@ -233,15 +289,15 @@ AdaptiveTileSplit ─ tiles ─→ 模型链 ─→ AdaptiveTileColorMatch ─ t
 - `info` 里的「增益 / 偏置范围」可用于判断校正是否过猛：增益明显偏离 1 或偏置绝对值较大时，可以适当降低 `strength`。
 - `auto` 且倍率不为 1 时，`info` 会追加「已按统一倍率 …x 保留放大模型块尺寸」。
 
-### 2.4 使用建议
+### 3.4 使用建议
 
 - 块数、顺序、尺寸保持不变；模型链改变了块分辨率也能按块实际尺寸输出（输出块尺寸恒等于输入块尺寸）。
 - `tile_info` 必须来自产生这批 `tiles` 的同一次 split，且中间不能改变 batch 数量，否则报错。2.0 的 `tile_info` 为 v2 纯几何白名单：拼图与颜色匹配共用两层校验（结构字段 / 类型 / 范围 / 坐标唯一 / 行优先 / 网格完整，以及逐行逐列从 0 到 source 无空洞的覆盖扫描）；v1 元数据会被直接拒绝并提示重新运行 Split。
 - 显存紧张请走 List 链路：`AdaptiveTileSplitList → … → AdaptiveTileColorMatch`（统一节点自动接收逐块 list，参数不变），拼图统一接 `AdaptiveTileMerge`（同一个节点同时接收 Batch 与 List 输入）。List 降低的是**推理阶段**的峰值显存（下游逐块执行）；颜色匹配 / 拼图阶段仍需整批块与整图画布。List 输入按块视图处理：颜色匹配只给实际校正过的块分配新张量、跳过的块复用原视图，拼图逐块累加进画布，不再先把整批块 `cat` 成一个大张量。
 - 想让接缝几乎不可见，优先顺序：`overlap_div` 调小（6 或 4）+ `blend_mode=sine` + 接入 `reference` + 必要时再用颜色匹配。
-- 配合放大模型时，`output_scale` 必须与 Merge 保持一致（都设为 `auto`），并确保外部适配器已把模型输出几何恢复为「原始块尺寸 × 统一倍率」（详见 [§6.4](#64-配合放大模型的分块链路)）。
+- 配合放大模型时，`output_scale` 必须与 Merge 保持一致（都设为 `auto`），并确保外部适配器已把模型输出几何恢复为「原始块尺寸 × 统一倍率」（详见 [§7.4](#74-配合放大模型的分块链路)）。
 
-## 3. 图像颜色匹配（AdaptiveTileImageColorMatch）
+## 4. 图像颜色匹配（AdaptiveTileImageColorMatch）
 
 用于**普通单图 / 单帧链路**的整体调色：不需要 Split / Merge，也没有 `tile_info`。把一张源图和一张参考图接入即可，节点输出与源图同尺寸、同通道数的调色结果。
 
@@ -250,7 +306,7 @@ Load Image（源图）────────→ image    ┐
 Load Image（参考图）──────→ reference ├─→ AdaptiveTileImageColorMatch ─ image ─→ Save Image
 ```
 
-### 3.1 两种匹配方式
+### 4.1 两种匹配方式
 
 | 方法 | 原理 | 优点 | 代价 / 适用场景 |
 |---|---|---|---|
@@ -259,7 +315,7 @@ Load Image（参考图）──────→ reference ├─→ AdaptiveTileI
 
 选择建议：**先用 `mean_std`**，如果只是整体色偏一般已经足够；需要更强的「向参考图色调分布靠拢」效果再切到 `histogram`，并配合 `strength`（建议从 0.6–0.8 起试）控制强度。两者都不会改变图像内容结构，不能修复局部（例如只有某个物体）偏色。
 
-### 3.2 参数与行为
+### 4.2 参数与行为
 
 - `image`：源图，支持 batch（逐帧处理）。
 - `reference`：参考图，**必填**；尺寸与源图不同会自动锁定比例缩放到源图尺寸，并在 `info` 提示「参考图已缩放到 WxH」。
@@ -270,7 +326,7 @@ Load Image（参考图）──────→ reference ├─→ AdaptiveTileI
 - 通道不一致：只匹配公共通道；例如源图 RGBA、参考图 RGB 时，alpha 通道原样保留。参考图单通道（灰度）会被当作首个通道处理，建议先转成与源图相同的通道数。
 - 结果超出 `[0,1]` 时截断并在 `info` 提示。
 
-## 4. 示例工作流说明
+## 5. 示例工作流说明
 
 `examples/` 目录下的 JSON 可直接拖入 ComfyUI 画布（文件 → 打开或直接拖放）。
 
@@ -282,16 +338,17 @@ Load Image（参考图）──────→ reference ├─→ AdaptiveTileI
 | `04_image_compare.json` | 两张 LoadImage → AdaptiveTileCompare | 体验图像对比查看、三种模式、Alt+滚轮缩放、左键拖动平移与下载 |
 | `05_tile_color_match.json` | 在 02 基础上，于 VAEDecode 与 AdaptiveTileMerge 之间加入 AdaptiveTileColorMatch，并把 LoadImage 原图接到 `reference`（2.0 起 Split 不再输出 `scaled_image`） | 图生图分块放大 + 拼前色差校正；默认 `method=auto`（有参考图时走参考图对齐）。可断开 `reference` 并把 `method` 改成 `overlap` 体验无参考图自洽校正 |
 | `06_image_color_match.json` | 两张 LoadImage → AdaptiveTileImageColorMatch → SaveImage，同时把结果与参考图接 AdaptiveTileCompare | 单图整体调色示例；默认 `mean_std`，把 `method` 改成 `histogram` 可对比直方图匹配效果 |
+| `07_video_compare.json` | 两个 LoadVideo → AdaptiveTileVideoCompare | 原生 VIDEO 对比示例：每侧源帧率、主控侧时间轴、三种模式与缩放 / 平移（把两段视频换成自己的即可） |
 
 使用前需替换的内容：
 
-1. `Load Image` 里的占位文件名：`example.png`、`example_a.png` / `example_b.png`、`source.png` / `reference.png`，换成自己的图片；
+1. `Load Image` / `Load Video` 里的占位文件名：`example.png`、`example_a.png` / `example_b.png`、`source.png` / `reference.png`、`example_a.mp4` / `example_b.mp4`，换成自己的图片 / 视频；示例 07 需要先在 `Load Video` 中上传或选择两段视频文件；
 2. 示例 02 / 03 / 05 的 `CheckpointLoaderSimple` 里的 `sd_xl_base_1.0.safetensors` 换成机器上任意带 VAE 的 SD / SDXL 模型；
 3. 图生图 `denoise` 建议保持 0.25–0.45；提示词按需修改。
 
-示例 05 / 06 中的颜色匹配节点不依赖额外模型，单独运行也不会下载任何文件。
+示例 05 / 06 中的颜色匹配节点与示例 07 的视频对比节点不依赖额外模型，单独运行也不会下载任何文件。
 
-## 5. 常见问题（FAQ）
+## 6. 常见问题（FAQ）
 
 **Q：Alt + 滚轮没有缩放图像，反而缩放了画布？**
 A：确认鼠标指针在**图像预览区内**（不是工具栏或节点标题栏），并已运行工作流显示图像；再确认按住了 Alt（macOS 为 Option）。如果 Alt 被浏览器或系统快捷键占用，先点击一下预览区再试。普通滚轮（不按 Alt）按设计是转发给画布缩放画布的。
@@ -318,7 +375,7 @@ A：`histogram` 需对每个通道排序，耗时高于 `mean_std`，且逐通�
 A：不能。分块链路的接缝色差必须在拼图前逐块校正，用统一的 `AdaptiveTileColorMatch`（Batch 与 List 链路共用）；普通单图整体调色用 `AdaptiveTileImageColorMatch`。两者都不改变图像分辨率。
 
 **Q：报错 `tile_info` 缺少字段 / 字段不合法 / 版本不支持？**
-A：确认 `tile_info` 接的是产生这批 `tiles` 的同一次 split 输出，没有经过会改写它的中间节点。报错信息会指出具体字段名。2.0 的 `tile_info` 为 **v2 纯几何白名单**（字段见 [§6.2](#62-tile_info-v2)），拼图与颜色匹配共用两层校验：结构校验（字段 / 类型 / 范围、坐标唯一、行优先、网格完整 `tile_count == actual_cols × actual_rows == len(coords)`）与覆盖校验（逐行逐列扫描，要求从 0 到 `source` 无空洞）。如果提示版本高于当前插件支持的版本，请升级插件；如果拿到的是 v1 旧元数据（`version=1` 或没有 `version`），2.0 会直接拒绝并提示重新运行 Split，重新切一次即可。
+A：确认 `tile_info` 接的是产生这批 `tiles` 的同一次 split 输出，没有经过会改写它的中间节点。报错信息会指出具体字段名。2.0 的 `tile_info` 为 **v2 纯几何白名单**（字段见 [§7.2](#72-tile_info-v2)），拼图与颜色匹配共用两层校验：结构校验（字段 / 类型 / 范围、坐标唯一、行优先、网格完整 `tile_count == actual_cols × actual_rows == len(coords)`）与覆盖校验（逐行逐列扫描，要求从 0 到 `source` 无空洞）。如果提示版本高于当前插件支持的版本，请升级插件；如果拿到的是 v1 旧元数据（`version=1` 或没有 `version`），2.0 会直接拒绝并提示重新运行 Split，重新切一次即可。
 
 **Q：报错 `IMAGE 必须是浮点张量` 或提示块尺寸 / dtype 不一致？**
 A：插件只接受 ComfyUI 常规的 `[B,H,W,C]` 浮点图像张量（FP32 / FP16 / BF16 均可）。请检查中间是否接了输出整型张量（如 uint8）的自定义节点，或 List 链路中混入了不同尺寸 / dtype 的块。
@@ -333,7 +390,7 @@ A：最可能的原因是合并节点仍使用默认的 `output_scale=split`：�
 3. **Merge 设 `output_scale=auto`**（推荐）：以「输入块尺寸 ÷ 原始块尺寸」求统一标量倍率并重建画布 / 坐标，输出放大后的分辨率；若横纵倍率不一致超过 2px 会报错（拒绝非等比拉伸 / 混合块尺寸）。若只需保持原图分辨率，保留 `output_scale=split`，Merge 会用 `resample_method`（默认 `lanczos`）把块缩回 Region 尺寸。
 4. **ColorMatch（可选）**：若放大模型之后还要做分块颜色匹配，把颜色匹配节点的 `output_scale` 也设为 `auto`，它会保留放大后的块尺寸并按映射后的几何裁切参考图；否则会按原图坐标裁切参考图。颜色匹配始终输出与输入同尺寸的块，不负责缩回。
 
-这样合并输出就是放大模型的真实分辨率，例如 2048×2048 原图、模型 2× 放大并恢复几何后输出 4096×4096（详见 [§6.4](#64-配合放大模型的分块链路)）。
+这样合并输出就是放大模型的真实分辨率，例如 2048×2048 原图、模型 2× 放大并恢复几何后输出 4096×4096（详见 [§7.4](#74-配合放大模型的分块链路)）。
 
 **Q：List 链路的块接进 `AdaptiveTileCompare` 只显示第一块 / 想看逐块对比？**
 A：2.2.0 起 `AdaptiveTileCompare` 声明 `INPUT_IS_LIST = True` 与 `OUTPUT_IS_LIST = (True, True)`：List 上游的逐块列表会按帧展平，逐块对比由对比节点内预览完成；2.4 起 2 帧及以上不再逐帧 PNG 翻页，而是按 `fps` 编码为视频预览（最多 `min(总帧数, 300, floor(30 × fps))` 帧），单帧仍为静态 PNG。输出仍以原列表透传给下游（可直接接 `AdaptiveTileMerge`）。如果仍只看到第一块，请确认本机 ComfyUI 已重启并加载 2.4.0。
@@ -381,7 +438,7 @@ A：2.3.0 把分块颜色匹配收敛为单节点 `AdaptiveTileColorMatch`（声
 A：Split 的名义 `overlap` 为 1–3px 时提示重叠区域较窄，正弦羽化可用过渡宽度很小；Merge 会在映射后按 `tile_info` 网格邻接统计实际重叠，首尾相接时提示「映射后无实际重叠，接缝羽化未生效」，仅剩 1px 时提示「映射后实际重叠不足 2px，接缝羽化已退化为均值融合」。需要平滑过渡时增大 `base_overlap`，或减小 `overlap_div_x` / `overlap_div_y` 增加重叠（也可检查 `output_scale` 是否把重叠取整掉了）。
 
 **Q：升级 2.0 后打开旧工作流，Split 少了输出 / 连线报错 / 参数不见了？**
-A：2.0 删除了一些接口，按 [§6 迁移指南](#6-20-迁移指南) 处理即可：`scaled_image` 输出改接 `LoadImage` 原图；`align` / `min_tile_size` / `target_tile` / `target_megapixels` / `upscale_method` 已移除，需要对齐 / 缩放时在 Split 与模型之间接外部适配器；`Params` 的 3/4 号输出改为恒为 0 的弃用占位，`cols` / `rows` 等后续槽位不变；`tile_info` 请重新运行 Split 生成 v2。旧 API prompt 缺少新增必填控件 `resample_method` 时报 `required_input_missing`，补上即可（UI 工作流由前端补默认值）。
+A：2.0 删除了一些接口，按 [§7 迁移指南](#7-20-迁移指南) 处理即可：`scaled_image` 输出改接 `LoadImage` 原图；`align` / `min_tile_size` / `target_tile` / `target_megapixels` / `upscale_method` 已移除，需要对齐 / 缩放时在 Split 与模型之间接外部适配器；`Params` 的 3/4 号输出改为恒为 0 的弃用占位，`cols` / `rows` 等后续槽位不变；`tile_info` 请重新运行 Split 生成 v2。旧 API prompt 缺少新增必填控件 `resample_method` 时报 `required_input_missing`，补上即可（UI 工作流由前端补默认值）。
 
 **Q：Split 输出的块尺寸不是 8 的倍数 / VAE 或模型报尺寸错误？**
 A：2.0 的 Split 是纯切片，不再按 `align` / `min_tile_size` 对齐，块尺寸直接由原图几何决定（如 740×740、1387×827）。如果下游 VAE / 模型要求块边长为 8 的倍数或固定分辨率，请在 Split 之后接外部适配器（如原生 `ImageScale` 或 `Pad` 节点）调整到合规尺寸，并在模型输出后恢复几何（每块 = 原始块尺寸 × 统一倍率）再接入 Merge / ColorMatch；`output_scale=split` 时 Merge 会按 `resample_method` 把块缩回各自 Region 尺寸，输出仍为原图分辨率。
@@ -389,11 +446,11 @@ A：2.0 的 Split 是纯切片，不再按 `align` / `min_tile_size` 对齐，�
 **Q：Merge 报「统一倍率不一致」/「权重无效」/ 结果尺寸不对？**
 A：`output_scale=auto` 要求所有输入块尺寸一致，且横纵放大比例与某个统一标量倍率相差不超过 2px；报错说明模型输出宽高比被改变或适配器未完成几何恢复。请检查适配器是否等比、是否所有块都恢复到相同尺寸。若报「合并失败：K 个输出像素权重无效（<= 0 或非有限值）或结果非有限，包围盒…」，说明几何或输入内容异常（如 tile_info 被改写、块几何与输出倍率不匹配、输入含 NaN / Inf）；插件的 Region 级 Mask 已保证外边界权重为 1、1px 重叠边界不羽化，正常几何下不会出现零权重。
 
-## 6. 2.0 迁移指南
+## 7. 2.0 迁移指南
 
 2.0 的职责边界：**AdaptiveTile 只负责分块几何、`tile_info` 元数据与图像重建**；模型输入尺寸适配（Resize / Pad / 模型要求的固定分辨率）与模型输出几何恢复由外部适配器负责。Split 只做纯切片，Merge 只做几何重建。
 
-### 6.1 节点接口变化
+### 7.1 节点接口变化
 
 | 节点 | 2.0 输入 | 2.0 输出 | 主要变化 |
 |---|---|---|---|
@@ -402,12 +459,12 @@ A：`output_scale=auto` 要求所有输入块尺寸一致，且横纵放大比�
 | `AdaptiveTileSplitList` | 同 Split | 同 Split，`tiles` 为 Image List | 同上；`tile_info` / `info` 仍为单值输出，`OUTPUT_IS_LIST = (True, False, False)` |
 | `AdaptiveTileMerge` | `tiles`、`tile_info`、`blend_mode`、`feather_strength`、`output_scale`、`resample_method` | `image`、`info` | 新增 `resample_method`（末尾，默认 `lanczos`）；按 Region 独立缩放与 Mask；统一几何；2.1 起 `INPUT_IS_LIST = True`，同时接收 Batch / List 输入，输出单张 `image` |
 | `AdaptiveTileColorMatch` | `tiles`、`tile_info`、`method`、`strength`、`output_scale`、`resample_method`（`reference` 可选） | `tiles`、`info` | 新增 `resample_method`；与 Merge 共用几何入口；输出块尺寸恒等于输入块尺寸；2.3 起统一入口（`INPUT_IS_LIST = True`、`OUTPUT_IS_LIST = (True, False)`），同时接收 Batch / List |
-| `AdaptiveTileColorMatchList` | — | — | 2.3.0 起已删除，合并进统一的 `AdaptiveTileColorMatch`（详见 [§6.9](#69-23-升级说明)） |
+| `AdaptiveTileColorMatchList` | — | — | 2.3.0 起已删除，合并进统一的 `AdaptiveTileColorMatch`（详见 [§7.9](#79-23-升级说明)） |
 | `AdaptiveTileImageColorMatch` / `AdaptiveTileCompare` | 无变化 | 无变化 | 不依赖 `tile_info` / 分块几何，2.0 无需迁移 |
 
-控件位置兼容性：删除的控件都在尾部，保留的旧控件位置不变（Split 前 5 项、Params 前 7 项）；`resample_method` 追加在 Merge / ColorMatch 参数末尾（默认 `lanczos`）。2.1.0 未改动任何控件，仅删除 `AdaptiveTileMergeList`（节点数 9 → 8）并把 `AdaptiveTileMerge` 统一为 Batch / List 共用入口，详见 [§6.6](#66-21-升级说明)。2.3.0 未改动任何控件，删除 `AdaptiveTileColorMatchList`（节点数 8 → 7）并把 `AdaptiveTileColorMatch` 统一为 Batch / List 共用入口，详见 [§6.9](#69-23-升级说明)。
+控件位置兼容性：删除的控件都在尾部，保留的旧控件位置不变（Split 前 5 项、Params 前 7 项）；`resample_method` 追加在 Merge / ColorMatch 参数末尾（默认 `lanczos`）。2.1.0 未改动任何控件，仅删除 `AdaptiveTileMergeList`（节点数 9 → 8）并把 `AdaptiveTileMerge` 统一为 Batch / List 共用入口，详见 [§7.6](#76-21-升级说明)。2.3.0 未改动任何控件，删除 `AdaptiveTileColorMatchList`（节点数 8 → 7）并把 `AdaptiveTileColorMatch` 统一为 Batch / List 共用入口，详见 [§7.9](#79-23-升级说明)。
 
-### 6.2 `tile_info` v2
+### 7.2 `tile_info` v2
 
 2.0 的 `tile_info` 只包含几何白名单字段：
 
@@ -429,7 +486,7 @@ A：`output_scale=auto` 要求所有输入块尺寸一致，且横纵放大比�
 
 校验不要求「实际重叠」严格等于名义 `overlap`（贴边回退会让实际重叠略有差异）。`tile_info` 不再保存 `proc_*`、`target_tile`、`upscale_method`、`target_megapixels`、`original_final_size` 等字段，模型处理尺寸与重采样方法由节点参数（`output_scale` / `resample_method`）与外部适配器决定。
 
-### 6.3 旧工作流改法
+### 7.3 旧工作流改法
 
 1. **`scaled_image` 连线（Split 旧槽 3）**
    - 旧工作流里 `scaled_image → ColorMatch.reference` 或 `scaled_image → ImageBlend`：改接 `Load Image` 原图输出（或 Split 输入端分支的原图）。示例 `05_tile_color_match.json` 已按此改写。
@@ -437,7 +494,7 @@ A：`output_scale=auto` 要求所有输入块尺寸一致，且横纵放大比�
    - 注意：旧工作流如果还有连线指向 Split 槽位 3，ComfyUI 校验会以 `HTTP 400` 拒绝（`RETURN_TYPES[3]` 越界），不会静默错接。
 2. **`align` / `min_tile_size`（Split / Params 旧控件）**
    - 2.0 Split 输出的块尺寸不再对齐（例如 740×740 而非 736×736）。若下游 VAE / 模型要求 8 的倍数、最小边长或固定输入尺寸，在 Split 之后接外部适配器（如 `ImageScale` / `Pad`）把每块调整为合规尺寸。
-   - 若适配器只是 pad / resize 且没有在模型后还原几何：`output_scale=split` 会把整块（含 pad）缩回原文 Region 尺寸，可能引入比例误差或黑边，建议在模型输出后先裁掉 pad / 恢复几何再接入 Merge（见 §6.4）。
+   - 若适配器只是 pad / resize 且没有在模型后还原几何：`output_scale=split` 会把整块（含 pad）缩回原文 Region 尺寸，可能引入比例误差或黑边，建议在模型输出后先裁掉 pad / 恢复几何再接入 Merge（见 §7.4）。
 3. **`target_tile` / `target_megapixels` / `upscale_method`（已删除）**
    - `target_tile` 的「缩放到模型固定输入」改由 Split 与模型之间的外部适配器完成；`target_megapixels` 改为 Split 之前缩放整图；`upscale_method` 改由 Merge / ColorMatch 的 `resample_method` 控制。
    - 2.0 不再内置把块拉伸成正方形的行为；外部适配器可按需选择等比缩放或 pad，避免非等比拉伸。
@@ -451,7 +508,7 @@ A：`output_scale=auto` 要求所有输入块尺寸一致，且横纵放大比�
 7. **示例**
    - `examples/01/02/03/05` 已更新为 2.0 控件值（Split 5 项；Merge / ColorMatch 末尾补 `lanczos`），`05` 的 reference 改接 `LoadImage`。旧 1.3.1 示例工作流除 `scaled_image` 外其余端口仍可直接运行。
 
-### 6.4 配合放大模型的分块链路
+### 7.4 配合放大模型的分块链路
 
 ```text
 LoadImage
@@ -485,14 +542,14 @@ LoadImage
 | 几何恢复 | 9 × 1480×1480（740×2） |
 | Merge（auto） | 4096×4096 |
 
-### 6.5 精度与显存
+### 7.5 精度与显存
 
 - Merge 的 Region Mask 与画布累加至少用 FP32，最后转回输入 dtype；多 batch 逐帧独立写入，互不影响。
 - Mask 只为实际邻接边羽化（外边界权重 1），实际重叠 < 2px 的边界不羽化以避免两端为 0；生成后按 Region 尺寸 / 邻接标记 / 混合参数缓存复用。
 - 累加后严格检查权重 `> 0` 且有限、结果有限，失败时报错并给出无效像素数与包围盒。
 - List 链路按块视图处理、不整批 `cat`，峰值不高于 Batch 链路（2.1.0 在 RTX 5060 Ti 上重跑，结果与 2.0 一致：4096×4096 fp16 pipeline 1142.1 → 1034.3 MB，merge 916.8 → 807.0 MB，infer 546.6 → 233.7 MB；2.2.0 未改动分块 / 拼图 / 颜色匹配算法与显存路径，数值沿用）。
 
-### 6.6 2.1 升级说明
+### 7.6 2.1 升级说明
 
 2.1.0 不改变几何算法、羽化数学与 ColorMatch 输出语义，只做接口收敛、严格解包与提示增强。
 
@@ -508,9 +565,9 @@ LoadImage
    - Merge 基于 `tile_info` 网格邻接统计映射后实际重叠（水平边界统计 X 重叠、垂直边界统计 Y 重叠），`info` 提示「映射后无实际重叠，接缝羽化未生效」或「映射后实际重叠不足 2px，接缝羽化已退化为均值融合」；
    - 羽化边判定与提示共用同一网格邻接重叠数据源。
 4. **共享参数校验**：Merge 与 ColorMatch 共用 `validate_option` / `validate_unit_interval`，非法 `blend_mode` / `method` / `strength` / `feather_strength` / `output_scale` / `resample_method` 的判定与报错一致（含拒绝 bool、NaN、inf 与越界值）。
-5. **兼容性**：Split / Params / ColorMatch / 单图颜色匹配 / 对比查看节点的接口与控件不变；`tile_info` 仍为 v2；旧 1.x 工作流的 2.0 迁移步骤见 §6.1–§6.5。
+5. **兼容性**：Split / Params / ColorMatch / 单图颜色匹配 / 对比查看节点的接口与控件不变；`tile_info` 仍为 v2；旧 1.x 工作流的 2.0 迁移步骤见 §7.1–§7.5。
 
-### 6.7 2.2 升级说明
+### 7.7 2.2 升级说明
 
 2.2.0 只扩展 `AdaptiveTileCompare` 的列表能力，不改分块几何、拼图与颜色匹配算法，也不新增节点。
 
@@ -519,7 +576,7 @@ LoadImage
 3. **UI**：节点 payload 结构与前端 `web/compare_viewer.js` 均未改动，旧工作流和已有预览状态可直接沿用。
 4. **兼容性**：现有 Batch 工作流与直接 Python 调用语义不变；只有直接 Python 调用 `compare()` 时返回值容器按 `OUTPUT_IS_LIST` 形态返回（此前未连接侧为 `None`，现为 `[None]`）。
 
-### 6.8 2.2.1 界面优化说明
+### 7.8 2.2.1 界面优化说明
 
 2.2.1 仅调整前端 `web/compare_viewer.js` 的交互与视觉，不改 Python 接口、payload 结构、分块 / 拼图 / 颜色匹配算法与工作流格式。
 
@@ -528,7 +585,7 @@ LoadImage
 3. **布局整理**：移除独立下载按钮行与角落下载按钮，下载入口并入角标；翻页器联动 / 独立两态样式统一；左右 / 上下模式移除整块浅色底板，改用 1px 分割线。
 4. **兼容性**：旧工作流属性缺少 `linked` 时默认按联动处理；其余状态恢复逻辑不变。
 
-### 6.9 2.3 升级说明
+### 7.9 2.3 升级说明
 
 2.3.0 把分块颜色匹配的两个节点合并为一个 `AdaptiveTileColorMatch`，不改颜色匹配算法、几何与输出数值；节点总数 8 → 7。
 
@@ -541,7 +598,7 @@ LoadImage
 4. **严格解包与 `reference` 提示**：`tile_info`、`method`、`strength`、`reference`、`output_scale`、`resample_method` 继续用 `node_utils.unwrap_single_input()` 严格解包（`reference` 多元素 List 的报错末尾附带接法提示：接普通 IMAGE 输出，或先经 `AdaptiveTileMerge` 拼回整图）；`node_utils.unwrap_single_input()` 新增可选 `hint` 参数，仅多元素报错时追加提示。
 5. **兼容性**：`AdaptiveTileSplit` / `SplitList` / `Merge` / `Compare` / 图像颜色匹配节点的接口、控件与输出容器不变；示例工作流 `05_tile_color_match.json` 原本使用的就是 `AdaptiveTileColorMatch`，无需改动。
 
-### 6.10 2.3.1 预览生命周期与界面修正说明
+### 7.10 2.3.1 预览生命周期与界面修正说明
 
 2.3.1 仅调整前端 `web/compare_viewer.js`，不改 Python 接口、payload 结构、分块 / 拼图 / 颜色匹配算法与工作流格式。
 
@@ -551,7 +608,7 @@ LoadImage
 4. **去除圆角框**：移除 `.atc-stage` 的圆角裁剪与错误遮罩底色，三种模式在放大后都不会出现圆角方框。
 5. **运行失败提示**：空态待运行文案改为「已接线，运行工作流后显示预览。」；运行失败且无预览时显示上游节点检查提示，下一次运行开始或成功后清除。
 
-### 6.11 2.4 视频预览与播放器说明
+### 7.11 2.4 视频预览与播放器说明
 
 2.4.0 为 `AdaptiveTileCompare` 增加多帧视频预览与同步播放器，仍只扩展 `IMAGE` 序列（节点输入 `image_a` / `image_b`、输出透传语义与 `INPUT_IS_LIST` / `OUTPUT_IS_LIST` 均不变；原生 `VIDEO` 对比留待后续版本），不改分块几何、拼图与颜色匹配算法，也不新增 / 删除节点。
 
@@ -566,7 +623,7 @@ LoadImage
 9. **2.4.1 界面微调（已合入）**：`fps` 原生控件行隐藏、改由工具栏紧凑 `fps` 输入框编辑（值仍随工作流与 API prompt 保存）；循环播放默认开启；左键单击预览区（非拖动）切换播放 / 暂停；播放条时间 / 帧号标签固定最小宽度并使用等宽数字，避免位数变化引起跳动；视频角标不再显示帧率（仅 `宽 × 高`，截断时追加 `帧数/总数`）。
 10. **验证**：`tests/test_media_preview.py`（2.4.0 时 28 项，2.4.2 扩充至 42 项）覆盖媒体生成、截断、混合尺寸、超大画布缩小、编码降级与失败清理；`tests/test_compare_viewer.py`（23 项）覆盖接口、透传与前端契约；真实 ComfyUI 0.50.0 冒烟新增 `/view` 对 MP4 的 Range（206 / `Accept-Ranges: bytes` / `moov` 前置）与 payload v2 校验。
 
-### 6.12 2.4.2 媒体边界与稳健性修正
+### 7.12 2.4.2 媒体边界与稳健性修正
 
 2.4.2 不改变节点接口、payload v2、前端交互与分块几何，只补齐媒体格式边界与两处稳健性：
 
@@ -577,7 +634,7 @@ LoadImage
 5. **ColorMatch 稳健性**：`_overlap_transform` 增加同批块尺寸一致性与块数量校验（不满足直接报错）；`torch.linalg.solve` 抛出异常（含 `LinAlgError`）、结果含非有限值，或 float64 解在转回输入 dtype（如 `float16`）时溢出为 `inf`，均回退恒等变换，`info` 追加「重叠区线性求解失败，已回退为恒等变换」，透传输入不变、不中断工作流；List 输入仍返回逐块列表，多 batch 仅失败批原样透传（其余批正常校正）、全部失败时整批透传，同一提示只出现一次。
 6. **验证**：全量单测 **271 项**通过（`tests/test_media_preview.py` 42 项、`tests/test_color_match.py` 44 项、`tests/test_pixel_regression.py` 36 项）；前端未改动，仍通过 `node --check`；真实 ComfyUI 0.50.0 冒烟 10 项全部通过，并额外做 RGBA 多帧 Compare 视频预览（透明白色区域黑底合成后解码均值 ≈ 0、不透明区正常，MP4 可解码 6 帧 / `yuv420p` / `moov` 前置，B 侧单帧 PNG 保留 `RGBA`）与编码失败注入降级（`fallback.code = encoder_missing`、A 侧降级 PNG 保留 `RGBA`、灰度 + Alpha 单帧 PNG 为 `LA`）。
 
-### 6.13 2.5 对比查看器交互与逐帧定位升级
+### 7.13 2.5 对比查看器交互与逐帧定位升级
 
 2.5 为 `AdaptiveTileCompare` 增加预览起点参数与对比查看器交互升级（`compare_viewer.py`、`media_preview.py`、`web/compare_viewer.js`、示例 `04` / `06` 与测试；分块几何、拼图与颜色匹配算法不变）。按 P0（纯前端优化）与 P1（预览起点参数 + 全局帧号）两阶段实施，并吸收实际测试后的五项反馈：
 
@@ -590,7 +647,7 @@ LoadImage
 7. **独立态控件归属统一（方案 A）**：联动关闭时，播放条的上一帧 / 下一帧、时间轴、帧号输入、`←/→`、`Home/End` 全部只作用于播放条显示的主时钟侧（`image-a` 优先），不再调用 `seekAll` 把两侧重新对齐；角标翻页器各自操作本侧。新增 `independentPlayback` / `sideFrameCount` / `barMaster` / `barFrameCount` / `seekBarFrame` / `seekSideFrame` / `seekSideTime`：独立态播放条帧号、时间轴范围、悬停与置灰条件按主侧自己的 `start / total / frame_count` 计算，`masterTime()` 在独立态固定读主侧时间（不因 A 先播完切到 B）；独立态播放时两侧从各自当前位置同时播放、保持偏移，已到末帧的一侧再按播放从 0 重播；联动开关与时间轴提示文案同步区分两态。
 8. **验证**：全量单测 **285 项**通过（`tests/test_compare_viewer.py` 33 项，新增 `test_playback_frames_seek_mid_frame`、`test_link_toggle_and_side_pagers_contract`、`test_independent_playback_scope_contract` 等契约；`tests/test_media_preview.py` 47 项）；前端通过 `node --check`；无头 Chrome 实测 28/28 通过（真实 6 帧 MP4 解码校验画面帧：联动态两侧同步、独立态播放条 / 时间轴 / 帧号输入 / 键盘只动 A、B 角标只动 B、A 角标与播放条一致、重新联动对齐、再次独立保持偏移、独立播放保持偏移且暂停停住；另含前一轮 67/67 界面交互回归）。
 
-### 6.14 2.5.1 交互增强与界面标识简化
+### 7.14 2.5.1 交互增强与界面标识简化
 
 针对 2.5.0 使用反馈补齐三处体验并简化界面标识（`web/compare_viewer.js`、`compare_viewer.py`、`media_preview.py`；payload 结构、编码参数与节点输入输出 API 名不变）：
 
@@ -599,3 +656,12 @@ LoadImage
 3. **编码进度上报**：`media_preview.encode_sequence(..., progress=None)` 每写入一帧回调 `progress(written)`（回调异常被吞掉）；`build_side_media(..., progress=None)` 回调 `progress(written, limit)`。`compare_viewer.AdaptiveTileCompare.INPUT_TYPES` 增加 `"hidden": {"unique_id": "UNIQUE_ID"}`，`compare(..., unique_id=None)` 通过 `_build_progress_reporter` 懒加载 `server.PromptServer.instance.send_progress_text`，按侧发送 `编码 A 侧：x/y 帧` / `编码 B 侧：x/y 帧`（0.1s 节流，首帧 / 末帧必发；`unique_id` 经 `unwrap_single_input` 解包；环境不支持时静默跳过）。
 4. **界面标识简化为 `A` / `B`**：角标名称（`.atc-caption-name`）、空态与提示条文案（`A 侧：…` / 独立态 `只控制 A 侧`）、下载按钮文字与 tooltip、图片 `alt` 以及节点输入 / 输出 socket 显示名（`applySocketLabels`）统一改用 `A` / `B`；Python 侧 `image_a` / `image_b` 输入 tooltip 与节点 `DESCRIPTION` 同步改写，`RETURN_NAMES`、API 名、状态字段（`a` / `b`）与**下载文件名**（`image-a.png`、`image-a_frame_0001.png`、`image-a_01.png` 等）保持不变，避免破坏既有工作流接线与文件名约定。中英文文案同步更新（如 `Download A`、`Download the current A frame as PNG`、`A: Video preview unavailable`）。
 5. **验证**：全量单测 **291 项**通过（`tests/test_compare_viewer.py` 37 项，新增 `test_progress_reporter_formats_side_text_and_handles_missing_server`、`test_compare_reports_video_encoding_progress_with_unique_id`、`test_start_jump_side_badge_and_progress_contract`、`test_side_labels_use_a_b_and_keep_download_filenames`；`tests/test_media_preview.py` 49 项，新增 `test_build_side_media_reports_encoding_progress`、`test_encode_sequence_reports_progress_per_frame`）；前端通过 `node --check`；无头 Chrome 实测交互 39/39 通过（两段真实 MP4，A 截断窗口 3–7/8、B 窗口 1–4/6：输入 8 实时提示、失焦不改起点不排队、Enter 写回 `preview_start=8` 并调用一次 `queuePrompt(0,1)`、窗口内输入 5 正常跳转；独立态显示 `A` 徽标、点下一帧只动 A 且保留 B 偏移、点击徽标切到 B 后帧号 3/6 且时间轴范围改为 B、再点下一帧只动 B、缓存 `masterSide`、重新联动隐藏徽标范围合并、再次独立恢复 B）；界面标签中英文各 14/14 通过（socket 标签、空态、角标、下载按钮文字 / tooltip、`alt`、降级与截断范围提示均显示 `A` / `B`，查看器内无 `image-a` / `image-b` 文案，下载文件名仍为 `image-a.png` / `image-a_01.png`）。
+
+### 7.15 2.6.0 原生 VIDEO 对比节点与前端共享化
+
+2.6.0 新增独立原生 VIDEO 对比节点 `AdaptiveTileVideoCompare`，并把图像 / 视频两个对比节点的前端共享为同一套查看器（`video_compare_viewer.py`、`video_preview.py`、`media_preview.py`、`compare_viewer.py`、`__init__.py`、`web/compare_viewer.js`、`examples/07_video_compare.json`、测试与冒烟脚本；`AdaptiveTileCompare` 的接口、payload 结构、时间语义与既有工作流保持不变）。按三阶段实施：
+
+1. **新节点与接口（第一阶段）**：节点显示名「视频对比查看 (Video Compare)」，可选输入 `video_a` / `video_b`（`VIDEO`，每侧仅支持单个 `VIDEO` 对象；`[None]` / 多元素 / 非 `VIDEO` 明确报错）与 `preview_start`（`INT`，默认 1，范围 1–1000000，步长 1，按每侧源视频帧序号定位、越界夹到末帧），输出同名 `video_a` / `video_b` 原样透传原始 `VIDEO` 对象（不重封装 / 重编码 / 复制，音频完整保留）；`INPUT_IS_LIST = True`、`OUTPUT_IS_LIST = (True, True)`、`OUTPUT_NODE = True`、`hidden.unique_id`，无 `fps` 控件；未连接侧 `[None]`。预览解码 / 编码失败不影响透传输出。
+2. **预览链路（第一阶段）**：每侧只读元数据后规划窗口：起点偏移后剩余帧数取上限 `min(剩余帧数, 300, floor(30 × 源帧率))`，再按单侧「RGB float32 解码张量」预算 `768 MiB ÷ (W × H × 3 × 4)` 收紧（1080p 32 帧、720p 72 帧、4K 8 帧，A / B 独立计算；单帧超预算报 `preview_resource_limit`；`memory_limited` 只进日志不写 payload）。只通过 `as_trimmed()` 解码窗口，不做整段 `get_components()` 兜底：起点精确帧边界（0 容差）、终点 1/4 帧容差最多多带 1 帧尾部帧并裁掉（`trimmed_tail_frames`）；窗口到末尾仍多帧或尾部多出 >1 帧报 `frame_position_uncertain`；少帧按实际帧数生成、不补帧，记录 `expected_frame_count` / `decoded_frame_count` / `trimmed_tail_frames` / `shortfall_frames` / `shortfall_reason`（`end_of_stream` / `decode_shortfall`）；payload 由 `media_preview.build_window_media` 统一生成，带精确有理数 `source_fps: {numerator, denominator}` 与兼容浮点 `fps`、实际编码帧数、`truncated`（起点 > 0 或窗口未覆盖末尾）。带 Alpha 的视频（ProRes 4444 等）经逐帧 `_AlphaCompositedFrames` 按黑底预乘（峰值仅多 1 帧临时内存）；VP9 Alpha WebM 不被 `VideoFromFile` 返回 Alpha 时按不透明显示。第一版以 CFR 为目标，VFR 按平均帧率近似定位、不承诺帧级精确；联动播放按预览窗口相对时间同步。
+3. **前端共享化（第三阶段）**：`web/compare_viewer.js` 用节点配置表 `COMPARE_NODE_CONFIGS`（`uiKey / payloadKey / stateKey / viewerKey / domWidgetName / domWidgetType / inputNames / hasFpsWidget / timelineMode / stringOverrides`）驱动单一 `createCompareViewer(node, config)` 与单一扩展 `AdaptiveTile.CompareViewers`，两个节点实例各自持有独立 viewer、state 与持久化键（`adaptive_video_compare_state_v1`，打开时清理 `adaptive_video_compare_payload_v1`）。坚持冻结边界——**共享播放器与交互逻辑，不共享时间语义**：IMAGE 保持 `timelineMode: "longest"`（两侧较长一侧时长 / 最大帧数、A 先播完可改由 B 推进、节点 `fps` 控件）；VIDEO 使用 `timelineMode: "master"`（`playbackDuration` / `masterTime` / `playbackFrameCount` / `playbackFrameMeta` / `tick` 的 `endedAll` 均只跟随主控侧：联动态 A 优先、独立态 `masterSide`，不取两侧最大，A 播完即结束），`hasFpsWidget: false` 强制隐藏 fps 控件，时长不一致提示改为「两侧时长不一致，时间轴以主控侧为准」。新增 `error` payload 的 `message` / `start` / `total` 归一化：单侧失败时角标显示「预览失败」并以 `title` 显示原因、另一侧可用时提示条显示「A 侧：预览失败：<原因>」、两侧都失败时由空态正文显示；VIDEO 的 `runFailed` 通过 `stringOverrides` 指向 `Load Video`。socket 标签按 `config.inputNames` 统一显示 `A` / `B`，下载文件名继续沿用 `image-a` / `image-b` 前缀。新增示例 `examples/07_video_compare.json`。
+4. **验证（第四阶段回归）**：全量单测 **325 项**通过（新增 `tests/test_video_compare.py` 31 项；`tests/test_compare_viewer.py` 40 项，新增 `TestVideoCompareFrontendContract` 3 项；`tests/test_comfy_integration.py` 12 项验证 8 个节点与 7 个示例）；`node --check web/compare_viewer.js` 通过；`scripts/ui_smoke/run.py` 无头 Chrome 界面冒烟中英文各 **57/57** 通过（原 36 项 IMAGE 检查 + 新增 20 项 VIDEO 检查：共享配置与独立 DOM widget / 状态键、A/B socket 标签、主控侧时间轴 3/6 而非 B 的 5 帧、隐藏 fps、各自源区间角标、真实视频解码、联动步进双方按主控时间定位、独立态徽标 A→B 切换与只动 B、状态只写 VIDEO 键、单侧 error payload 文案与另一侧可操作）。真实 ComfyUI 0.50.0 冒烟：`scripts/comfyui_smoke_test.py` **12/12** 项通过（新增 VIDEO 预览 / 透传 / 单侧失败隔离 2 项，并修正 `AdaptiveTileCompare` 可选输入检查纳入 `preview_start`）；阶段二专项冒烟脚本 **15/15** 项通过（双侧 9 帧逐帧亮度定位、单侧 / 起点偏移 / 末尾 3 帧 / 单帧 PNG / 越界夹取、A/B 各自源帧率与源帧序号、少帧诊断 `shortfall_frames=1 end_of_stream`、ProRes 4444 Alpha 黑底预乘、1080p 40 帧预算裁到 32 帧并裁尾 1 帧、带音频透传 SaveVideo 保留 AAC 0.362s + GetVideoComponents 9 图 + SaveAudio、单侧损坏隔离、未连接 empty、真实 `VideoFromFile` 对象身份透传）。真实无头 Chrome 打开本机 ComfyUI 加载 `examples/07_video_compare.json` 端到端 **20/20** 项通过（示例可加载与节点 / 标签 / DOM widget / 原生行隐藏、真实 `app.queuePrompt` 运行生成 A 6 帧 12fps / B 4 帧 24fps payload、真实视频元素解码 240×160 时长 0.5s / 0.1667s、角标显示各自帧数、fps 控件隐藏且时间轴按主控 A `max=5`、时长不一致提示、点击逐帧两侧均定位 0.125s、独立态徽标 A→B 后 `max=3` 且只动 B、状态只写 `adaptive_video_compare_state_v1`、损坏 A 角标「预览失败」/ 提示条原因 / B 可播放可逐帧、无页面运行时异常）。

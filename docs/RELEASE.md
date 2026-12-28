@@ -31,7 +31,7 @@ python scripts/release_check.py
 python scripts/comfyui_smoke_test.py --url http://127.0.0.1:8188
 ```
 
-ComfyUI 需正在运行并已加载本插件目录。脚本会检查节点注册、接口、列表透传、Compare 预览与 legacy 兼容等；会向 `ComfyUI/output` 写入 `adaptive_smoke` 前缀 PNG（不自动清理）。
+ComfyUI 需正在运行并已加载本插件目录。脚本会检查节点注册、接口、列表透传、Compare 预览、VIDEO Compare 预览 / 透传 / 单侧失败隔离与 legacy 兼容等；会向 `ComfyUI/output` 写入 `adaptive_smoke` 前缀 PNG / MP4、向 `ComfyUI/input` 上传 `adaptive_smoke_*` 测试素材（不自动清理）。
 
 ### 2.3 CI
 
@@ -42,7 +42,7 @@ ComfyUI 需正在运行并已加载本插件目录。脚本会检查节点注册
 
 ## 3. 版本发布步骤
 
-1. **版本号**：更新 `pyproject.toml` 的 `version`、README 徽章与更新日志（未发布段落改为 `### vX.Y.Z（当前版本）` 并移除旧版本的“当前版本”字样）、`docs/USAGE.md` 的适用版本与对应说明。
+1. **版本号**：更新 `pyproject.toml` 的 `version`、README 徽章与更新日志（未发布段落改为 `### vX.Y.Z（当前版本）` 并移除旧版本的“当前版本”字样）、`docs/USAGE.md` 的适用版本与对应说明（含新节点章节、章节交叉引用与迁移说明）。
 2. **检查**：运行 `python scripts/release_check.py`；如有真实 ComfyUI 环境，再运行 `python scripts/comfyui_smoke_test.py --url ...`。
 3. **同步本机插件目录**（维护者环境）：把改动文件复制到 ComfyUI 的 `custom_nodes/eyeya-adaptive-tile/`，逐文件核对 md5 一致。
 4. **提交与标签**：
@@ -62,6 +62,6 @@ ComfyUI 需正在运行并已加载本插件目录。脚本会检查节点注册
 
 - `harness.html` + `scripts/app.js` + `scripts/api.js`：最小 app/api 模拟，直接加载真实的 `web/compare_viewer.js`；
 - `run.py`：用 `media_preview.encode_sequence` 现场生成两段真实 MP4 与 PNG，启动本地 HTTP 服务（支持 Range 请求以便视频定位），驱动无头 Chrome 执行检查并汇总结果；
-- 覆盖：A/B 标签与下载命名、联动态同步逐帧、独立态主控侧 A↔B 切换与偏移保持、重新联动、帧号越界提示 / 失焦不生效 / Enter 改起点并 `queuePrompt(0, 1)`、下载文件名保持 `image-a*` / `image-b*`。
+- 覆盖：`AdaptiveTileCompare`（IMAGE）A/B 标签与下载命名、联动态同步逐帧、独立态主控侧 A↔B 切换与偏移保持、重新联动、帧号越界提示 / 失焦不生效 / Enter 改起点并 `queuePrompt(0, 1)`、下载文件名保持 `image-a*` / `image-b*`；`AdaptiveTileVideoCompare`（VIDEO）配置表 / 独立 DOM widget 与状态键、A/B socket 标签、隐藏 fps 控件、时间轴与时长只跟随主控侧（联动态 A / 独立态 `masterSide`）、独立态只动主控侧、单侧 error payload（角标「预览失败」+ 提示条原因）且另一侧可继续操作。
 
 需要本机有 Chrome / Chromium（自动探测，或 `--chrome` / `CHROME_PATH` 指定）与 `numpy`、`pillow`、`av`。

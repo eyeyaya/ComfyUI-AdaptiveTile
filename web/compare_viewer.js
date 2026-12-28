@@ -1,10 +1,45 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
-const NODE_TYPE = "AdaptiveTileCompare";
-const UI_KEY = "adaptive_compare";
-const PAYLOAD_KEY = "adaptive_compare_payload_v1";
-const STATE_KEY = "adaptive_compare_state_v1";
+// 图像与视频对比节点共享同一套查看器 / 播放器实现，通过节点配置表区分节点接口与时间语义：
+// - IMAGE：使用节点 fps 控件，时间轴沿用两侧较长一侧（longest）；
+// - VIDEO：无 fps 控件，预览按各自源帧率，时间轴 / 时长只跟随主控侧
+//   （联动态 A 为主控，独立态 masterSide），不取两侧最大帧数。
+const COMPARE_NODE_CONFIGS = {
+  AdaptiveTileCompare: {
+    nodeType: "AdaptiveTileCompare",
+    uiKey: "adaptive_compare",
+    payloadKey: "adaptive_compare_payload_v1",
+    stateKey: "adaptive_compare_state_v1",
+    viewerKey: "__adaptiveCompare",
+    domWidgetName: "adaptive_compare_viewer",
+    domWidgetType: "adaptive_compare",
+    inputNames: { a: "image_a", b: "image_b" },
+    hasFpsWidget: true,
+    timelineMode: "longest",
+    stringOverrides: null,
+  },
+  AdaptiveTileVideoCompare: {
+    nodeType: "AdaptiveTileVideoCompare",
+    uiKey: "adaptive_video_compare",
+    payloadKey: "adaptive_video_compare_payload_v1",
+    stateKey: "adaptive_video_compare_state_v1",
+    viewerKey: "__adaptiveVideoCompare",
+    domWidgetName: "adaptive_video_compare_viewer",
+    domWidgetType: "adaptive_video_compare",
+    inputNames: { a: "video_a", b: "video_b" },
+    hasFpsWidget: false,
+    timelineMode: "master",
+    stringOverrides: {
+      zh: {
+        runFailed: "上次运行未生成预览，请检查上游节点（如 Load Video）。",
+      },
+      en: {
+        runFailed: "The last run produced no preview. Check the upstream nodes (for example, Load Video).",
+      },
+    },
+  },
+};
 const MODES = ["slide", "side_by_side", "top_bottom"];
 const PLAYBACK_SPEEDS = [0.25, 0.5, 1, 2, 4];
 const SYNC_CHECK_INTERVAL_MS = 150;
@@ -121,6 +156,9 @@ const STRINGS = {
     ),
     downscaledTitle: (width, height) => `原始画布 ${width} × ${height}`,
     mixedTitle: "含不同尺寸帧（黑底居中）",
+    sideErrorShort: "预览失败",
+    sideError: (message) => (message ? `预览失败：${message}` : "预览失败"),
+    durationMismatchMaster: "两侧时长不一致，时间轴以主控侧为准",
   },
   en: {
     notConnected: "Not connected",
@@ -204,8 +242,17 @@ const STRINGS = {
     ),
     downscaledTitle: (width, height) => `Source canvas ${width} × ${height}`,
     mixedTitle: "Mixed frame sizes (centered on black)",
+    sideErrorShort: "Preview failed",
+    sideError: (message) => (message ? `Preview failed: ${message}` : "Preview failed"),
+    durationMismatchMaster: "Durations differ; the timeline follows the master side",
   },
 };
+
+function stringsFor(lang, config) {
+  const base = STRINGS[lang];
+  const extra = config?.stringOverrides?.[lang];
+  return extra ? { ...base, ...extra } : base;
+}
 
 const DOWNLOAD_ICON = `
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -1113,10 +1160,14 @@ function normalizeSide(side) {
     ? side.kind
     : (Array.isArray(side.images) ? "image" : "empty");
   if (rawKind === "error") {
+    const start = Math.max(0, Math.floor(Number(side.start) || 0));
     return {
       ...emptySide(),
       kind: "error",
       code: typeof side.code === "string" ? side.code : "error",
+      message: typeof side.message === "string" ? side.message : "",
+      start,
+      total: Math.max(start, Math.floor(Number(side.total) || 0)),
     };
   }
   if (rawKind === "video") {
@@ -1241,10 +1292,15 @@ function buildDownloadButton(side) {
   return { button, label };
 }
 
-function createCompareViewer(node) {
+function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCompare) {
   installStyle();
   ensureLocaleWatcher();
   ensureExecutionWatcher();
+
+  const PAYLOAD_KEY = config.payloadKey;
+  const STATE_KEY = config.stateKey;
+  const followsMasterTimeline = config.timelineMode === "master";
+  const getStrings = (lang = currentLanguage()) => stringsFor(lang, config);
 
   const savedState = node.properties?.[STATE_KEY] || {};
   const savedSplit = Number(savedState.split);
@@ -1471,6 +1527,7 @@ function createCompareViewer(node) {
 
   const state = {
     node,
+    config,
     root,
     stage,
     overlay,
@@ -1720,7 +1777,7 @@ function createCompareViewer(node) {
     syncStartControl();
   });
 
-  const widget = node.addDOMWidget("adaptive_compare_viewer", "adaptive_compare", root, {
+  const widget = node.addDOMWidget(config.domWidgetName, config.domWidgetType, root, {
     serialize: false,
     hideOnZoom: false,
     getMinHeight: () => 230,
@@ -1985,6 +2042,9 @@ function createCompareViewer(node) {
   const playbackDuration = () => {
     const sides = videoSides();
     if (!sides.length) return 0;
+    // VIDEO 节点：时间轴与播放时长只跟随主控侧（联动态 A 为主控 / 独立态 masterSide），
+    // 不取两侧最大时长；IMAGE 节点保留原有「较长一侧」语义。
+    if (followsMasterTimeline) return sideDuration(barMaster(sides));
     return Math.max(...sides.map((side) => sideDuration(side)));
   };
 
@@ -2029,6 +2089,11 @@ function createCompareViewer(node) {
     }
     // 独立态播放条只反映当前主控侧（默认 A，可用播放条侧别按钮切换），不因先播完而切换，避免帧号跳变。
     if (independentPlayback()) {
+      const video = state.videos[preferredMasterSide(sides)];
+      return Number.isFinite(video?.currentTime) ? video.currentTime : 0;
+    }
+    // VIDEO 联动态固定由主控侧（A 优先）驱动时间轴，不让较晚结束的另一侧接管。
+    if (followsMasterTimeline) {
       const video = state.videos[preferredMasterSide(sides)];
       return Number.isFinite(video?.currentTime) ? video.currentTime : 0;
     }
@@ -2132,7 +2197,7 @@ function createCompareViewer(node) {
   // 提示条默认单行摘要（多条时折叠，title 保留全文，点击展开 / 收起），避免挤占舞台高度。
   const renderNoticeText = () => {
     const lang = currentLanguage();
-    const strings = STRINGS[lang];
+    const strings = getStrings(lang);
     const parts = state.noticeParts;
     const multi = parts.length > 1;
     if (!parts.length) {
@@ -2168,12 +2233,18 @@ function createCompareViewer(node) {
 
   const updateNotice = () => {
     const lang = currentLanguage();
-    const strings = STRINGS[lang];
+    const strings = getStrings(lang);
     const prefix = (side) => (lang === "zh" ? `${side.toUpperCase()} 侧：` : `${side.toUpperCase()}: `);
     const parts = [];
     const anyMedia = Boolean(currentRef("a") || currentRef("b"));
     for (const side of ["a", "b"]) {
       const sideData = state.payload[side];
+      if (sideData.kind === "error") {
+        // 单侧预览失败：只在另一侧有可用媒体时进入提示条；两侧都没有可用媒体时
+        // 由空态正文显示错误，避免重复。
+        if (anyMedia) parts.push(`${prefix(side)}${strings.sideError(sideData.message)}`);
+        continue;
+      }
       if (sideData.kind === "image" && sideData.fallback) {
         parts.push(`${prefix(side)}${strings.videoUnavailable(sideData.total, sideData.start || 0)}`);
       }
@@ -2216,7 +2287,7 @@ function createCompareViewer(node) {
       && !state.mediaError.a && !state.mediaError.b) {
       const tolerance = 0.5 / Math.min(sideFps("a"), sideFps("b"));
       if (Math.abs(sideDuration("a") - sideDuration("b")) > tolerance) {
-        parts.push(strings.durationMismatch);
+        parts.push(followsMasterTimeline ? strings.durationMismatchMaster : strings.durationMismatch);
       }
     }
     state.noticeParts = parts;
@@ -2242,7 +2313,11 @@ function createCompareViewer(node) {
     return Math.max(1, Math.round(sideDuration(side) * sideFps(side)) || 1);
   };
 
-  const playbackFrameCount = (sides) => Math.max(1, ...sides.map((side) => sideFrameCount(side)));
+  const playbackFrameCount = (sides) => {
+    // VIDEO 节点按主控侧实际预览帧数计算时间轴，不取两侧最大帧数。
+    if (followsMasterTimeline) return sideFrameCount(barMaster(sides));
+    return Math.max(1, ...sides.map((side) => sideFrameCount(side)));
+  };
 
   // 播放条作用范围：联动开启时覆盖全部视频侧（游标 / 范围取两侧最大帧数）；
   // 独立模式只覆盖主控侧（A 优先，可切换），帧数上限按该侧自己的 frame_count 计算。
@@ -2263,9 +2338,12 @@ function createCompareViewer(node) {
     // 独立态播放条只反映当前主控侧（可切换）；联动态取预览帧数更多的一侧（并列取 A）。
     let primary = independentPlayback() ? barMaster(active) : playbackMaster(active);
     if (!independentPlayback()) {
-      for (const side of active) {
-        const count = Number(state.payload[side].frame_count) || 0;
-        if (count > (Number(state.payload[primary].frame_count) || 0)) primary = side;
+      // IMAGE 节点联动态取预览帧数最多的一侧；VIDEO（master 时间语义）固定主控侧。
+      if (!followsMasterTimeline) {
+        for (const side of active) {
+          const count = Number(state.payload[side].frame_count) || 0;
+          if (count > (Number(state.payload[primary].frame_count) || 0)) primary = side;
+        }
       }
     }
     const sideData = state.payload[primary];
@@ -2322,7 +2400,7 @@ function createCompareViewer(node) {
   };
 
   const updatePagers = () => {
-    const strings = STRINGS[currentLanguage()];
+    const strings = getStrings();
     for (const side of ["a", "b"]) {
       const caption = state.captions[side];
       const info = sidePagerInfo(side);
@@ -2405,7 +2483,7 @@ function createCompareViewer(node) {
     const ratio = clamp((event.clientX - rect.left) / rect.width, 0, 1);
     const frame = clamp(Math.round(ratio * last), 0, last);
     const targetRatio = last > 0 ? frame / last : 0;
-    const strings = STRINGS[currentLanguage()];
+    const strings = getStrings();
     state.hoverClientX = event.clientX;
     state.hoverTip.textContent = strings.frameHover(meta.start + frame + 1, meta.total);
     state.hoverTip.style.left = `${clamp(targetRatio * 100, 6, 94)}%`;
@@ -2446,6 +2524,8 @@ function createCompareViewer(node) {
     state.playbackBar.hidden = !showBar;
     // fps 仅对多帧视频预览有意义：单张 / 无视频时隐藏工具栏 fps 控件，避免无效占位。
     state.fpsControl.hidden = !showBar;
+    // VIDEO 节点没有 fps 参数控件：工具栏 fps 控件始终隐藏（预览使用各自源帧率）。
+    if (!config.hasFpsWidget) state.fpsControl.hidden = true;
     if (!showBar) {
       if (state.playback.playing) {
         state.playback.playing = false;
@@ -2462,7 +2542,7 @@ function createCompareViewer(node) {
       showFrameHint("", 0);
       return;
     }
-    const strings = STRINGS[currentLanguage()];
+    const strings = getStrings();
     const master = barMaster(sides);
     const fps = sideFps(master);
     const frameCount = barFrameCount(sides);
@@ -2644,11 +2724,18 @@ function createCompareViewer(node) {
       syncVideos();
     }
     const duration = playbackDuration();
-    const endedAll = duration > 0 && sides.every((side) => {
-      const video = state.videos[side];
-      const sideEnd = sideDuration(side);
-      return video.ended || (sideEnd > 0 && video.currentTime >= sideEnd - 0.02);
-    });
+    const endedAll = duration > 0 && (followsMasterTimeline
+      ? (() => {
+        const master = barMaster(sides);
+        const video = state.videos[master];
+        const sideEnd = sideDuration(master);
+        return Boolean(video?.ended || (sideEnd > 0 && video.currentTime >= sideEnd - 0.02));
+      })()
+      : sides.every((side) => {
+        const video = state.videos[side];
+        const sideEnd = sideDuration(side);
+        return video.ended || (sideEnd > 0 && video.currentTime >= sideEnd - 0.02);
+      }));
     if (endedAll) {
       if (state.playback.loop) {
         seekAll(0);
@@ -2940,11 +3027,11 @@ function createCompareViewer(node) {
   };
 
   const renderChrome = () => {
-    state.connected.a = isInputConnected(node, "image_a");
-    state.connected.b = isInputConnected(node, "image_b");
+    state.connected.a = isInputConnected(node, config.inputNames.a);
+    state.connected.b = isInputConnected(node, config.inputNames.b);
 
     const lang = currentLanguage();
-    const strings = STRINGS[lang];
+    const strings = getStrings(lang);
     root.lang = lang === "zh" ? "zh-CN" : "en";
     // 节点设置了底色时切换为浅色文字与半透明高光，避免突兀的深色面板。
     root.classList.toggle("is-tinted", Boolean(node.bgcolor || node.color));
@@ -3039,14 +3126,19 @@ function createCompareViewer(node) {
         if (imageStart > 0) {
           imageParts.push(strings.framesMetaRange(imageStart + 1, imageStart + imageCount, sideData.total));
         }
+        const sideFailed = sideData.kind === "error";
         caption.meta.textContent = hasImage
           ? imageParts.join(" · ")
-          : (state.mediaError[side]
-            ? strings.mediaErrorShort
-            : (state.stale[side]
-              ? strings.stale
-              : (state.connected[side] ? strings.connected : strings.notConnected)));
-        if (imageStart > 0) {
+          : (sideFailed
+            ? strings.sideErrorShort
+            : (state.mediaError[side]
+              ? strings.mediaErrorShort
+              : (state.stale[side]
+                ? strings.stale
+                : (state.connected[side] ? strings.connected : strings.notConnected))));
+        if (sideFailed) {
+          caption.el.title = sideData.message || strings.sideErrorShort;
+        } else if (imageStart > 0) {
           caption.el.title = strings.previewRangeTitle(imageStart + 1, imageStart + imageCount, sideData.total);
         } else {
           caption.el.removeAttribute("title");
@@ -3081,6 +3173,10 @@ function createCompareViewer(node) {
     let emptyLabel = strings.empty;
     if (state.stale.a || state.stale.b) emptyLabel = strings.stale;
     else if (state.mediaError.a || state.mediaError.b) emptyLabel = strings.mediaError;
+    else if (state.payload.a.kind === "error" || state.payload.b.kind === "error") {
+      const failed = state.payload.a.kind === "error" ? state.payload.a : state.payload.b;
+      emptyLabel = strings.sideError(failed.message);
+    }
     else if (state.runFailed && anyConnected && !hasAnyImage) emptyLabel = strings.runFailed;
     else if (anyConnected) emptyLabel = strings.pendingRun;
     state.emptyText.textContent = emptyLabel;
@@ -3144,7 +3240,7 @@ function createCompareViewer(node) {
 
     if (canCompare && state.mode === "slide") {
       state.stage.setAttribute("role", "slider");
-      state.stage.setAttribute("aria-label", STRINGS[currentLanguage()].stageLabel);
+      state.stage.setAttribute("aria-label", getStrings().stageLabel);
       state.stage.setAttribute("aria-valuemin", "0");
       state.stage.setAttribute("aria-valuemax", "100");
     } else {
@@ -3720,7 +3816,7 @@ function createCompareViewer(node) {
       updatePlaybackUI();
       return;
     }
-    const strings = STRINGS[currentLanguage()];
+    const strings = getStrings();
     const meta = playbackFrameMeta(sides);
     const parsed = parseFrameInputTarget(raw, meta);
     if (!parsed) {
@@ -3790,7 +3886,7 @@ function createCompareViewer(node) {
       showFrameHint("", 0);
       return;
     }
-    const strings = STRINGS[currentLanguage()];
+    const strings = getStrings();
     showFrameHint(strings.frameOutOfWindow(target.target, target.first, target.last), 0);
   });
   state.frameInput.addEventListener("keydown", (event) => {
@@ -3940,7 +4036,7 @@ function createCompareViewer(node) {
     refreshConnections: () => {
       let changed = false;
       for (const side of ["a", "b"]) {
-        const name = side === "a" ? "image_a" : "image_b";
+        const name = side === "a" ? config.inputNames.a : config.inputNames.b;
         const nowConnected = isInputConnected(node, name);
         if (nowConnected !== state.connected[side]) {
           state.connected[side] = nowConnected;
@@ -3978,29 +4074,34 @@ function createCompareViewer(node) {
   return state;
 }
 
-function ensureViewer(node) {
-  if (node.__adaptiveCompare) return node.__adaptiveCompare;
+function ensureViewer(node, config) {
+  const key = config.viewerKey;
+  if (node[key]) return node[key];
   try {
-    node.__adaptiveCompare = createCompareViewer(node);
+    node[key] = createCompareViewer(node, config);
   } catch (error) {
-    console.error("[AdaptiveTile] image compare viewer init failed", error);
+    console.error(`[AdaptiveTile] ${config.nodeType} viewer init failed`, error);
   }
-  return node.__adaptiveCompare;
+  return node[key];
 }
 
-function applySocketLabels(node) {
+function applySocketLabels(node, config) {
+  const labels = {
+    [config.inputNames.a]: "A",
+    [config.inputNames.b]: "B",
+  };
   for (const input of node.inputs || []) {
-    if (input.name === "image_a") input.label = "A";
-    else if (input.name === "image_b") input.label = "B";
+    if (labels[input.name]) input.label = labels[input.name];
   }
   for (const output of node.outputs || []) {
-    if (output.name === "image_a") output.label = "A";
-    else if (output.name === "image_b") output.label = "B";
+    if (labels[output.name]) output.label = labels[output.name];
   }
 }
 
+// 一个扩展同时服务 IMAGE / VIDEO 两个节点：beforeRegisterNodeDef 按节点名从配置表取对应配置，
+// 共用同一套查看器与播放器实现；每个节点实例各自持有独立状态与持久化键。
 app.registerExtension({
-  name: "AdaptiveTile.ImageCompare",
+  name: "AdaptiveTile.CompareViewers",
 
   setup() {
     ensureLocaleWatcher();
@@ -4008,7 +4109,9 @@ app.registerExtension({
   },
 
   async beforeRegisterNodeDef(nodeType, nodeData) {
-    if (nodeData?.name !== NODE_TYPE) return;
+    const config = COMPARE_NODE_CONFIGS[nodeData?.name];
+    if (!config) return;
+    const viewerKey = config.viewerKey;
 
     const computeSize = nodeType.prototype.computeSize;
     nodeType.prototype.computeSize = function (...args) {
@@ -4021,20 +4124,20 @@ app.registerExtension({
     const created = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function (...args) {
       const result = created?.apply(this, args);
-      applySocketLabels(this);
+      applySocketLabels(this, config);
       const width = Math.max(this.size?.[0] ?? DEFAULT_NODE_SIZE[0], MIN_NODE_WIDTH, DEFAULT_NODE_SIZE[0]);
       const height = Math.max(this.size?.[1] ?? DEFAULT_NODE_SIZE[1], MIN_NODE_HEIGHT, DEFAULT_NODE_SIZE[1]);
       this.setSize?.([width, height]);
-      window.setTimeout(() => ensureViewer(this), 0);
+      window.setTimeout(() => ensureViewer(this, config), 0);
       return result;
     };
 
     const configured = nodeType.prototype.onConfigure;
     nodeType.prototype.onConfigure = function (...args) {
       const result = configured?.apply(this, args);
-      applySocketLabels(this);
+      applySocketLabels(this, config);
       window.setTimeout(() => {
-        const viewer = ensureViewer(this);
+        const viewer = ensureViewer(this, config);
         viewer?.restoreFromProperties?.();
       }, 0);
       return result;
@@ -4043,9 +4146,9 @@ app.registerExtension({
     const connectionsChanged = nodeType.prototype.onConnectionsChange;
     nodeType.prototype.onConnectionsChange = function (...args) {
       const result = connectionsChanged?.apply(this, args);
-      applySocketLabels(this);
+      applySocketLabels(this, config);
       // 接线/断线后立即刷新“已连接/未连接”，无需先运行工作流。
-      this.__adaptiveCompare?.refreshConnections?.();
+      this[viewerKey]?.refreshConnections?.();
       return result;
     };
 
@@ -4054,16 +4157,18 @@ app.registerExtension({
       this.size[0] = Math.max(this.size[0], MIN_NODE_WIDTH);
       this.size[1] = Math.max(this.size[1], MIN_NODE_HEIGHT);
       const result = resized?.apply(this, args);
-      this.__adaptiveCompare?.renderImages?.();
+      this[viewerKey]?.renderImages?.();
       return result;
     };
 
     const executed = nodeType.prototype.onExecuted;
     nodeType.prototype.onExecuted = function (message) {
       const result = executed?.apply(this, arguments);
-      const raw = Array.isArray(message?.[UI_KEY]) ? message[UI_KEY][0] : message?.[UI_KEY];
+      const raw = Array.isArray(message?.[config.uiKey])
+        ? message[config.uiKey][0]
+        : message?.[config.uiKey];
       if (raw && typeof raw === "object" && !raw.preserve) {
-        const viewer = ensureViewer(this);
+        const viewer = ensureViewer(this, config);
         viewer?.setPayload?.(raw, { resetIndex: false });
         if (viewer) viewer.runFailed = false;
       }
@@ -4072,11 +4177,11 @@ app.registerExtension({
 
     const removed = nodeType.prototype.onRemoved;
     nodeType.prototype.onRemoved = function (...args) {
-      const viewer = this.__adaptiveCompare;
+      const viewer = this[viewerKey];
       if (viewer) {
         STATES.delete(viewer);
         viewer.dispose?.();
-        delete this.__adaptiveCompare;
+        delete this[viewerKey];
       }
       return removed?.apply(this, args);
     };

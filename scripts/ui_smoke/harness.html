@@ -2,15 +2,18 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>AdaptiveTileCompare UI smoke</title>
+<title>AdaptiveTile Compare UI smoke</title>
 <style>
   html, body { margin: 0; padding: 0; background: #1b1b1b; }
   #mount { width: 900px; height: 640px; }
   #mount .atc-root { width: 100%; height: 100%; }
+  #mount2 { width: 900px; height: 640px; }
+  #mount2 .atc-root { width: 100%; height: 100%; }
 </style>
 </head>
 <body>
 <div id="mount"></div>
+<div id="mount2"></div>
 <script type="module">
 import { app } from "/scripts/app.js";
 
@@ -34,6 +37,9 @@ const L = zh
       outOfWindow: "第 8 帧不在当前预览窗口（第 3–7 帧）",
       startApply: "已将起点设为第 8 帧，正在重新运行工作流",
       startApplyFailed: "请手动重新运行",
+      sideErrorShort: "预览失败",
+      sideErrorText: "预览失败：",
+      durationMaster: "时间轴以主控侧为准",
     }
   : {
       empty: "Connect A and B, then run the workflow to compare",
@@ -46,6 +52,9 @@ const L = zh
       outOfWindow: "Frame 8 is outside the current preview window (3–7)",
       startApply: "Start set to frame 8; re-running the workflow",
       startApplyFailed: "please re-run the workflow manually",
+      sideErrorShort: "Preview failed",
+      sideErrorText: "Preview failed: ",
+      durationMaster: "timeline follows the master side",
     };
 
 const checks = [];
@@ -362,6 +371,213 @@ try {
   check("download filenames keep image-a / image-b",
     capturedDownloads[0] === "image-a_01.png" && capturedDownloads[1] === "image-b.png",
     capturedDownloads.join(" | "));
+
+  // ================= VIDEO 节点（共享查看器，独立时间语义） =================
+  class FakeVideoNode {
+    constructor() {
+      this.id = 2;
+      this.size = [560, 520];
+      this.properties = {};
+      this.widgets = [
+        { name: "preview_start", value: 1, callback() {}, options: {} },
+      ];
+      this.inputs = [{ name: "video_a", link: null }, { name: "video_b", link: null }];
+      this.outputs = [{ name: "video_a" }, { name: "video_b" }];
+      this.graph = { links: new Map(), change() {} };
+      this.mount = document.getElementById("mount2");
+    }
+    addDOMWidget(name, type, element, options) {
+      const widget = { name, type, element, options: options || {} };
+      this.widgets.push(widget);
+      this.mount.appendChild(element);
+      return widget;
+    }
+    computeSize() { return [this.size[0], this.size[1]]; }
+    setSize(size) { this.size = size; }
+    setDirtyCanvas() {}
+    onNodeCreated() {}
+    onConfigure() {}
+    onConnectionsChange() {}
+    onResize() {}
+    onExecuted() {}
+    onRemoved() {}
+  }
+
+  await ext.beforeRegisterNodeDef(FakeVideoNode, { name: "AdaptiveTileVideoCompare" });
+  const videoNode = new FakeVideoNode();
+  videoNode.onNodeCreated();
+  const videoReady = await waitFor(() => Boolean(videoNode.__adaptiveVideoCompare?.root), 5000);
+  check("video viewer initialised", videoReady, videoReady ? "" : "video viewer not created");
+  const videoViewer = videoNode.__adaptiveVideoCompare;
+  const vroot = videoViewer.root;
+  const vq = (selector) => vroot.querySelector(selector);
+  const vqa = (selector) => Array.from(vroot.querySelectorAll(selector));
+
+  const vInputLabels = videoNode.inputs.map((item) => item.label);
+  const vOutputLabels = videoNode.outputs.map((item) => item.label);
+  check("video socket labels use A/B", vInputLabels.join(",") === "A,B" && vOutputLabels.join(",") === "A,B",
+    `in=${vInputLabels.join(",")} out=${vOutputLabels.join(",")}`);
+  check("video viewer owns separate DOM widget and state key",
+    videoNode.widgets.some((item) => item.name === "adaptive_video_compare_viewer")
+      && !("adaptive_compare_state_v1" in videoNode.properties),
+    `widgets=${videoNode.widgets.map((item) => item.name).join(",")} props=${Object.keys(videoNode.properties).join(",")}`);
+
+  // A 侧 4 帧（start=2,total=6，较短），B 侧 5 帧（start=0,total=8，较长）：
+  // VIDEO 时间轴按主控侧 A 计算（3/6，最大帧 3），而不是取两侧最大帧数 5。
+  videoNode.onExecuted({
+    adaptive_video_compare: [{
+      version: 2,
+      a: {
+        kind: "video", filename: "B.mp4", subfolder: "", type: "temp",
+        width: 128, height: 128, fps: 12, frame_count: 4, duration: 4 / 12,
+        start: 2, total: 6, truncated: true, mixed_sizes: false,
+        source_fps: { numerator: 12, denominator: 1 },
+      },
+      b: {
+        kind: "video", filename: "A.mp4", subfolder: "", type: "temp",
+        width: 128, height: 128, fps: 12, frame_count: 5, duration: 5 / 12,
+        start: 0, total: 8, truncated: true, mixed_sizes: false,
+        source_fps: { numerator: 12, denominator: 1 },
+      },
+    }],
+  });
+
+  const vFrameButton = vq(".atc-pb-frame-btn");
+  const vFrameInput = vq(".atc-pb-frame-input");
+  const vLink = vq(".atc-link");
+  const vSide = vq(".atc-pb-side");
+  const vSteps = vqa(".atc-pb-step");
+  const vStepPrev = vSteps[0];
+  const vStepNext = vSteps[1];
+  const vTimeline = vq(".atc-pb-range");
+  const vNotice = vq(".atc-notice");
+  const vPagerCount = (side) => {
+    const root = videoNode.__adaptiveVideoCompare.root;
+    return root.querySelector(`.atc-caption[data-side="${side}"] .atc-batch-count`)?.textContent.trim() || "";
+  };
+
+  const vGotInitial = await waitFor(
+    () => vFrameButton.textContent.trim() === "3/6" && vTimeline.max === "3" && vTimeline.disabled === false,
+    5000,
+  );
+  check("video timeline follows master A (3/6, max 3 even though B has 5 frames)",
+    vGotInitial, `label=${vFrameButton.textContent} max=${vTimeline.max} disabled=${vTimeline.disabled}`);
+  check("video hides fps control", videoViewer.fpsControl.hidden === true,
+    `hidden=${videoViewer.fpsControl.hidden}`);
+  const vMetaA = vq('.atc-caption[data-side="a"] .atc-caption-meta').textContent;
+  const vMetaB = vq('.atc-caption[data-side="b"] .atc-caption-meta').textContent;
+  check("video caption meta uses each side source range",
+    vMetaA.includes("3–6") && vMetaB.includes("5") && vMetaB.includes("8"),
+    `${vMetaA} | ${vMetaB}`);
+
+  const vVideoA = videoViewer.videos.a;
+  const vVideoB = videoViewer.videos.b;
+  const vVideosReady = await waitFor(
+    () => vVideoA.readyState >= 2 && vVideoB.readyState >= 2 && vVideoA.videoWidth > 0 && vVideoB.videoWidth > 0,
+    10000,
+  );
+  check("video previews decoded", vVideosReady,
+    `A r=${vVideoA.readyState}; B r=${vVideoB.readyState}`);
+  const vFirstFrames = await waitFor(
+    () => near(frameMean(vVideoA), 240) && near(frameMean(vVideoB), 40),
+    8000,
+  );
+  check("video initial frames decoded (A=240, B=40)",
+    vFirstFrames, `A=${frameMean(vVideoA).toFixed(1)} B=${frameMean(vVideoB).toFixed(1)}`);
+
+  // 联动逐帧：A（主控）走帧 1，B 按相对时间同步到帧 1（各自 12fps）
+  vStepNext.click();
+  const vGotStep = await waitFor(
+    () => vFrameButton.textContent.trim() === "4/6"
+      && seekedTo(vVideoA, 1.5 / 12) && seekedTo(vVideoB, 1.5 / 12)
+      && near(frameMean(vVideoA), 200) && near(frameMean(vVideoB), 90),
+    6000,
+  );
+  check("video linked step moves both by master time", vGotStep,
+    `label=${vFrameButton.textContent} A=${vVideoA.currentTime.toFixed(3)}/${frameMean(vVideoA).toFixed(1)} B=${vVideoB.currentTime.toFixed(3)}/${frameMean(vVideoB).toFixed(1)}`);
+  check("video pagers show each side global frame",
+    vPagerCount("a") === "4/6" && vPagerCount("b") === "2/8",
+    `A=${vPagerCount("a")} B=${vPagerCount("b")}`);
+
+  // 步进到主控 A 的最后一帧（第 6/6 帧）：B 只按相对时间到第 4 帧，不被拉到自己的末帧。
+  vStepNext.click();
+  await wait(120);
+  vStepNext.click();
+  const vAtMasterEnd = await waitFor(
+    () => vFrameButton.textContent.trim() === "6/6" && vStepNext.disabled === true
+      && seekedTo(vVideoA, 3.5 / 12) && seekedTo(vVideoB, 3.5 / 12)
+      && near(frameMean(vVideoA), 120) && near(frameMean(vVideoB), 190),
+    6000,
+  );
+  check("video ends timeline at master A last frame", vAtMasterEnd,
+    `label=${vFrameButton.textContent} max=${vTimeline.max} A=${vVideoA.currentTime.toFixed(3)}/${frameMean(vVideoA).toFixed(1)} B=${vVideoB.currentTime.toFixed(3)}/${frameMean(vVideoB).toFixed(1)}`);
+
+  // 独立态：播放条可切到 B（masterSide），时间轴按 B 的 5 帧 / total 8 显示。
+  vLink.click();
+  await wait(80);
+  check("video independent shows side badge A", vSide.hidden === false && vSide.textContent.trim() === "A",
+    `hidden=${vSide.hidden} text=${vSide.textContent}`);
+  vSide.click();
+  const vSwitchedToB = await waitFor(
+    () => vSide.textContent.trim() === "B" && vFrameButton.textContent.trim() === "4/8" && vTimeline.max === "4",
+    3000,
+  );
+  check("video independent master B timeline (4/8, max 4)", vSwitchedToB,
+    `badge=${vSide.textContent} label=${vFrameButton.textContent} max=${vTimeline.max}`);
+  check("video fps control stays hidden when independent", videoViewer.fpsControl.hidden === true, "");
+  const vBeforeA = { time: vVideoA.currentTime, mean: frameMean(vVideoA) };
+  vStepNext.click();
+  const vGotBStep = await waitFor(
+    () => vFrameButton.textContent.trim() === "5/8"
+      && seekedTo(vVideoB, 4.5 / 12) && near(frameMean(vVideoB), 220),
+    6000,
+  );
+  check("video master B step moves B only", vGotBStep,
+    `label=${vFrameButton.textContent} B=${vVideoB.currentTime.toFixed(3)}/${frameMean(vVideoB).toFixed(1)}`);
+  check("video master B step keeps A frame",
+    Math.abs(vVideoA.currentTime - vBeforeA.time) <= 0.03 && near(frameMean(vVideoA), vBeforeA.mean, 2),
+    `A ${vBeforeA.time.toFixed(3)} -> ${vVideoA.currentTime.toFixed(3)}`);
+  const vSavedState = videoNode.properties["adaptive_video_compare_state_v1"] || {};
+  check("video state persisted under video key only",
+    vSavedState.masterSide === "b" && vSavedState.linked === false
+      && !("adaptive_compare_state_v1" in videoNode.properties),
+    JSON.stringify(vSavedState));
+
+  // 单侧预览失败（A=error）：错误信息显示，B 仍可正常播放/操作。
+  videoNode.onExecuted({
+    adaptive_video_compare: [{
+      version: 2,
+      a: {
+        kind: "error", code: "metadata_failed",
+        message: "无法读取视频帧数：Invalid data found",
+        start: 0, total: 0,
+      },
+      b: {
+        kind: "video", filename: "A.mp4", subfolder: "", type: "temp",
+        width: 128, height: 128, fps: 12, frame_count: 5, duration: 5 / 12,
+        start: 0, total: 8, truncated: true, mixed_sizes: false,
+        source_fps: { numerator: 12, denominator: 1 },
+      },
+    }],
+  });
+  const vErrorShown = await waitFor(() => {
+    const metaA = vq('.atc-caption[data-side="a"] .atc-caption-meta')?.textContent || "";
+    const noticeText = vq(".atc-notice")?.textContent || "";
+    return metaA === L.sideErrorShort && noticeText.includes(L.sideErrorText)
+      && noticeText.includes("无法读取视频帧数");
+  }, 5000);
+  check("video side error payload shown without hiding other side", vErrorShown,
+    `caption=${vq('.atc-caption[data-side="a"] .atc-caption-meta')?.textContent} notice=${vq(".atc-notice")?.textContent}`);
+  check("video error payload keeps message",
+    videoViewer.payload.a.kind === "error" && videoViewer.payload.a.message.includes("无法读取视频帧数"),
+    JSON.stringify(videoViewer.payload.a));
+  const vErrorBar = await waitFor(
+    () => vFrameButton.textContent.trim() === "1/8" && vTimeline.disabled === false,
+    4000,
+  );
+  check("video other side still playable after error", vErrorBar,
+    `label=${vFrameButton.textContent} disabled=${vTimeline.disabled}`);
+
   check("no runtime errors", runtimeErrors.length === 0, runtimeErrors.join(" ;; "));
 } catch (error) {
   fatal = `${error?.stack || error}`;

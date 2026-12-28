@@ -249,7 +249,7 @@ class TestComfyIntegration(unittest.TestCase):
 
     def test_package_registration_contract(self):
         mappings = pkg.NODE_CLASS_MAPPINGS
-        self.assertEqual(len(mappings), 7)
+        self.assertEqual(len(mappings), 8)
         self.assertEqual(set(mappings), set(pkg.NODE_DISPLAY_NAME_MAPPINGS))
         self.assertEqual(pkg.WEB_DIRECTORY, "./web")
         for name, node_cls in mappings.items():
@@ -274,6 +274,13 @@ class TestComfyIntegration(unittest.TestCase):
         self.assertNotIn("AdaptiveTileMergeList", mappings)
         self.assertNotIn("AdaptiveTileMergeList", pkg.NODE_DISPLAY_NAME_MAPPINGS)
         self.assertFalse(getattr(mappings["AdaptiveTileSplit"], "INPUT_IS_LIST", False))
+        # 专用 VIDEO 对比节点：独立注册，仅接受/透传 VIDEO。
+        video_node = mappings["AdaptiveTileVideoCompare"]
+        self.assertEqual(video_node.RETURN_TYPES, ("VIDEO", "VIDEO"))
+        self.assertEqual(video_node.RETURN_NAMES, ("video_a", "video_b"))
+        self.assertTrue(video_node.INPUT_IS_LIST)
+        self.assertEqual(video_node.OUTPUT_IS_LIST, (True, True))
+        self.assertNotIn("fps", video_node.INPUT_TYPES()["optional"])
         # Merge 统一入口：INPUT_IS_LIST=True，输出仍是单张图像（不设 OUTPUT_IS_LIST）
         self.assertTrue(mappings["AdaptiveTileMerge"].INPUT_IS_LIST)
         self.assertFalse(hasattr(mappings["AdaptiveTileMerge"], "OUTPUT_IS_LIST"))

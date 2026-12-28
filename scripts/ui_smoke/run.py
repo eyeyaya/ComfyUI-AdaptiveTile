@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """无头 Chrome 界面冒烟测试：加载真实 web/compare_viewer.js 跑关键交互检查。
 
+同时覆盖共享查看器的两个节点：
+  - AdaptiveTileCompare（IMAGE）：既有全部交互与时间轴行为；
+  - AdaptiveTileVideoCompare（VIDEO）：无 fps 控件、VIDEO 时间轴按主控侧
+    （联动态 A / 独立态 masterSide）实际预览帧数与时长计算、单侧 error 隔离。
+
 脚本自带一个最小 ComfyUI app / api 模拟（scripts/ui_smoke/scripts/），
 用 media_preview 生成两段真实 MP4 与几张 PNG，启动本地 HTTP 服务后用
 无头 Chrome 打开 harness.html，由页面把检查结果 POST 回服务端并汇总打印。

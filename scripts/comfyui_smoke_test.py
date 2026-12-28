@@ -3,10 +3,11 @@
 用法：
     python scripts/comfyui_smoke_test.py --url http://127.0.0.1:8188
 
-脚本会自动生成一张合成测试图并通过 /upload/image 上传，然后验证：
-  1. 插件 7 个节点都出现在 /object_info，且节点接口（输入控件、输出槽位、
+脚本会自动生成一张合成测试图与一段合成测试视频并通过 /upload/image 上传，然后验证：
+  1. 插件 8 个节点都出现在 /object_info，且节点接口（输入控件、输出槽位、
      Params 弃用占位、resample_method、统一 Merge 的 INPUT_IS_LIST、
-     统一 ColorMatch 的列表输入/输出声明、Compare 的列表输入/输出声明）与代码定义一致；
+     统一 ColorMatch 的列表输入/输出声明、Compare 的列表输入/输出声明、
+     VIDEO Compare 的 VIDEO 输入/输出与无 fps 控件）与代码定义一致；
      已合并移除的 AdaptiveTileMergeList、AdaptiveTileColorMatchList 不再注册；
   2. AdaptiveTileMerge 同时接收 Batch 与 List 链路输入，结果逐像素一致，
      AdaptiveTileMergeList 已不再注册；
@@ -18,10 +19,13 @@
      B 侧 PNG 单帧，且 /view 对 MP4 支持 Range(206) 与 faststart（moov 前置）；
   6. 无缩放 Split → Merge 往返结果与输入一致（最大误差 <= 1）；
   7. 旧工作流兼容：带 1.x 多余输入参数的 API prompt 仍可执行；
-     旧 scaled_image（Split 槽位 3）连线会被校验拒绝而不是静默错接。
+     旧 scaled_image（Split 槽位 3）连线会被校验拒绝而不是静默错接；
+  8. AdaptiveTileVideoCompare：LoadVideo → 对比节点（preview_start 按源帧序号）→
+     SaveVideo 透传，payload 为每侧源帧率 video（3 帧窗口）且透传输出 4 帧；
+     损坏视频单侧预览失败时另一侧正常预览并继续透传。
 
-会向 ComfyUI/output 写入几张 adaptive_smoke 前缀的 PNG（不自动删除）。
-需要 Pillow 与 numpy（ComfyUI 环境自带）。
+会向 ComfyUI/output 写入几张 adaptive_smoke 前缀的 PNG / MP4（不自动删除）。
+需要 Pillow、numpy 与 PyAV（ComfyUI 环境自带）。
 """
 import argparse
 import io
@@ -49,6 +53,7 @@ NODE_NAMES = [
     "AdaptiveTileSplitList",
     "AdaptiveTileMerge",
     "AdaptiveTileCompare",
+    "AdaptiveTileVideoCompare",
     "AdaptiveTileColorMatch",
     "AdaptiveTileImageColorMatch",
 ]
@@ -84,7 +89,23 @@ def _make_test_image(path, width=640, height=480):
     Image.fromarray(pixels, mode="RGB").save(path)
 
 
-def _upload_image(base_url, path):
+def _make_test_video(path, levels=(30, 90, 150, 210), fps=12, width=64, height=48):
+    """用插件同一编码链路生成一段合成测试视频（H.264 / yuv420p / MP4）。"""
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    try:
+        import media_preview
+    except ModuleNotFoundError as error:  # pragma: no cover
+        raise RuntimeError(f"无法导入 media_preview 生成测试视频：{error}") from error
+    frames = [
+        np.full((height, width, 3), level / 255.0, dtype=np.float32)
+        for level in levels
+    ]
+    media_preview.encode_sequence(iter(frames), path, fps, width, height, crf=10)
+
+
+def _upload_file(base_url, path):
     boundary = "----adaptive-smoke-" + uuid.uuid4().hex
     filename = os.path.basename(path)
     with open(path, "rb") as handle:
@@ -92,7 +113,7 @@ def _upload_image(base_url, path):
     body = b"".join([
         f"--{boundary}\r\n".encode(),
         f'Content-Disposition: form-data; name="image"; filename="{filename}"\r\n'.encode(),
-        b"Content-Type: image/png\r\n\r\n",
+        b"Content-Type: application/octet-stream\r\n\r\n",
         content,
         b"\r\n",
         f"--{boundary}\r\n".encode(),
@@ -108,6 +129,33 @@ def _upload_image(base_url, path):
     data = json.loads(payload)
     subfolder = data.get("subfolder") or ""
     return f"{subfolder}/{data['name']}" if subfolder else data["name"]
+
+
+def _view_ref_bytes(base_url, ref):
+    query = urllib.parse.urlencode({
+        "filename": ref["filename"],
+        "subfolder": ref.get("subfolder", ""),
+        "type": ref.get("type", "temp"),
+    })
+    return _request(f"{base_url}/view?{query}", timeout=120)
+
+
+def _video_frame_count(base_url, ref):
+    import av
+
+    raw = _view_ref_bytes(base_url, ref)
+    handle, path = tempfile.mkstemp(suffix=".mp4", dir=tempfile.gettempdir())
+    os.close(handle)
+    try:
+        with open(path, "wb") as output:
+            output.write(raw)
+        with av.open(path) as container:
+            return sum(1 for _ in container.decode(video=0))
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def _submit_and_wait(base_url, prompt, timeout=240):
@@ -365,12 +413,53 @@ def main():
         if compare_cls.get("output_node") is not True:
             raise AssertionError("AdaptiveTileCompare 应保持 OUTPUT_NODE = True")
         compare_optional = compare_cls["input"].get("optional", {})
-        if set(compare_optional) != {"image_a", "image_b", "fps"}:
+        if set(compare_optional) != {"image_a", "image_b", "fps", "preview_start"}:
             raise AssertionError(f"AdaptiveTileCompare 可选输入不符：{sorted(compare_optional)}")
         fps_entry = compare_optional["fps"]
         fps_config = fps_entry[1] if isinstance(fps_entry, list) and len(fps_entry) > 1 else {}
         if fps_config.get("default") != 24 or fps_config.get("min") != 1 or fps_config.get("max") != 60:
             raise AssertionError(f"AdaptiveTileCompare fps 配置不符：{fps_entry}")
+        start_entry = compare_optional["preview_start"]
+        start_config = start_entry[1] if isinstance(start_entry, list) and len(start_entry) > 1 else {}
+        if (
+            start_entry[0] != "INT"
+            or start_config.get("default") != 1
+            or start_config.get("min") != 1
+            or start_config.get("max") != 1000000
+            or start_config.get("step") != 1
+        ):
+            raise AssertionError(f"AdaptiveTileCompare preview_start 配置不符：{start_entry}")
+        video_cls = infos["AdaptiveTileVideoCompare"]
+        if video_cls.get("is_input_list") is not True:
+            raise AssertionError("AdaptiveTileVideoCompare 应声明 INPUT_IS_LIST = True")
+        if video_cls.get("output_is_list") != [True, True]:
+            raise AssertionError(
+                f"AdaptiveTileVideoCompare 应声明 OUTPUT_IS_LIST=(True, True)：{video_cls.get('output_is_list')}"
+            )
+        if video_cls.get("output") != ["VIDEO", "VIDEO"]:
+            raise AssertionError(f"AdaptiveTileVideoCompare 输出类型不符：{video_cls.get('output')}")
+        if video_cls.get("output_name") != ["video_a", "video_b"]:
+            raise AssertionError(f"AdaptiveTileVideoCompare 输出槽不符：{video_cls.get('output_name')}")
+        if video_cls.get("output_node") is not True:
+            raise AssertionError("AdaptiveTileVideoCompare 应保持 OUTPUT_NODE = True")
+        video_optional = video_cls["input"].get("optional", {})
+        if set(video_optional) != {"video_a", "video_b", "preview_start"}:
+            raise AssertionError(f"AdaptiveTileVideoCompare 可选输入不符：{sorted(video_optional)}")
+        if video_optional["video_a"][0] != "VIDEO" or video_optional["video_b"][0] != "VIDEO":
+            raise AssertionError(f"AdaptiveTileVideoCompare 两侧输入应只接受 VIDEO：{video_optional}")
+        start_entry = video_optional["preview_start"]
+        start_config = start_entry[1] if isinstance(start_entry, list) and len(start_entry) > 1 else {}
+        if (
+            start_entry[0] != "INT"
+            or start_config.get("default") != 1
+            or start_config.get("min") != 1
+            or start_config.get("step") != 1
+        ):
+            raise AssertionError(f"AdaptiveTileVideoCompare preview_start 配置不符：{start_entry}")
+        if "fps" in video_optional:
+            raise AssertionError("AdaptiveTileVideoCompare 不应提供 fps 控件")
+        if video_cls["input"].get("hidden", {}).get("unique_id") != "UNIQUE_ID":
+            raise AssertionError("AdaptiveTileVideoCompare 缺少 hidden.unique_id")
         for removed_name in ("AdaptiveTileMergeList", "AdaptiveTileColorMatchList"):
             try:
                 removed = _get_json(f"{base_url}/object_info/{removed_name}")
@@ -380,7 +469,7 @@ def main():
                 removed = {}
             if isinstance(removed, dict) and removed_name in removed:
                 raise AssertionError(f"{removed_name} 仍被注册")
-        return "输入/输出/弃用槽位/resample_method/统一 Merge/统一 ColorMatch/Compare 列表声明"
+        return "输入/输出/弃用槽位/resample_method/统一 Merge/统一 ColorMatch/Compare 列表声明/VIDEO Compare 接口"
 
     check("2.3 节点接口（/object_info）", check_interface)
 
@@ -406,10 +495,19 @@ def main():
 
     def upload():
         _make_test_image(temp_path)
-        state["name"] = _upload_image(base_url, temp_path)
-        return state["name"]
+        state["name"] = _upload_file(base_url, temp_path)
+        video_path = os.path.join(tempfile.gettempdir(), f"adaptive_smoke_{stamp}.mp4")
+        broken_path = os.path.join(tempfile.gettempdir(), f"adaptive_smoke_{stamp}_broken.mp4")
+        _make_test_video(video_path)
+        with open(broken_path, "wb") as handle:
+            handle.write(b"not a real video file, only for preview failure isolation\n")
+        state["video_path"] = video_path
+        state["broken_path"] = broken_path
+        state["video_name"] = _upload_file(base_url, video_path)
+        state["broken_name"] = _upload_file(base_url, broken_path)
+        return f"{state['name']} / {state['video_name']} / {state['broken_name']}"
 
-    check("上传合成测试图", upload)
+    check("上传合成测试图与测试视频", upload)
     if failures:
         print("上传失败，后续链路测试跳过。")
         return 1
@@ -628,10 +726,111 @@ def main():
 
     check("无缩放 Split → Merge 往返还原", run_exact_roundtrip)
 
-    try:
-        os.remove(temp_path)
-    except OSError:
-        pass
+    def run_video_compare():
+        prompt = {
+            "1": {"class_type": "LoadVideo", "inputs": {"file": state["video_name"]}},
+            "2": {"class_type": "AdaptiveTileVideoCompare", "inputs": {
+                "video_a": ["1", 0],
+                "video_b": ["1", 0],
+                "preview_start": 2,
+            }},
+            "4": {"class_type": "SaveVideo", "inputs": {
+                "video": ["2", 0],
+                "filename_prefix": f"adaptive_smoke_{stamp}_video",
+                "format": "auto",
+                "codec": "auto",
+            }},
+        }
+        result = _submit_and_wait(base_url, prompt)
+        outputs = result.get("outputs", {}).get("2", {})
+        payloads = outputs.get("adaptive_video_compare")
+        if not isinstance(payloads, list) or not payloads:
+            raise AssertionError(f"节点 2 无 adaptive_video_compare payload：{list(outputs)}")
+        payload = payloads[0]
+        if payload.get("version") != 2:
+            raise AssertionError(f"VIDEO payload version 应为 2：{payload.get('version')}")
+        for side in ("a", "b"):
+            side_data = payload[side]
+            if side_data.get("kind") != "video":
+                raise AssertionError(f"{side.upper()} 侧应为 video payload：{side_data}")
+            if side_data.get("source_fps") != {"numerator": 12, "denominator": 1}:
+                raise AssertionError(f"{side.upper()} 侧 source_fps 不符：{side_data.get('source_fps')}")
+            if abs(float(side_data.get("fps")) - 12.0) > 1e-9:
+                raise AssertionError(f"{side.upper()} 侧兼容浮点 fps 不符：{side_data.get('fps')}")
+            if (
+                side_data.get("start") != 1
+                or side_data.get("frame_count") != 3
+                or side_data.get("total") != 4
+                or side_data.get("expected_frame_count") != 3
+                or side_data.get("truncated") is not True
+            ):
+                raise AssertionError(f"{side.upper()} 侧预览窗口字段不符：{side_data}")
+            frames = _video_frame_count(base_url, side_data)
+            if frames != 3:
+                raise AssertionError(f"{side.upper()} 侧预览 MP4 应解码 3 帧：{frames}")
+        saved = result.get("outputs", {}).get("4", {}).get("images", [])
+        if not saved:
+            raise AssertionError(f"SaveVideo 无输出：{result.get('outputs', {}).get('4')}")
+        passthrough_frames = _video_frame_count(base_url, saved[0])
+        if passthrough_frames != 4:
+            raise AssertionError(f"透传 VIDEO 应保留 4 帧：{passthrough_frames}")
+        return (
+            "A/B 预览 3 帧（start=1、源帧率 12fps），"
+            f"透传 SaveVideo {passthrough_frames} 帧"
+        )
+
+    check("AdaptiveTileVideoCompare 预览与 VIDEO 透传", run_video_compare)
+
+    def run_video_error_isolation():
+        prompt = {
+            "1": {"class_type": "LoadVideo", "inputs": {"file": state["broken_name"]}},
+            "2": {"class_type": "LoadVideo", "inputs": {"file": state["video_name"]}},
+            "3": {"class_type": "AdaptiveTileVideoCompare", "inputs": {
+                "video_a": ["1", 0],
+                "video_b": ["2", 0],
+                "preview_start": 1,
+            }},
+            "5": {"class_type": "SaveVideo", "inputs": {
+                "video": ["3", 1],
+                "filename_prefix": f"adaptive_smoke_{stamp}_video_isolation",
+                "format": "auto",
+                "codec": "auto",
+            }},
+        }
+        result = _submit_and_wait(base_url, prompt)
+        payloads = result.get("outputs", {}).get("3", {}).get("adaptive_video_compare")
+        if not isinstance(payloads, list) or not payloads:
+            raise AssertionError("隔离场景无 adaptive_video_compare payload")
+        payload = payloads[0]
+        side_a, side_b = payload["a"], payload["b"]
+        expected_codes = {
+            "metadata_failed", "trim_failed", "trim_unavailable", "decode_failed", "invalid_video",
+        }
+        if side_a.get("kind") != "error" or side_a.get("code") not in expected_codes:
+            raise AssertionError(f"损坏 A 侧应为 error payload：{side_a}")
+        if side_b.get("kind") != "video" or side_b.get("frame_count") != 4:
+            raise AssertionError(f"正常 B 侧应为 4 帧 video payload：{side_b}")
+        saved = result.get("outputs", {}).get("5", {}).get("images", [])
+        if not saved:
+            raise AssertionError("隔离场景 B 透传 SaveVideo 无输出")
+        frames = _video_frame_count(base_url, saved[0])
+        if frames != 4:
+            raise AssertionError(f"隔离场景 B 透传应保留 4 帧：{frames}")
+        return f"A=error({side_a.get('code')})，B=video 4 帧且透传 {frames} 帧"
+
+    check("VIDEO Compare 单侧预览失败隔离", run_video_error_isolation)
+
+    for cleanup_path in (
+        temp_path,
+        state.get("video_path"),
+        state.get("broken_path"),
+    ):
+        if not cleanup_path:
+            continue
+        try:
+            os.remove(cleanup_path)
+        except OSError:
+            pass
 
     if failures:
         print(f"\n{len(failures)} 项失败。")

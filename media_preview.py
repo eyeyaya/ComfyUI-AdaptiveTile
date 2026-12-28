@@ -23,8 +23,10 @@ ndarray），本模块只负责：
 from __future__ import annotations
 
 import logging
+import math
 import os
 import uuid
+from fractions import Fraction
 
 import numpy as np
 from PIL import Image
@@ -75,6 +77,41 @@ def validate_fps(fps):
     if not (MIN_FPS <= value <= MAX_FPS):
         raise ValueError(f"fps 必须在 {MIN_FPS}-{MAX_FPS} 之间，收到 {fps!r}。")
     return value
+
+
+def coerce_positive_fps(value):
+    """把源视频帧率规范化为正的精确 Fraction（保留 24000/1001 这类有理数）。
+
+    与 :func:`validate_fps` 不同，本函数面向 VIDEO 源帧率：允许整数、浮点、
+    Fraction / 其他有理数，不限制 1–60 的整数区间。非法值抛 ``ValueError``。
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"fps 必须为正数，收到 {value!r}。")
+    if isinstance(value, Fraction):
+        rate = value
+    elif isinstance(value, int):
+        rate = Fraction(value, 1)
+    elif isinstance(value, str):
+        try:
+            rate = Fraction(value)
+        except (ValueError, ZeroDivisionError):
+            raise ValueError(f"fps 必须为正数，收到 {value!r}。") from None
+    elif hasattr(value, "numerator") and hasattr(value, "denominator"):
+        try:
+            rate = Fraction(int(value.numerator), int(value.denominator))
+        except (TypeError, ValueError, ZeroDivisionError):
+            raise ValueError(f"fps 必须为正数，收到 {value!r}。") from None
+    else:
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"fps 必须为正数，收到 {value!r}。") from None
+        if not math.isfinite(numeric):
+            raise ValueError(f"fps 必须为正数，收到 {value!r}。")
+        rate = Fraction(numeric).limit_denominator(1_000_000)
+    if rate <= 0:
+        raise ValueError(f"fps 必须为正数，收到 {value!r}。")
+    return rate
 
 
 def validate_preview_start(value):
@@ -389,7 +426,9 @@ def encode_sequence(
     ok, reason = probe_encoder()
     if not ok:
         raise EncoderUnavailable(reason or "video encoder is unavailable")
-    fps_value = validate_fps(fps)
+    # 允许 VIDEO 源帧率（如 24000/1001、59.94）按精确有理数编码；IMAGE 路径仍由
+    # validate_fps() 在调用前限制为 1–60 的整数。
+    fps_value = coerce_positive_fps(fps)
     if int(width) <= 0 or int(height) <= 0:
         raise EncodeError(f"画布尺寸必须为正数，收到 {width}x{height}。")
     width, height = int(width), int(height)
@@ -614,3 +653,185 @@ def build_side_media(frames, side, fps=DEFAULT_FPS, temp_dir=None, crf=DEFAULT_C
         "truncated": bool(offset > 0 or total > offset + encoded),
         "mixed_sizes": bool(mixed_sizes),
     }
+
+
+def _fallback_window_image_payload(
+    tensors, temp_dir, side, token, total, code, start, fps_float, source_fps,
+):
+    """VIDEO 预览编码失败时降级为首帧 PNG，保留起始偏移、总帧数与视频元数据。"""
+    try:
+        array = frame_to_uint8(next(iter_preview_frames(tensors, 1, start=0)))
+        ref = _save_png(array, temp_dir, side, token, index=0)
+        payload = _image_payload(
+            ref,
+            total,
+            fallback={"code": code, "message": "Video preview unavailable"},
+            start=start,
+        )
+        payload.update({
+            "fps": fps_float,
+            "source_fps": dict(source_fps),
+            "frame_count": 1,
+            "truncated": bool(start > 0 or start + 1 < total),
+        })
+        return payload
+    except Exception as exc:  # pragma: no cover - 极端情况下的最后兜底
+        logger.warning("AdaptiveTile video compare fallback PNG failed: %s", exc)
+        return {
+            "kind": "error",
+            "code": code,
+            "message": "Video preview unavailable",
+            "start": int(start),
+            "total": int(total),
+            "frame_count": 0,
+            "truncated": True,
+        }
+
+
+def build_window_media(
+    frames,
+    side,
+    fps,
+    *,
+    total,
+    start,
+    temp_dir=None,
+    crf=DEFAULT_CRF,
+    progress=None,
+):
+    """为 VIDEO 对比节点的一侧生成 payload v2；``frames`` 已是待预览窗口。
+
+    与 :func:`build_side_media` 的区别：
+      - ``fps`` 支持精确分数 / 浮点源帧率（如 ``Fraction(24000, 1001)``），
+        payload 同时给出兼容浮点 ``fps`` 与有理数 ``source_fps``；
+      - 调用方已完成窗口裁剪，这里用显式 ``total``（源视频总帧数）与 0 起
+        ``start``（全局起始偏移）计算 ``truncated`` / ``duration``；
+      - 实际帧数以传入的 ``frames`` 为准（解码少帧时不会被预期帧数覆盖）。
+
+    返回 ``kind=image``（单帧 / 编码降级）或 ``kind=video``；编码器缺失或编码
+    失败时降级为首帧 PNG 并附带 ``fallback``。
+    """
+    fps_rate = coerce_positive_fps(fps)
+    fps_float = float(fps_rate)
+    source_fps = {
+        "numerator": int(fps_rate.numerator),
+        "denominator": int(fps_rate.denominator),
+    }
+    total = int(total)
+    start = int(start)
+    if total <= 0:
+        return {"kind": "empty"}
+    if start < 0:
+        raise ValueError(f"start 必须 >= 0，收到 {start}。")
+
+    tensors = list(frames) if isinstance(frames, (list, tuple)) else [frames]
+    count = count_frames(tensors)
+    if count <= 0:
+        return {
+            "kind": "error",
+            "code": "empty_frames",
+            "message": "VIDEO 预览窗口没有可编码帧。",
+            "start": start,
+            "total": total,
+            "frame_count": 0,
+            "truncated": True,
+        }
+
+    if temp_dir is None:
+        temp_dir = _default_temp_dir()
+    os.makedirs(temp_dir, exist_ok=True)
+    token = uuid.uuid4().hex[:12]
+
+    def _with_video_fields(payload, frame_count):
+        encoded_count = int(frame_count)
+        payload.update({
+            "fps": fps_float,
+            "source_fps": dict(source_fps),
+            "frame_count": encoded_count,
+            "truncated": bool(start > 0 or start + encoded_count < total),
+        })
+        return payload
+
+    if count == 1:
+        try:
+            array = frame_to_uint8(next(iter_preview_frames(tensors, 1, start=0)))
+            ref = _save_png(array, temp_dir, side, token)
+        except Exception as exc:
+            logger.warning("AdaptiveTile video compare PNG preview failed: %s", exc)
+            return {
+                "kind": "error",
+                "code": "preview_failed",
+                "message": str(exc),
+                "start": start,
+                "total": total,
+                "frame_count": 0,
+                "truncated": True,
+            }
+        return _with_video_fields(_image_payload(ref, total, start=start), 1)
+
+    sizes = _preview_sizes(tensors, count, start=0)
+    canvas_width = max(width for width, _ in sizes)
+    canvas_height = max(height for _, height in sizes)
+    mixed_sizes = len(set(sizes)) > 1
+
+    video_filename = f"{TEMP_PREFIX}_{side}_{token}.mp4"
+    video_path = os.path.join(temp_dir, video_filename)
+    preview_width, preview_height, downscaled = fit_preview_size(
+        canvas_width, canvas_height
+    )
+
+    def _report_progress(written):
+        if not callable(progress):
+            return
+        try:
+            progress(written, count)
+        except Exception:
+            pass
+
+    try:
+        encoded = encode_sequence(
+            iter_preview_frames(tensors, count, start=0),
+            video_path,
+            fps_rate,
+            canvas_width,
+            canvas_height,
+            crf=crf,
+            preview_width=preview_width,
+            preview_height=preview_height,
+            progress=_report_progress if callable(progress) else None,
+        )
+    except EncoderUnavailable as exc:
+        logger.warning("AdaptiveTile video compare encoder unavailable: %s", exc)
+        _remove_quietly(video_path)
+        return _fallback_window_image_payload(
+            tensors, temp_dir, side, token, total, "encoder_missing",
+            start, fps_float, source_fps,
+        )
+    except Exception as exc:
+        logger.warning("AdaptiveTile video compare encoding failed: %s", exc)
+        _remove_quietly(video_path)
+        return _fallback_window_image_payload(
+            tensors, temp_dir, side, token, total, "encode_failed",
+            start, fps_float, source_fps,
+        )
+
+    payload = {
+        "kind": "video",
+        "filename": video_filename,
+        "subfolder": "",
+        "type": "temp",
+        "width": int(preview_width),
+        "height": int(preview_height),
+        "source_width": int(canvas_width),
+        "source_height": int(canvas_height),
+        "downscaled": bool(downscaled),
+        "fps": fps_float,
+        "frame_count": int(encoded),
+        "duration": round(float(Fraction(int(encoded)) / fps_rate), 6),
+        "start": start,
+        "total": total,
+        "truncated": bool(start > 0 or start + int(encoded) < total),
+        "mixed_sizes": bool(mixed_sizes),
+    }
+    payload["source_fps"] = dict(source_fps)
+    return payload

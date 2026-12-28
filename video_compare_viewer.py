@@ -1,0 +1,165 @@
+"""专用 VIDEO 对比查看节点（Adaptive Tile 附带工具节点）。
+
+与图像对比节点 ``AdaptiveTileCompare`` 完全独立：
+  - 输入 ``video_a`` / ``video_b`` 仅接受 ``VIDEO``（每侧单个 VIDEO 对象）；
+  - 输出同名槽位原样透传原始 VIDEO 对象（不重新封装、不复制）；未连接侧返回
+    ``[None]``；预览解码 / 编码失败不影响透传输出；
+  - 预览按每侧源视频帧率编码，``preview_start`` 为每侧源视频帧序号（从 1 开始，
+    越界夹到最后一帧）；联动播放按预览窗口相对时间同步，不承诺源视频绝对时间对齐；
+  - 解码只走 ``as_trimmed()`` 窗口裁剪，并按 RGB float32 解码张量预算收紧窗口；
+    不使用整段 ``get_components()`` 兜底；
+  - 预览 payload 复用 v2 结构（``UI_KEY = "adaptive_video_compare"``），在单侧
+    结构上增加 ``source_fps`` 有理数与实际解码帧数等 VIDEO 元数据。
+"""
+
+from __future__ import annotations
+
+import logging
+
+import folder_paths
+
+try:
+    from . import media_preview, video_preview
+    from .compare_viewer import _build_progress_reporter
+    from .node_utils import unwrap_single_input as _unwrap_single_input
+except ImportError:  # 兼容测试中以顶层模块方式加载本文件
+    import media_preview
+    import video_preview
+    from compare_viewer import _build_progress_reporter
+    from node_utils import unwrap_single_input as _unwrap_single_input
+
+logger = logging.getLogger(__name__)
+
+UI_KEY = "adaptive_video_compare"
+DEFAULT_PREVIEW_START = media_preview.MIN_PREVIEW_START
+
+PREVIEW_START_TOOLTIP = (
+    "预览起始帧（从 1 开始，默认 1）。A/B 两侧分别按各自源视频帧序号定位，"
+    "联动播放按预览窗口相对时间同步，不保证源视频绝对时间对齐；"
+    "超出末尾时停在最后一帧；仅影响预览，不改变透传输出，修改后需重新运行工作流"
+)
+
+
+def _passthrough_video_output(raw_input, video_obj):
+    """按 OUTPUT_IS_LIST 语义返回透传输出容器，保持 VIDEO 对象身份不变。
+
+    - 未连接（None / []）-> ``[None]``；
+    - ``[video]`` -> 浅拷贝为新的 list，元素仍是同一个 VIDEO 对象；
+    - 直接 Python 调用传入的裸 VIDEO -> ``[video]``。
+    """
+    if video_obj is None:
+        return [None]
+    if isinstance(raw_input, (list, tuple)):
+        return list(raw_input)
+    return [video_obj]
+
+
+def _preview_error_payload(exc):
+    payload = {"kind": "error", "code": exc.code, "message": str(exc)}
+    for key, value in exc.details.items():
+        payload.setdefault(key, value)
+    return payload
+
+
+def _build_side(video_obj, side, preview_start, temp_dir, reporter):
+    """生成单侧预览 payload；空输入返回 empty，预览失败返回 error（不影响透传）。"""
+    if video_obj is None:
+        return {"kind": "empty"}
+    progress = (
+        (lambda done, total: reporter(side, done, total))
+        if reporter is not None
+        else None
+    )
+    try:
+        return video_preview.build_video_side_preview(
+            video_obj,
+            side,
+            preview_start,
+            temp_dir=temp_dir,
+            progress=progress,
+        )
+    except video_preview.VideoPreviewError as exc:
+        logger.warning(
+            "AdaptiveTile VIDEO %s side preview failed (%s): %s",
+            side.upper(), exc.code, exc,
+        )
+        return _preview_error_payload(exc)
+    except Exception as exc:  # 预览异常绝不能影响 VIDEO 透传输出
+        logger.warning(
+            "AdaptiveTile VIDEO %s side preview failed unexpectedly: %s",
+            side.upper(), exc, exc_info=True,
+        )
+        return {
+            "kind": "error",
+            "code": "preview_failed",
+            "message": str(exc),
+        }
+
+
+class AdaptiveTileVideoCompare:
+    """节点内 VIDEO 对比查看器；输出原样透传两侧 VIDEO（每侧单个对象）。"""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {},
+            "optional": {
+                "video_a": ("VIDEO", {
+                    "tooltip": "A 侧视频，可选；每侧只支持单个 VIDEO 对象，节点内角标显示为 A",
+                }),
+                "video_b": ("VIDEO", {
+                    "tooltip": "B 侧视频，可选；每侧只支持单个 VIDEO 对象，节点内角标显示为 B",
+                }),
+                "preview_start": ("INT", {
+                    "default": DEFAULT_PREVIEW_START,
+                    "min": media_preview.MIN_PREVIEW_START,
+                    "max": media_preview.MAX_PREVIEW_START,
+                    "step": 1,
+                    "tooltip": PREVIEW_START_TOOLTIP,
+                }),
+            },
+            # 仅用于读取节点 ID 以在界面进度区显示编码进度，不进入 API prompt。
+            "hidden": {"unique_id": "UNIQUE_ID"},
+        }
+
+    RETURN_TYPES = ("VIDEO", "VIDEO")
+    RETURN_NAMES = ("video_a", "video_b")
+    FUNCTION = "compare"
+    OUTPUT_NODE = True
+    INPUT_IS_LIST = True
+    OUTPUT_IS_LIST = (True, True)
+    CATEGORY = "Adaptive Tile"
+    DESCRIPTION = (
+        "在节点内对比两段原生 VIDEO（滑动 / 左右 / 上下），预览使用每侧源视频帧率，"
+        "preview_start 按各自源视频帧序号定位；输出槽原样透传 A / B 两侧 VIDEO 对象"
+        "（API 名 video_a 与 video_b），支持带音频视频完整透传。"
+    )
+    SEARCH_ALIASES = [
+        "video compare", "compare video", "video comparer", "side by side video",
+        "视频对比", "对比视频", "视频比较",
+    ]
+
+    def compare(self, video_a=None, video_b=None, preview_start=None, unique_id=None):
+        start_value = media_preview.validate_preview_start(
+            _unwrap_single_input(
+                preview_start, "preview_start", default=DEFAULT_PREVIEW_START
+            )
+        )
+        # 容器 / 类型校验先于预览生成：多 VIDEO、[None]、图像等输入明确报错。
+        video_a_obj = video_preview.unwrap_single_video(video_a, "video_a")
+        video_b_obj = video_preview.unwrap_single_video(video_b, "video_b")
+
+        temp_dir = folder_paths.get_temp_directory()
+        reporter = _build_progress_reporter(unique_id)
+        payload = {
+            "version": media_preview.MEDIA_PAYLOAD_VERSION,
+            "a": _build_side(video_a_obj, "a", start_value, temp_dir, reporter),
+            "b": _build_side(video_b_obj, "b", start_value, temp_dir, reporter),
+        }
+        return {
+            "ui": {UI_KEY: [payload]},
+            "result": (
+                _passthrough_video_output(video_a, video_a_obj),
+                _passthrough_video_output(video_b, video_b_obj),
+            ),
+        }

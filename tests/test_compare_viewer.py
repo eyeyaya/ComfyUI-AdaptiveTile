@@ -870,8 +870,9 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
             "createEl(\"span\", \"atc-caption-name\", side.toUpperCase())",
             "setImage(state.overlayImgA, imgRefA, \"A\");",
             "setImage(state.splitImgB, imgRefB, \"B\");",
-            "if (input.name === \"image_a\") input.label = \"A\";",
-            "else if (output.name === \"image_b\") output.label = \"B\";",
+            "applySocketLabels(this, config);",
+            '[config.inputNames.a]: "A",',
+            '[config.inputNames.b]: "B",',
             "download: (side) => `Download ${side.toUpperCase()}`,",
             "empty: \"Connect A and B, then run the workflow to compare. One side can also be viewed alone.\",",
         ):
@@ -898,6 +899,72 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
         self.assertNotIn("显示为 image-a", python_source)
         self.assertNotIn("显示为 image-b", python_source)
         self.assertEqual(cv.AdaptiveTileCompare.RETURN_NAMES, ("image_a", "image_b"))
+
+
+class TestVideoCompareFrontendContract(unittest.TestCase):
+    """VIDEO 对比节点前端共享化契约：共用查看器/播放器，时间语义与 IMAGE 独立。"""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(ROOT, "web", "compare_viewer.js"), encoding="utf-8") as handle:
+            cls.source = handle.read()
+
+    def test_shared_viewer_config_table(self):
+        for token in (
+            "const COMPARE_NODE_CONFIGS = {",
+            "AdaptiveTileCompare: {",
+            "AdaptiveTileVideoCompare: {",
+            'uiKey: "adaptive_compare",',
+            'uiKey: "adaptive_video_compare",',
+            'payloadKey: "adaptive_video_compare_payload_v1",',
+            'stateKey: "adaptive_video_compare_state_v1",',
+            'viewerKey: "__adaptiveVideoCompare",',
+            'viewerKey: "__adaptiveCompare",',
+            'inputNames: { a: "video_a", b: "video_b" },',
+            "hasFpsWidget: false,",
+            'timelineMode: "master",',
+            "function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCompare) {",
+            "const PAYLOAD_KEY = config.payloadKey;",
+            "const STATE_KEY = config.stateKey;",
+            'const followsMasterTimeline = config.timelineMode === "master";',
+            "function stringsFor(lang, config) {",
+            'name: "AdaptiveTile.CompareViewers",',
+            "const config = COMPARE_NODE_CONFIGS[nodeData?.name];",
+            "message?.[config.uiKey]",
+            "this[viewerKey]?.refreshConnections?.();",
+            "node.addDOMWidget(config.domWidgetName, config.domWidgetType, root, {",
+        ):
+            self.assertIn(token, self.source)
+        # 共享同一份查看器实现与注册入口，不复制播放器。
+        self.assertEqual(self.source.count("function createCompareViewer("), 1)
+        self.assertEqual(self.source.count("app.registerExtension({"), 1)
+
+    def test_video_timeline_follows_master_side(self):
+        # 联动态 A 为主控 / 独立态 masterSide；时间轴与播放时长不取两侧最大帧数/最大时长。
+        for token in (
+            "if (followsMasterTimeline) return sideDuration(barMaster(sides));",
+            "if (followsMasterTimeline) return sideFrameCount(barMaster(sides));",
+            "if (followsMasterTimeline) {\n      const video = state.videos[preferredMasterSide(sides)];",
+            "if (!followsMasterTimeline) {",
+            "const endedAll = duration > 0 && (followsMasterTimeline",
+            "parts.push(followsMasterTimeline ? strings.durationMismatchMaster : strings.durationMismatch);",
+            'durationMismatchMaster: "两侧时长不一致，时间轴以主控侧为准",',
+            'durationMismatch: "两侧时长不一致，时间轴以较长一侧为准",',
+        ):
+            self.assertIn(token, self.source)
+
+    def test_video_fps_control_and_error_payload_contract(self):
+        for token in (
+            "if (!config.hasFpsWidget) state.fpsControl.hidden = true;",
+            'message: typeof side.message === "string" ? side.message : "",',
+            "strings.sideErrorShort",
+            "strings.sideError(sideData.message)",
+            'const sideFailed = sideData.kind === "error";',
+            'runFailed: "上次运行未生成预览，请检查上游节点（如 Load Video）。",',
+            'if (sideData.kind === "error") {',
+            "else if (state.payload.a.kind === \"error\" || state.payload.b.kind === \"error\") {",
+        ):
+            self.assertIn(token, self.source)
 
 
 if __name__ == "__main__":
