@@ -19,8 +19,8 @@
 - **RGBA / 灰度 + Alpha 视频预览**：多帧 MP4 预览把带 Alpha 的帧按黑底预乘合成（全透明 → 黑、半透明按比例变暗），不再直接丢弃 Alpha 导致透明像素显示为原色；单帧 PNG 与降级 PNG 继续保留原始 Alpha（2 通道存为 `LA`、4 通道为 `RGBA`），原 2 通道输入在单帧 PNG 中被误降为不透明灰度的问题一并修正。
 - **奇数画布与缩小几何回归**：补充可见像素、补边（≤1px 边缘复制）、主体居中 / 黑边对称与 A / B 同源画布预览尺寸一致性的测试；常规尺寸下奇数补边带来的宽高比相对误差 < 0.2%，前端缩放 / 平移与角标仍按元数据可见尺寸计算。
 - **Merge 提示更准确**：`split` 回退缩放与 `auto` 取整对齐分别说明，并附带实际重采样的块数（如 `7/9 块重采样 lanczos`）。
-- **ColorMatch 稳健性**：`_overlap_transform` 校验同批块尺寸与数量一致；线性方程组求解异常或返回非有限值时回退恒等变换并在 `info` 提示「重叠区线性求解失败，已回退为恒等变换」，不中断工作流。
-- 测试更新到 **266 项**（`tests/test_media_preview.py` 42 项、`tests/test_color_match.py` 39 项）。
+- **ColorMatch 稳健性**：`_overlap_transform` 校验同批块尺寸与数量一致；线性方程组求解异常、返回非有限值，或解在转回输入精度（如 `float16`）时溢出为 `inf`，均回退恒等变换并在 `info` 提示「重叠区线性求解失败，已回退为恒等变换」，不中断工作流；List 链路仍返回列表、多 batch 仅失败批原样透传且提示只出现一次。
+- 测试更新到 **271 项**（`tests/test_media_preview.py` 42 项、`tests/test_color_match.py` 44 项，后者含 List / 多 batch 回退与低精度溢出回退 5 项）；真实 ComfyUI 0.50.0 冒烟 10 项全部通过，并额外验证 RGBA 多帧视频预览（透明区黑底合成）与编码失败注入后降级 PNG（`RGBA` / `LA` 保留 Alpha）。
 
 ### v2.4.1
 
@@ -31,7 +31,7 @@
 - **点击预览区切换播放**：存在可播放视频时，左键单击预览区（视频画面）切换播放 / 暂停；按下到抬起位移超过 4px 的拖动（平移、拖分割线）不会误触，角标内按钮与播放条控件不触发。
 - **播放条不跳动**：时间码与帧号标签使用等宽数字并固定最小宽度（`15ch` / `7.5ch`），播放中帧号位数变化不再撑动时间轴与按钮位置。
 - **角标不显示帧率**：视频角标只显示 `宽 × 高`（截断时追加 `帧数/总数`），悬停提示中也移除帧率。
-- 测试更新到 **249 项**（`tests/test_compare_viewer.py` 24 项；2.4.2 扩充为 266 项），无头 Chrome 交互验证 20/20 通过（原生 `fps` 行隐藏、输入回写与非法还原、循环默认开启、点击 / 拖动区分、播放条各帧宽度稳定、角标无帧率）。
+- 测试更新到 **249 项**（`tests/test_compare_viewer.py` 24 项；2.4.2 扩充为 271 项），无头 Chrome 交互验证 20/20 通过（原生 `fps` 行隐藏、输入回写与非法还原、循环默认开启、点击 / 拖动区分、播放条各帧宽度稳定、角标无帧率）。
 
 ### v2.4.0
 
@@ -645,14 +645,14 @@ python tests/test_benchmark.py
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-当前全量 **266 项**（0 skipped）：
+当前全量 **271 项**（0 skipped）：
 
 - `tests/test_adaptive_tile.py`（30 项）：用 stub 模拟 torch / ComfyUI，验证公式、坐标、Params 输出槽位与弃用占位、Split / SplitList 纯切片与 v2 `tile_info`、统一 Merge 的 `INPUT_IS_LIST` 与严格解包、接口校验与参数报错等，无需安装 ComfyUI。
 - `tests/test_tile_geometry.py`（50 项）：纯 Python 验证 `map_coord` half-up、`resolve_uniform_scale` 最小二乘与 2px 容差、画布尺寸、`build_tile_info` / `validate_tile_info` 的结构与覆盖两层校验、`resolve_output_geometry` 的 split / auto / 取整 Region / 邻接标记 / 零尺寸与越界拒绝，以及 `actual_overlap_stats` 网格邻接重叠统计（含零重叠、1px / 2px、映射后无重叠、单块与数量不匹配）。
 - `tests/test_node_utils.py`（11 项）：严格单值解包边界（单元素、空 list 默认 / 报错、多元素报错、`hint` 追加提示、原值透传）与共享校验 `validate_option` / `validate_unit_interval`（含 bool、非数、NaN、inf、越界）。
 - `tests/test_media_preview.py`（42 项）：payload v2 媒体生成——`validate_fps`、帧计数与生成器、截断（帧数上限 / 时长上限）、单帧 PNG 与多帧 MP4（PyAV `libx264` / `yuv420p` / `+faststart` / `moov` 前置 / 解码读回）、混合尺寸最大画布黑底居中、奇数画布补偶（可见像素不变、补边 ≤1px 且为边缘复制、常规尺寸宽高比误差 < 0.2%）、超大画布（`MAX_PREVIEW_EDGE`）等比缩小且单帧与降级 PNG 不缩小、缩小后主体居中与黑边对称（误差 ≤1px）、A / B 同源画布预览尺寸一致、`encode_sequence` 预览尺寸与失败清理、编码器缺失 / 编码失败降级首帧 PNG 与 `fallback` 字段；RGBA / 灰度 + Alpha 视频黑底合成、单帧 / 降级 PNG 保留 Alpha（`RGBA` / `LA`）与 3 通道不变；缺少 PyAV 时跳过编码类用例。
 - `tests/test_compare_viewer.py`（24 项）：对比节点接口与列表声明（`INPUT_IS_LIST` / `OUTPUT_IS_LIST`）、`fps` 控件与非法参数、Batch / List 透传与未连接侧 `[None]` 容器、单帧 PNG / 多帧 MP4（Batch 与 List 等价）、List 展平与混合尺寸、嵌套 list / None 跳过、空列表与非法秩、输入规范化、0 帧批次、编码器缺失与编码失败降级且保留透传、注册信息；前端契约（payload 不持久化、无圆角 / 错误遮罩、断线清理、运行失败提示、payload v2 媒体层与播放器关键符号、原生 fps 行隐藏与工具栏控件、循环默认开启、点击预览区切换播放、播放条固定宽度、角标不显示帧率）；缺少 numpy / Pillow 时跳过依赖图像库的用例。
-- `tests/test_color_match.py`（39 项）：参考图对齐、重叠区自洽、强度混合、增益限幅、单块 / 无重叠跳过、多 batch 与参考图广播、统一入口 Batch / List 等价（含 ComfyUI `[batch_tensor]` 形态、`strength=0` 容器保持）、重叠求解异常 / 非有限结果回退恒等变换、同批块尺寸与数量一致性校验、`resample_method` 校验与透传、与 Merge 共用同一几何入口的跨节点一致性、严格解包与 reference 多元素提示、v1 元数据拒绝、非法参数报错与注册信息。
+- `tests/test_color_match.py`（44 项）：参考图对齐、重叠区自洽、强度混合、增益限幅、单块 / 无重叠跳过、多 batch 与参考图广播、统一入口 Batch / List 等价（含 ComfyUI `[batch_tensor]` 形态、`strength=0` 容器保持）、重叠求解异常 / 非有限结果 / 转低精度 dtype 溢出回退恒等变换（Batch 与 List 链路、多 batch 单批失败仅透传失败批、全失败透传且提示只出现一次）、同批块尺寸与数量一致性校验、`resample_method` 校验与透传、与 Merge 共用同一几何入口的跨节点一致性、严格解包与 reference 多元素提示、v1 元数据拒绝、非法参数报错与注册信息。
 - `tests/test_image_color_match.py`（12 项）：单图均值/标准差匹配、直方图分布匹配、参考图缩放、batch 广播与循环取帧、通道保持、强度线性混合、缺少参考图报错及注册信息。
 - `tests/test_pixel_regression.py`（36 项）：Split 纯切片与原图逐像素一致、Split → Merge 像素级往返、多 batch、极端宽高比、overlap=0 与混合模式、Batch / List 逐元素一致、Region 级 Mask（只羽化邻接边 / 1px 重叠安全 / 缓存）、映射后重叠提示（无实际重叠 / 不足 2px）、模型改变块分辨率后的 `resample_method` 缩放、无效权重 / NaN 结果报错与包围盒统计、v2 元数据校验报错、fp32 / fp16 / bf16 行为以及 List 链路不做整批 `cat` 等内存特性。
 - `tests/test_comfy_integration.py`（12 项）：用模拟 ComfyUI `map_node_over_list` / `merge_result_data` 规则的轻量执行器导入插件真实 `__init__.py`，验证 7 个节点注册、统一 Merge / 统一 ColorMatch 的 List 声明、`AdaptiveTileMergeList` 与 `AdaptiveTileColorMatchList` 已移除、Batch / List 完整工作流逐像素一致、2x 放大链路 auto / split 重采样、旧工作流槽位与控件顺序兼容、基线示例仅 `scaled_image` 断链，以及 6 个示例工作流的节点、端口与控件数量一致性。

@@ -541,5 +541,5 @@ LoadImage
 2. **奇数画布显示比例**：编码流仍按 yuv420p 要求补偶（每轴最多 +1px，边缘复制），元数据 `width` / `height` 保持可见尺寸；常规尺寸下宽高比相对误差 < 0.2%（如 `1023 × 1025` 约 0.08%），三种模式下视频与图像共用同一 `.atc-img` 等比 contain 规则，前端缩放 / 平移、角标与下载命名均按可见尺寸计算，因此不追加前端裁剪补偿。若同尺寸的一侧为奇数画布视频、另一侧为单帧 PNG，两者理论差异不超过 1px。
 3. **缩小 / 混合尺寸几何回归**：测试锁定缩小后主体中心偏移 ≤ 1px、黑边上下 / 左右差 ≤ 1px、混合尺寸先缩放再黑底居中仍对称、A / B 相同源画布得到完全相同的预览尺寸与 `downscaled` 标记。
 4. **Merge 提示**：`info` 中 `split` 回退缩放与 `auto` 取整对齐使用不同措辞，并给出实际重采样块数 `K/N 块`（如 `7/9 块重采样 lanczos`），未发生缩放时不出现缩放提示。
-5. **ColorMatch 稳健性**：`_overlap_transform` 增加同批块尺寸一致性与块数量校验（不满足直接报错）；`torch.linalg.solve` 抛出异常（含 `LinAlgError`）或结果含非有限值时回退恒等变换，`info` 追加「重叠区线性求解失败，已回退为恒等变换」，透传输入不变、不中断工作流；多 batch 时同一提示只出现一次。
-6. **验证**：全量单测 **266 项**通过（`tests/test_media_preview.py` 42 项、`tests/test_color_match.py` 39 项、`tests/test_pixel_regression.py` 36 项）；前端未改动，仍通过 `node --check`。
+5. **ColorMatch 稳健性**：`_overlap_transform` 增加同批块尺寸一致性与块数量校验（不满足直接报错）；`torch.linalg.solve` 抛出异常（含 `LinAlgError`）、结果含非有限值，或 float64 解在转回输入 dtype（如 `float16`）时溢出为 `inf`，均回退恒等变换，`info` 追加「重叠区线性求解失败，已回退为恒等变换」，透传输入不变、不中断工作流；List 输入仍返回逐块列表，多 batch 仅失败批原样透传（其余批正常校正）、全部失败时整批透传，同一提示只出现一次。
+6. **验证**：全量单测 **271 项**通过（`tests/test_media_preview.py` 42 项、`tests/test_color_match.py` 44 项、`tests/test_pixel_regression.py` 36 项）；前端未改动，仍通过 `node --check`；真实 ComfyUI 0.50.0 冒烟 10 项全部通过，并额外做 RGBA 多帧 Compare 视频预览（透明白色区域黑底合成后解码均值 ≈ 0、不透明区正常，MP4 可解码 6 帧 / `yuv420p` / `moov` 前置，B 侧单帧 PNG 保留 `RGBA`）与编码失败注入降级（`fallback.code = encoder_missing`、A 侧降级 PNG 保留 `RGBA`、灰度 + Alpha 单帧 PNG 为 `LA`）。

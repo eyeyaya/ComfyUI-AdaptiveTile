@@ -253,6 +253,110 @@ class TestTileColorMatch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "块数量不足"):
             cm._overlap_transform([torch.zeros(1, 4, 4, 3)], [(0, 0, 4, 4), (4, 0, 8, 4)])
 
+    def test_list_solver_failure_keeps_list_and_input(self):
+        """List 链路求解抛异常：输出仍为逐块 list，数值与输入一致并提示回退。"""
+        node = cm.AdaptiveTileColorMatch()
+        list_tiles = [self.corrupt[i:i + 1] for i in range(self.corrupt.shape[0])]
+        with mock.patch.object(
+            torch.linalg, "solve", side_effect=RuntimeError("mock singular")
+        ):
+            out, info = node.match(
+                list_tiles, [self.tile_info], ["overlap"], [1.0],
+            )
+        self.assertIsInstance(out, list)
+        self.assertEqual(len(out), len(list_tiles))
+        for index, (got, expected) in enumerate(zip(out, list_tiles)):
+            self.assertEqual(tuple(got.shape), tuple(expected.shape), index)
+            self.assertTrue(torch.equal(got, expected), index)
+        self.assertIn("回退为恒等变换", info)
+
+    def test_list_non_finite_solution_has_no_nan_or_inf(self):
+        """List 链路求解返回 NaN：回退恒等，输出不含 NaN / Inf，且仍为 list。"""
+        def nan_solve(mat, vector):
+            return torch.full_like(vector, float("nan"))
+
+        node = cm.AdaptiveTileColorMatch()
+        list_tiles = [self.corrupt[i:i + 1] for i in range(self.corrupt.shape[0])]
+        with mock.patch.object(torch.linalg, "solve", side_effect=nan_solve):
+            out, info = node.match(
+                list_tiles, [self.tile_info], ["overlap"], [1.0],
+            )
+        self.assertIsInstance(out, list)
+        self.assertEqual(len(out), len(list_tiles))
+        for index, (got, expected) in enumerate(zip(out, list_tiles)):
+            self.assertTrue(torch.isfinite(got).all(), index)
+            self.assertTrue(torch.equal(got, expected), index)
+        self.assertIn("回退为恒等变换", info)
+
+    def test_multi_batch_partial_fallback_preserves_failed_batch(self):
+        """多 batch 仅第二批求解失败：失败批原样保留，另一批正常校正。"""
+        base = torch.cat([self.base, self.base.flip(-1)], dim=0)
+        tiles, tile_info = _split(base)
+        self.assertEqual(tile_info["batch_size"], 2)
+        corrupt = _corrupt(tiles)
+        positions = len(tile_info["coords"])
+        node = cm.AdaptiveTileColorMatch()
+        real_solve = torch.linalg.solve
+        calls = {"count": 0}
+
+        def flaky_solve(mat, vector):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise RuntimeError("mock singular on second batch")
+            return real_solve(mat, vector)
+
+        with mock.patch.object(torch.linalg, "solve", side_effect=flaky_solve):
+            corrected, info = node.match(corrupt, tile_info, "overlap", 1.0)
+        self.assertEqual(calls["count"], 2)
+        self.assertTrue(torch.isfinite(corrected).all())
+        # 第一批正常求解，与独立单批调用一致
+        first_normal, _ = node.match(
+            corrupt[:positions], dict(tile_info, batch_size=1), "overlap", 1.0,
+        )
+        self.assertTrue(torch.allclose(corrected[:positions], first_normal))
+        # 第二批求解失败：按输入原样透传
+        self.assertTrue(torch.equal(corrected[positions:], corrupt[positions:]))
+        # 两个 batch 共用一段提示，只出现一次
+        self.assertEqual(info.count("回退为恒等变换"), 1)
+
+    def test_multi_batch_all_fallback_passthrough_with_single_note(self):
+        """多 batch 全部求解失败：整批原样透传，提示只出现一次，无增益统计。"""
+        base = torch.cat([self.base, self.base.flip(-1)], dim=0)
+        tiles, tile_info = _split(base)
+        corrupt = _corrupt(tiles)
+        node = cm.AdaptiveTileColorMatch()
+        with mock.patch.object(
+            torch.linalg, "solve", side_effect=RuntimeError("mock singular")
+        ):
+            corrected, info = node.match(corrupt, tile_info, "overlap", 1.0)
+        self.assertEqual(tuple(corrected.shape), tuple(corrupt.shape))
+        self.assertTrue(torch.equal(corrected, corrupt))
+        self.assertEqual(info.count("回退为恒等变换"), 1)
+        self.assertNotIn("增益 ", info)
+        self.assertNotIn("偏置 ", info)
+
+    def test_overlap_dtype_overflow_after_cast_falls_back_to_identity(self):
+        """float64 下有限但转 float16 溢出的解：回退恒等，不得被 clamp 成全 1。"""
+        tiles16 = self.corrupt.to(torch.float16)
+        node = cm.AdaptiveTileColorMatch()
+
+        def huge_solve(mat, vector):
+            return torch.full_like(vector, 1e6)
+
+        with mock.patch.object(torch.linalg, "solve", side_effect=huge_solve):
+            corrected, info = node.match(tiles16, self.tile_info, "overlap", 1.0)
+        self.assertEqual(corrected.dtype, torch.float16)
+        self.assertTrue(torch.isfinite(corrected).all())
+        self.assertTrue(torch.equal(corrected, tiles16))
+        self.assertIn("回退为恒等变换", info)
+        self.assertNotIn("inf", info)
+
+        # 对照：未 mock 时 float16 正常求解，不应触发回退
+        normal, normal_info = node.match(tiles16, self.tile_info, "overlap", 1.0)
+        self.assertEqual(normal.dtype, torch.float16)
+        self.assertTrue(torch.isfinite(normal).all())
+        self.assertNotIn("回退为恒等变换", normal_info)
+
     def test_single_tile_skips_gracefully(self):
         base = _make_base(64, 64)
         tiles, tile_info = _split(base, base_tile=1024, max_tiles=1)

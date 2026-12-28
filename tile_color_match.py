@@ -95,7 +95,8 @@ def _overlap_transform(tiles_b, coords):
     返回 (gain [N, C], bias [N, C], 重叠对数, 参与校正的块数, 是否回退)。
     没有重叠约束的块保持恒等变换（gain=1, bias=0）；同一批块尺寸必须一致，
     线性方程组求解失败（奇异 / 非有限结果）时回退为恒等变换并返回
-    ``fallback=True``，由调用方在 info 中提示。
+    ``fallback=True``，由调用方在 info 中提示。解在 float64 下有限、但转回
+    输入 dtype（如 float16）时溢出为 inf，同样按求解失败回退。
     """
     n = len(coords)
     if len(tiles_b) < n:
@@ -219,6 +220,13 @@ def _overlap_transform(tiles_b, coords):
         return identity_gain, zero_bias, len(pair_stats), 0, True
     gain = solution[:, :n].T.to(device=device, dtype=dtype)
     bias = solution[:, n:].T.to(device=device, dtype=dtype)
+    if not (bool(torch.isfinite(gain).all()) and bool(torch.isfinite(bias).all())):
+        # float64 求解结果有限，但转回低精度 dtype（float16 / bfloat16）时溢出为 inf，
+        # 若直接使用会被后续 clamp 成 1.0 并输出脏数据，这里一律按求解失败回退恒等。
+        logger.warning(
+            "AdaptiveTile color match overlap solution overflows %s after cast", dtype
+        )
+        return identity_gain, zero_bias, len(pair_stats), 0, True
     return gain, bias, len(pair_stats), len(used), False
 
 
