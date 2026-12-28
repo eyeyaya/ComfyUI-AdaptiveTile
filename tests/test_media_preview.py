@@ -69,6 +69,15 @@ class TestMediaPreviewHelpers(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "fps"):
                 mp.validate_fps(bad)
 
+    def test_validate_preview_start(self):
+        self.assertEqual(mp.validate_preview_start(None), 1)
+        self.assertEqual(mp.validate_preview_start(1), 1)
+        self.assertEqual(mp.validate_preview_start(300), 300)
+        self.assertEqual(mp.validate_preview_start(3.0), 3)
+        for bad in (0, -1, 1.5, True, "abc", float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "preview_start"):
+                mp.validate_preview_start(bad)
+
     def test_count_frames_and_iter_preview_frames(self):
         batch = np.zeros((3, 4, 5, 3), dtype=np.float32)
         single = np.ones((2, 2, 3), dtype=np.float32)
@@ -79,6 +88,38 @@ class TestMediaPreviewHelpers(unittest.TestCase):
         self.assertEqual(tuple(frames[0].shape), (4, 5, 3))
         self.assertTrue(np.shares_memory(frames[0], batch))
         self.assertEqual(len(list(mp.iter_preview_frames(tensors, 10))), 4)
+
+    def test_iter_and_sizes_support_start_offset(self):
+        batch = np.zeros((2, 4, 5, 3), dtype=np.float32)
+        batch[1] = 0.25
+        single = np.full((2, 2, 3), 0.5, dtype=np.float32)
+        tail = np.full((2, 6, 7, 3), 1.0, dtype=np.float32)  # 2 帧 6x7
+        tensors = [batch, single, tail]
+        self.assertEqual(mp.count_frames(tensors), 5)
+
+        frames = list(mp.iter_preview_frames(tensors, 10, start=1))
+        self.assertEqual(len(frames), 4)
+        self.assertTrue(np.shares_memory(frames[0], batch))
+        self.assertAlmostEqual(float(frames[0][0, 0, 0]), 0.25, places=5)
+        self.assertEqual(tuple(frames[1].shape), (2, 2, 3))
+        self.assertEqual(tuple(frames[2].shape), (6, 7, 3))
+
+        # 步长跨容器：start 落在第二个容器、第三个容器中间。
+        limited = list(mp.iter_preview_frames(tensors, 2, start=2))
+        self.assertEqual(len(limited), 2)
+        self.assertAlmostEqual(float(limited[0][0, 0, 0]), 0.5, places=5)
+        self.assertEqual(tuple(limited[1].shape), (6, 7, 3))
+        self.assertEqual(len(list(mp.iter_preview_frames(tensors, 10, start=4))), 1)
+        self.assertEqual(list(mp.iter_preview_frames(tensors, 10, start=5)), [])
+
+        self.assertEqual(
+            mp._preview_sizes(tensors, 3, start=1),
+            [(5, 4), (2, 2), (7, 6)],
+        )
+        self.assertEqual(mp._preview_sizes(tensors, 5, start=4), [(7, 6)])
+        for bad in (-1, 1.5, True, "x"):
+            with self.assertRaisesRegex(ValueError, "start"):
+                mp._coerce_start_offset(bad)
 
     def test_invalid_rank_raises(self):
         with self.assertRaisesRegex(ValueError, "IMAGE 输入必须是"):
@@ -321,6 +362,56 @@ class TestBuildSideMedia(unittest.TestCase):
         self.assertEqual(side["total"], 8)
         self.assertTrue(side["truncated"])
 
+    def test_preview_start_offsets_encoded_range(self):
+        # 每帧亮度递增，便于确认编码的是 [start, start + limit) 窗口。
+        levels = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+        frames = [np.full((1, 8, 12, 3), level, dtype=np.float32) for level in levels]
+        default_side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir)
+        self.assertEqual(default_side["start"], 0)
+        self.assertFalse(default_side["truncated"])
+
+        side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir, start=2)
+        self.assertEqual(side["kind"], "video")
+        self.assertEqual(side["start"], 2)
+        self.assertEqual(side["frame_count"], 4)
+        self.assertEqual(side["total"], 6)
+        self.assertTrue(side["truncated"])
+        self.assertAlmostEqual(side["duration"], 4 / 24, places=6)
+        _, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
+        self.assertEqual(len(decoded), 4)
+        for decoded_frame, expected in zip(decoded, levels[2:]):
+            expected_value = int(round(expected * 255))
+            _assert_pixel_close(self, decoded_frame[4, 6], [expected_value] * 3, tolerance=10)
+
+    def test_preview_start_truncation_and_clamp(self):
+        levels = [0.0, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9, 1.0]
+        frames = [np.full((1, 8, 12, 3), level, dtype=np.float32) for level in levels]
+        with unittest.mock.patch.object(mp, "MAX_PREVIEW_FRAMES", 3):
+            side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir, start=4)
+        self.assertEqual(side["kind"], "video")
+        self.assertEqual((side["start"], side["frame_count"], side["total"]), (4, 3, 8))
+        self.assertTrue(side["truncated"])
+        _, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
+        self.assertEqual(len(decoded), 3)
+        for decoded_frame, expected in zip(decoded, levels[4:7]):
+            expected_value = int(round(expected * 255))
+            _assert_pixel_close(self, decoded_frame[4, 6], [expected_value] * 3, tolerance=10)
+
+        # 起点超出总帧数：夹到最后一帧，按单帧 PNG 输出并保留 total / start。
+        clamped = mp.build_side_media(frames, "b", 24, temp_dir=self.temp_dir, start=99)
+        self.assertEqual(clamped["kind"], "image")
+        self.assertEqual((clamped["start"], clamped["total"]), (7, 8))
+        self.assertNotIn("fallback", clamped)
+        with Image.open(os.path.join(self.temp_dir, clamped["filename"])) as saved:
+            self.assertGreaterEqual(saved.getpixel((0, 0))[0], 245)
+
+        # 单帧输入即使指定起点也固定为第 1 帧。
+        single = mp.build_side_media(frames[:1], "a", 24, temp_dir=self.temp_dir, start=5)
+        self.assertEqual((single["kind"], single["start"], single["total"]), ("image", 0, 1))
+        # 起点落在倒数第 1 帧：窗口仅 1 帧，按 PNG 输出。
+        last_only = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir, start=7)
+        self.assertEqual((last_only["kind"], last_only["start"], last_only["total"]), ("image", 7, 8))
+
     def test_mixed_sizes_use_max_canvas_with_black_centered_padding(self):
         first = np.full((1, 4, 8, 3), 0.5, dtype=np.float32)   # 8x4
         second = np.zeros((1, 8, 4, 3), dtype=np.float32)      # 4x8 红
@@ -446,6 +537,19 @@ class TestBuildSideMedia(unittest.TestCase):
         self.assertTrue(side["filename"].endswith(".png"))
         leftover = [name for name in os.listdir(self.temp_dir) if name.endswith(".mp4")]
         self.assertEqual(leftover, [])
+
+    def test_fallback_with_preview_start_uses_window_first_frame(self):
+        frames = [np.full((1, 4, 6, 3), 0.0, dtype=np.float32),
+                  np.full((1, 4, 6, 3), 0.5, dtype=np.float32),
+                  np.full((1, 4, 6, 3), 1.0, dtype=np.float32),
+                  np.full((1, 4, 6, 3), 1.0, dtype=np.float32)]
+        with unittest.mock.patch.object(mp, "probe_encoder", return_value=(False, "missing")):
+            side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir, start=2)
+        self.assertEqual(side["kind"], "image")
+        self.assertEqual((side["start"], side["total"]), (2, 4))
+        self.assertEqual(side["fallback"]["code"], "encoder_missing")
+        with Image.open(os.path.join(self.temp_dir, side["filename"])) as saved:
+            self.assertGreaterEqual(saved.getpixel((0, 0))[0], 250)
 
     def test_single_frame_does_not_require_encoder(self):
         frames = [np.full((1, 4, 6, 3), 0.5, dtype=np.float32)]

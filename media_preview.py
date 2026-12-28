@@ -4,7 +4,8 @@
 （每个元素是 3D 单帧 ``[H, W, C]`` 或 4D 批次 ``[B, H, W, C]`` 的张量 /
 ndarray），本模块只负责：
 
-- 统计总帧数，并按 ``MAX_PREVIEW_FRAMES`` / ``MAX_PREVIEW_SECONDS`` 截断；
+- 统计总帧数，按预览起点偏移（``start``）取预览窗口，并按
+  ``MAX_PREVIEW_FRAMES`` / ``MAX_PREVIEW_SECONDS`` 截断；
 - 1 帧输出 PNG（``kind=image``），2 帧及以上输出 H.264 MP4（``kind=video``）；
 - 编码器缺失或编码失败时降级为首帧 PNG（``kind=image`` + ``fallback``）；
 - 尺寸不同的帧统一到最大画布：黑色背景、整数像素居中补齐，不缩放、不裁切；
@@ -37,6 +38,8 @@ MAX_PREVIEW_EDGE = 2048
 DEFAULT_FPS = 24
 MIN_FPS = 1
 MAX_FPS = 60
+MIN_PREVIEW_START = 1
+MAX_PREVIEW_START = 1000000
 DEFAULT_CRF = 15
 VIDEO_PRESET = "veryfast"
 TEMP_PREFIX = "adaptive_compare"
@@ -72,6 +75,50 @@ def validate_fps(fps):
     if not (MIN_FPS <= value <= MAX_FPS):
         raise ValueError(f"fps 必须在 {MIN_FPS}-{MAX_FPS} 之间，收到 {fps!r}。")
     return value
+
+
+def validate_preview_start(value):
+    """校验预览起始帧（从 1 开始的正整数）；None 返回默认值 1。"""
+    if value is None:
+        return MIN_PREVIEW_START
+    if isinstance(value, bool):
+        raise ValueError(
+            f"preview_start 必须是 >= {MIN_PREVIEW_START} 的整数，收到 {value!r}。"
+        )
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(
+            f"preview_start 必须是 >= {MIN_PREVIEW_START} 的整数，收到 {value!r}。"
+        ) from None
+    if not np.isfinite(numeric) or not numeric.is_integer():
+        raise ValueError(
+            f"preview_start 必须是 >= {MIN_PREVIEW_START} 的整数，收到 {value!r}。"
+        )
+    result = int(numeric)
+    if result < MIN_PREVIEW_START:
+        raise ValueError(
+            f"preview_start 必须 >= {MIN_PREVIEW_START}，收到 {value!r}。"
+        )
+    return result
+
+
+def _coerce_start_offset(start):
+    """把 ``build_side_media`` 的 0 起偏移参数规范化为非负整数。"""
+    if start is None:
+        return 0
+    if isinstance(start, bool):
+        raise ValueError(f"start 必须是非负整数偏移，收到 {start!r}。")
+    try:
+        numeric = float(start)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"start 必须是非负整数偏移，收到 {start!r}。") from None
+    if not np.isfinite(numeric) or not numeric.is_integer():
+        raise ValueError(f"start 必须是非负整数偏移，收到 {start!r}。")
+    offset = int(numeric)
+    if offset < 0:
+        raise ValueError(f"start 必须 >= 0，收到 {start!r}。")
+    return offset
 
 
 def frame_to_uint8(frame):
@@ -138,28 +185,40 @@ def count_frames(tensors):
     return total
 
 
-def _preview_sizes(tensors, limit):
-    """返回前 limit 个待预览帧的 (width, height) 列表（仅依赖 shape）。"""
+def _preview_sizes(tensors, limit, start=0):
+    """返回从 ``start``（0 起偏移）开始、至多 ``limit`` 个待预览帧的尺寸列表。"""
+    skip = max(0, int(start))
     sizes = []
     for image in tensors:
         _, count, _, width, height = _inspect_container(image)
         if count <= 0:
             continue
+        if skip >= count:
+            skip -= count
+            continue
+        available = count - skip
+        skip = 0
         remaining = limit - len(sizes)
         if remaining <= 0:
             continue
-        sizes.extend([(width, height)] * min(count, remaining))
+        sizes.extend([(width, height)] * min(available, remaining))
     return sizes
 
 
-def iter_preview_frames(tensors, limit):
-    """按顺序生成前 limit 个单帧对象（3D 张量 / ndarray 视图）。"""
+def iter_preview_frames(tensors, limit, start=0):
+    """按顺序生成从 ``start``（0 起偏移）开始、至多 ``limit`` 个单帧对象。"""
+    skip = max(0, int(start))
     produced = 0
     for image in tensors:
         data, count, ndim, _, _ = _inspect_container(image)
         if count <= 0:
             continue
-        for index in range(count):
+        if skip >= count:
+            skip -= count
+            continue
+        offset = skip
+        skip = 0
+        for index in range(offset, count):
             if produced >= limit:
                 return
             yield data if ndim == 3 else data[index]
@@ -416,7 +475,7 @@ def _save_png(array, temp_dir, side, token, index=None):
     }
 
 
-def _image_payload(ref, total, fallback=None):
+def _image_payload(ref, total, fallback=None, start=0):
     payload = {
         "kind": "image",
         "filename": ref["filename"],
@@ -424,6 +483,7 @@ def _image_payload(ref, total, fallback=None):
         "type": ref["type"],
         "width": ref["width"],
         "height": ref["height"],
+        "start": int(start),
         "total": int(total),
         "images": [ref],
     }
@@ -432,50 +492,56 @@ def _image_payload(ref, total, fallback=None):
     return payload
 
 
-def _fallback_image_payload(tensors, temp_dir, side, token, total, code):
-    """多帧视频预览失败时，降级为首帧 PNG（保留原始总帧数与降级原因）。"""
+def _fallback_image_payload(tensors, temp_dir, side, token, total, code, start=0):
+    """多帧视频预览失败时，降级为预览窗口首帧 PNG（保留总帧数、起始偏移与降级原因）。"""
     try:
-        array = frame_to_uint8(next(iter_preview_frames(tensors, 1)))
+        array = frame_to_uint8(next(iter_preview_frames(tensors, 1, start=start)))
         ref = _save_png(array, temp_dir, side, token, index=0)
         return _image_payload(
             ref,
             total,
             fallback={"code": code, "message": "Video preview unavailable"},
+            start=start,
         )
     except Exception as exc:  # pragma: no cover - 极端情况下的最后兜底
         logger.warning("AdaptiveTile compare fallback PNG failed: %s", exc)
         return {"kind": "error", "code": code}
 
 
-def build_side_media(frames, side, fps=DEFAULT_FPS, temp_dir=None, crf=DEFAULT_CRF):
+def build_side_media(frames, side, fps=DEFAULT_FPS, temp_dir=None, crf=DEFAULT_CRF, start=0):
     """为对比节点的一侧生成媒体预览 payload（payload v2 的单侧结构）。
 
-    ``frames`` 必须是已规范化的帧容器列表（3D/4D，不含 None 与嵌套 list）。
-    返回 ``kind`` 为 ``empty`` / ``image`` / ``video`` / ``error`` 之一的字典：
-    - 1 帧：PNG；
-    - 2 帧及以上：优先 MP4；编码器缺失或编码失败时降级为首帧 PNG 并附带
-      ``fallback`` 信息；
+    ``frames`` 必须是已规范化的帧容器列表（3D/4D，不含 None 与嵌套 list）；
+    ``start`` 是 0 起预览起始偏移，超出总帧数时夹到最后一帧。返回 ``kind`` 为
+    ``empty`` / ``image`` / ``video`` / ``error`` 之一的字典，并记录 ``start``
+    （实际起用的偏移）与 ``total``（全局总帧数）：
+    - 预览窗口仅 1 帧：PNG（含起点落在末帧的情况）；
+    - 预览窗口 2 帧及以上：优先 MP4；编码器缺失或编码失败时降级为该窗口首帧
+      PNG 并附带 ``fallback`` 信息；
     - 空输入：``{"kind": "empty"}``。
+    ``truncated`` 表示预览窗口未覆盖完整序列（起点非 0 或窗口未到末尾）。
     """
     fps_value = validate_fps(fps)
     tensors = list(frames)
     total = count_frames(tensors)
     if total <= 0:
         return {"kind": "empty"}
+    offset = min(_coerce_start_offset(start), total - 1)
 
     if temp_dir is None:
         temp_dir = _default_temp_dir()
     os.makedirs(temp_dir, exist_ok=True)
     token = uuid.uuid4().hex[:12]
 
-    if total == 1:
-        array = frame_to_uint8(next(iter_preview_frames(tensors, 1)))
-        ref = _save_png(array, temp_dir, side, token)
-        return _image_payload(ref, 1)
-
     frame_limit = max(1, min(MAX_PREVIEW_FRAMES, int(MAX_PREVIEW_SECONDS * fps_value)))
-    limit = min(total, frame_limit)
-    sizes = _preview_sizes(tensors, limit)
+    limit = min(total - offset, frame_limit)
+
+    if limit == 1:
+        array = frame_to_uint8(next(iter_preview_frames(tensors, 1, start=offset)))
+        ref = _save_png(array, temp_dir, side, token)
+        return _image_payload(ref, total, start=offset)
+
+    sizes = _preview_sizes(tensors, limit, start=offset)
     canvas_width = max(width for width, _ in sizes)
     canvas_height = max(height for _, height in sizes)
     mixed_sizes = len(set(sizes)) > 1
@@ -488,7 +554,7 @@ def build_side_media(frames, side, fps=DEFAULT_FPS, temp_dir=None, crf=DEFAULT_C
 
     try:
         encoded = encode_sequence(
-            iter_preview_frames(tensors, limit),
+            iter_preview_frames(tensors, limit, start=offset),
             video_path,
             fps_value,
             canvas_width,
@@ -501,13 +567,13 @@ def build_side_media(frames, side, fps=DEFAULT_FPS, temp_dir=None, crf=DEFAULT_C
         logger.warning("AdaptiveTile compare video encoder unavailable: %s", exc)
         _remove_quietly(video_path)
         return _fallback_image_payload(
-            tensors, temp_dir, side, token, total, "encoder_missing"
+            tensors, temp_dir, side, token, total, "encoder_missing", start=offset
         )
     except Exception as exc:
         logger.warning("AdaptiveTile compare video encoding failed: %s", exc)
         _remove_quietly(video_path)
         return _fallback_image_payload(
-            tensors, temp_dir, side, token, total, "encode_failed"
+            tensors, temp_dir, side, token, total, "encode_failed", start=offset
         )
 
     return {
@@ -523,7 +589,8 @@ def build_side_media(frames, side, fps=DEFAULT_FPS, temp_dir=None, crf=DEFAULT_C
         "fps": fps_value,
         "frame_count": int(encoded),
         "duration": round(encoded / fps_value, 6),
+        "start": int(offset),
         "total": int(total),
-        "truncated": bool(total > encoded),
+        "truncated": bool(offset > 0 or total > offset + encoded),
         "mixed_sizes": bool(mixed_sizes),
     }

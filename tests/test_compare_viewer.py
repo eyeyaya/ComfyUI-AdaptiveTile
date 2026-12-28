@@ -99,11 +99,16 @@ class TestCompareViewer(unittest.TestCase):
         self.assertEqual(inputs["required"], {})
         self.assertEqual(inputs["optional"]["image_a"][0], "IMAGE")
         self.assertEqual(inputs["optional"]["image_b"][0], "IMAGE")
-        self.assertEqual(set(inputs["optional"]), {"image_a", "image_b", "fps"})
+        self.assertEqual(set(inputs["optional"]), {"image_a", "image_b", "fps", "preview_start"})
         fps_type, fps_options = inputs["optional"]["fps"]
         self.assertEqual(fps_type, "INT")
         self.assertEqual(fps_options["default"], 24)
         self.assertEqual((fps_options["min"], fps_options["max"]), (1, 60))
+        start_type, start_options = inputs["optional"]["preview_start"]
+        self.assertEqual(start_type, "INT")
+        self.assertEqual(start_options["default"], 1)
+        self.assertEqual((start_options["min"], start_options["max"]), (1, 1000000))
+        self.assertEqual(start_options["step"], 1)
 
     @unittest.skipIf(np is None, "需要 numpy / Pillow")
     def test_empty_inputs_return_empty_payload_and_wrapped_none_outputs(self):
@@ -341,6 +346,83 @@ class TestCompareViewer(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.node.compare(image_a=frame, fps=bad)
 
+    @unittest.skipUnless(ENCODER_OK, f"需要 PyAV / libx264：{ENCODER_REASON}")
+    def test_preview_start_offsets_preview_window(self):
+        levels = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
+        batch = np.zeros((6, 4, 6, 3), dtype=np.float32)
+        for index, level in enumerate(levels):
+            batch[index] = level
+        # 默认起点为 1（0 起偏移 0）。
+        default_side = self._payload(self.node.compare(image_a=batch))["a"]
+        self.assertEqual((default_side["start"], default_side["frame_count"]), (0, 6))
+        self.assertFalse(default_side["truncated"])
+
+        result = self.node.compare(image_a=batch, preview_start=[3])
+        self.assertIs(result["result"][0][0], batch)
+        side = self._payload(result)["a"]
+        self.assertEqual(side["kind"], "video")
+        self.assertEqual((side["start"], side["frame_count"], side["total"]), (2, 4, 6))
+        self.assertTrue(side["truncated"])
+        self.assertAlmostEqual(side["duration"], 4 / 24, places=6)
+        _, decoded = _decode_mp4(os.path.join(TEMP_DIR, side["filename"]))
+        self.assertEqual(len(decoded), 4)
+        for frame, level in zip(decoded, levels[2:]):
+            expected = int(round(level * 255))
+            self.assertLessEqual(abs(int(frame[2, 3, 0]) - expected), 10)
+
+    @unittest.skipIf(np is None, "需要 numpy / Pillow")
+    def test_preview_start_beyond_end_clamps_to_last_frame(self):
+        batch = np.zeros((4, 4, 6, 3), dtype=np.float32)
+        batch[3] = 1.0
+        result = self.node.compare(image_a=batch, preview_start=[99])
+        side = self._payload(result)["a"]
+        self.assertEqual(side["kind"], "image")
+        self.assertEqual((side["start"], side["total"]), (3, 4))
+        self.assertNotIn("fallback", side)
+        with Image.open(os.path.join(TEMP_DIR, side["filename"])) as saved:
+            self.assertGreaterEqual(saved.getpixel((0, 0))[0], 250)
+        self.assertIs(result["result"][0][0], batch)
+
+        # 单帧输入始终按第 1 帧预览。
+        single = np.full((1, 4, 6, 3), 0.5, dtype=np.float32)
+        single_side = self._payload(self.node.compare(image_a=single, preview_start=[5]))["a"]
+        self.assertEqual((single_side["kind"], single_side["start"], single_side["total"]), ("image", 0, 1))
+
+        # 起点落在倒数第 2 帧：窗口剩 2 帧，仍为视频预览。
+        if ENCODER_OK:
+            last_two = self._payload(self.node.compare(image_a=batch, preview_start=[3]))["a"]
+            self.assertEqual((last_two["kind"], last_two["start"], last_two["frame_count"], last_two["total"]),
+                             ("video", 2, 2, 4))
+            self.assertTrue(last_two["truncated"])
+        # 起点落在最后一帧：窗口仅 1 帧，按 PNG 输出并保留全局总数。
+        last_one = self._payload(self.node.compare(image_a=batch, preview_start=[4]))["a"]
+        self.assertEqual((last_one["kind"], last_one["start"], last_one["total"]), ("image", 3, 4))
+
+    @unittest.skipIf(np is None, "需要 numpy / Pillow")
+    def test_invalid_preview_start_rejected(self):
+        frame = np.zeros((1, 4, 4, 3), dtype=np.float32)
+        for bad in ([0], [-1], [1.5], [True], ["x"], [1, 2]):
+            with self.assertRaises(ValueError):
+                self.node.compare(image_a=frame, preview_start=bad)
+
+    @unittest.skipIf(np is None, "需要 numpy / Pillow")
+    def test_fallback_png_uses_preview_start_frame(self):
+        batch = np.zeros((4, 4, 5, 3), dtype=np.float32)
+        batch[1] = 0.5
+        batch[2] = 1.0
+        batch[3] = 1.0
+        with unittest.mock.patch.object(
+            cv.media_preview, "probe_encoder", return_value=(False, "missing")
+        ):
+            result = self.node.compare(image_a=batch, preview_start=[3])
+        side = self._payload(result)["a"]
+        self.assertEqual(side["kind"], "image")
+        self.assertEqual((side["start"], side["total"]), (2, 4))
+        self.assertEqual(side["fallback"]["code"], "encoder_missing")
+        with Image.open(os.path.join(TEMP_DIR, side["filename"])) as saved:
+            self.assertGreaterEqual(saved.getpixel((0, 0))[0], 250)
+        self.assertIs(result["result"][0][0], batch)
+
     @unittest.skipIf(np is None, "需要 numpy / Pillow")
     def test_encoder_missing_falls_back_to_first_frame_png(self):
         batch = np.zeros((3, 4, 5, 3), dtype=np.float32)
@@ -461,15 +543,23 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
         self.assertNotIn("atc-error", self.source)
 
     def test_ux_followups_contract(self):
-        # fps 原生参数行隐藏，改由工具栏紧凑控件编辑并写回 widget 值。
+        # fps / preview_start 原生参数行隐藏，改由工具栏紧凑控件编辑并写回 widget 值。
         for token in (
-            "findFpsWidget",
+            "findNativeWidget",
             "options.hidden = true",
             "widget.hidden = true",
-            "hideNativeFpsWidget",
+            "hideNativeWidget",
+            'hideNativeWidget("fps")',
+            'hideNativeWidget("preview_start")',
+            "hideNativeParamWidgets",
             "atc-fps-input",
             "applyFpsValue",
             "syncFpsControl",
+            "atc-start",
+            "readStartValue",
+            "applyStartValue",
+            "syncStartControl",
+            "state.startControl.hidden",
         ):
             self.assertIn(token, self.source)
         # 循环播放默认开启；点击预览区（非拖动）切换播放 / 暂停。
@@ -481,10 +571,198 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
             "stageClickCandidate",
         ):
             self.assertIn(token, self.source)
-        # 播放条标签固定宽度避免跳动；视频角标不再显示帧率。
-        self.assertIn("min-width: 15ch", self.source)
+        # 播放条帧号固定最小宽度避免跳动；视频角标不再显示帧率。
         self.assertIn("min-width: 7.5ch", self.source)
+        self.assertIn("font-size: 12px", self.source)
         self.assertNotIn("sideData.fps} fps", self.source)
+
+    def test_p0_playback_ui_upgrade_contract(self):
+        # 单张预览隐藏 fps 控件。
+        self.assertIn("state.fpsControl.hidden = !showBar", self.source)
+        # 视频角标显示帧数（截断显示 K（共 N））。
+        for token in ("framesMeta", "framesMetaTruncated", "strings.framesMeta"):
+            self.assertIn(token, self.source)
+        # 时间轴按帧吸附 + 悬停目标帧；不再显示时间码与刻度线。
+        for token in (
+            'timeline.step = "1"',
+            "seekToFrame",
+            "updateHoverTip",
+            "atc-pb-tip",
+            "frameHover",
+        ):
+            self.assertIn(token, self.source)
+        for token in (
+            "atc-pb-time",
+            "formatTime",
+            "atc-pb-ticks",
+            "atc-pb-tick",
+            "renderTimelineTicks",
+            "timelineTickStep",
+            "TIMELINE_MAX_TICKS",
+            "container-type: inline-size",
+            "@container atc-playback",
+        ):
+            self.assertNotIn(token, self.source)
+        # 帧号可点击输入跳转，回车确认、Esc 取消，宽度固定不跳动。
+        for token in (
+            "beginFrameEdit",
+            "finishFrameEdit",
+            "atc-pb-frame-btn",
+            "atc-pb-frame-input",
+            "frameJumpTitle",
+            "frameInput.title",
+        ):
+            self.assertIn(token, self.source)
+        # 键盘快捷键：空格播放/暂停，方向键逐帧，Shift 10 帧，Home/End 首末帧；
+        # 滑动对比模式方向键仍归分割线。
+        for token in (
+            "handlePlaybackKey",
+            "Shift+←/→",
+            "Spacebar",
+            "currentPlaybackFrame() - (event.shiftKey ? 10 : 1)",
+            "playbackFrameCount",
+            "targetFrame = barFrameCount(sides) - 1",
+            "stepFrame",
+            'playbackBar.addEventListener("keydown"',
+        ):
+            self.assertIn(token, self.source)
+        # 速度档扩展为 0.25× / 0.5× / 1× / 2× / 4×。
+        self.assertIn("PLAYBACK_SPEEDS = [0.25, 0.5, 1, 2, 4]", self.source)
+        self.assertIn("0.25× / 0.5× / 1× / 2× / 4×", self.source)
+        # 提示条单行摘要，多条折叠并可点击 / 键盘展开。
+        for token in (
+            "noticeMore",
+            "noticeExpanded",
+            "renderNoticeText",
+            "is-expandable",
+            "is-expanded",
+            "toggleNotice",
+            "aria-expanded",
+        ):
+            self.assertIn(token, self.source)
+
+    def test_playback_frames_seek_mid_frame(self):
+        # Chromium 对精确帧边界的 seek 可能停在上一帧：逐帧 / 跳转 / 拖动统一使用帧中点。
+        for token in (
+            "frameSeekTime = (frameIndex, fps) => (",
+            "+ 0.5) / fps",
+            "const time = frameSeekTime(frame, fps);",
+            "frameSeekTime(target, sideFps(side))",
+            "frameSeekTime(targetFrame, fps)",
+            "frameSeekTime(frameCount - 1, fps)",
+        ):
+            self.assertIn(token, self.source)
+        # 不再残留精确帧边界定位。
+        self.assertNotIn("const time = target / fps;", self.source)
+        self.assertNotIn("const time = frame / fps;", self.source)
+
+    def test_link_toggle_and_side_pagers_contract(self):
+        # 联动按钮恢复为纯图标，视频与 PNG 序列均按“单侧帧数 > 1”显示。
+        self.assertNotIn("linkLabel", self.source)
+        self.assertNotIn("linkOn", self.source)
+        for token in (
+            "sidePreviewFrameCount",
+            "sideData.kind === \"video\") return Math.max(0, Number(sideData.frame_count)",
+            "sideLocalFrame",
+            "sidePagerInfo",
+            "updatePagers",
+            "stepSide",
+            "state.linkButton.hidden = !canLink",
+            "state.linkButton.setAttribute(\"aria-pressed\"",
+            "strings.linkTitleOn",
+            "strings.linkTitleOff",
+        ):
+            self.assertIn(token, self.source)
+        # 视频角标翻页按全局帧号显示，且独立模式不做强制同步、只定位单侧视频。
+        for token in (
+            "current: start + local + 1",
+            "if (!state.linked && canLinkFrames()) return;",
+            "if (state.playback.playing) pauseAll({ quiet: true });",
+            "seekSideFrame(side, sideLocalFrame(side) + delta);",
+            "updatePagers();",
+        ):
+            self.assertIn(token, self.source)
+        # preview_start 控件仅在预览窗口被截断或起点非 1 时出现。
+        self.assertIn("previewWindowTrimmed", self.source)
+        self.assertIn("state.startControl.hidden = !(previewWindowTrimmed || readStartValue() !== 1)", self.source)
+
+    def test_independent_playback_scope_contract(self):
+        # 方案 A：独立态播放条（逐帧 / 时间轴 / 帧号 / 快捷键）只作用于主时钟侧（A 优先），
+        # 角标翻页器各自操作本侧，联动时两侧同步切换。
+        for token in (
+            "const independentPlayback = () => !state.linked && canLinkFrames();",
+            "const sideFrameCount = (side) => {",
+            "const barMaster = (sides = videoSides()) => playbackMaster(sides);",
+            "const barFrameCount = (sides = videoSides()) => {",
+            "if (independentPlayback()) return sideFrameCount(barMaster(sides));",
+            "const seekBarFrame = (frameIndex) => {",
+            "const seekSideFrame = (side, frameIndex) => {",
+            "const time = frameSeekTime(target, sideFps(side));",
+            "seekSideTime(side, time);",
+            "seekSideFrame(side, sideLocalFrame(side) + delta);",
+        ):
+            self.assertIn(token, self.source)
+        # 播放条全部入口统一走 bar 作用范围，独立态只 seek 主时钟侧；联动态仍 seekAll。
+        for token in (
+            "if (independentPlayback()) {\n      seekSideTime(master, time);\n    } else {\n      seekAll(time);\n    }",
+            "const video = state.videos[playbackMaster(sides)];",
+            "const duration = independentPlayback() ? sideDuration(master) : playbackDuration();",
+            "const count = independentPlayback() ? sideFrameCount(primary) : playbackFrameCount(active);",
+            "if (!independentPlayback()) {",
+        ):
+            self.assertIn(token, self.source)
+        # 播放条帧号 / 悬停 / 输入 / 时间轴 / Home-End 全部按 barFrameCount（独立态为主侧帧数）。
+        for token in (
+            "targetFrame = barFrameCount(sides) - 1",
+            "Math.max(0, barFrameCount(sides) - 1)",
+            "const { time } = seekBarFrame(frame);",
+            "const frameCount = barFrameCount(sides);",
+        ):
+            self.assertIn(token, self.source)
+        self.assertNotIn('targetFrame = playbackFrameCount(sides) - 1', self.source)
+        # 独立态播放：已到末帧的一侧从 0 重播，其余保持各自位置继续；masterTime 不切到 B。
+        for token in (
+            "if (independent) {",
+            "if (video.ended || (sideEnd > 0 && sideStart >= sideEnd - 0.001)) seekSideTime(side, 0);",
+        ):
+            self.assertIn(token, self.source)
+        # 独立态文案：联动开关与时间轴提示不再声称“同步两侧”。
+        self.assertIn("linkTitleOff: (side) => (", self.source)
+        self.assertIn("strings.linkTitleOff(videoSides().length ? barMaster() : null)", self.source)
+        self.assertIn("拖动定位当前帧（按帧吸附；联动时同步两侧）", self.source)
+
+
+    def test_p1_preview_range_contract(self):
+        # payload 解析 0 起 start 偏移（旧 payload 缺省为 0），全局总数不小于窗口。
+        for token in (
+            "Number(side.start) || 0",
+            "Math.max(start + frameCount",
+            "Math.max(start + images.length",
+            "start: 0",
+        ):
+            self.assertIn(token, self.source)
+        # 播放帧号 / 悬停 / 输入跳转均按全局序号：start + 本地帧索引 + 1，分母为全局总数。
+        for token in (
+            "playbackFrameMeta",
+            "meta.start + frame + 1",
+            "meta.start + frameCount",
+            "Number(match[1]) - meta.start - 1",
+            "String(meta.start + frame + 1)",
+            "strings.frameHover(meta.start + frame + 1, meta.total)",
+            "strings.frameJumpLabel(globalFrame, meta.total)",
+            "frameJumpRangeTitle",
+            "framesMetaRange",
+            "previewRangeTitle",
+            "truncatedRange",
+            "videoUnavailable(sideData.total, sideData.start || 0)",
+        ):
+            self.assertIn(token, self.source)
+        # 下载文件名使用全局帧号（视频与多帧 PNG 均不回到本地序号）。
+        self.assertIn("startOffset + frameIndex + 1", self.source)
+        self.assertIn("startOffset + index + 1", self.source)
+        # 起点为 0 且未截断时仍保持旧的“当前帧/预览总帧数”与标题格式。
+        self.assertIn("const fullRange = meta.start === 0 && frameCount >= meta.total", self.source)
+        self.assertIn("? strings.frameJumpTitle(meta.total)", self.source)
 
 
 if __name__ == "__main__":
