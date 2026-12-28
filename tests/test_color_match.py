@@ -226,6 +226,33 @@ class TestTileColorMatch(unittest.TestCase):
                 )
         self.assertGreater(overlap, 0)
 
+    def test_overlap_solver_failure_falls_back_to_identity(self):
+        node = cm.AdaptiveTileColorMatch()
+        with mock.patch.object(
+            torch.linalg, "solve", side_effect=RuntimeError("mock singular")
+        ):
+            corrected, info = node.match(self.corrupt, self.tile_info, "overlap", 1.0)
+        self.assertTrue(torch.allclose(corrected, self.corrupt, atol=1e-6))
+        self.assertIn("回退为恒等变换", info)
+
+    def test_overlap_solver_non_finite_result_falls_back_to_identity(self):
+        node = cm.AdaptiveTileColorMatch()
+
+        def nan_solve(mat, vector):
+            return torch.full_like(vector, float("nan"))
+
+        with mock.patch.object(torch.linalg, "solve", side_effect=nan_solve):
+            corrected, info = node.match(self.corrupt, self.tile_info, "overlap", 1.0)
+        self.assertTrue(torch.allclose(corrected, self.corrupt, atol=1e-6))
+        self.assertIn("回退为恒等变换", info)
+
+    def test_overlap_transform_rejects_inconsistent_shapes(self):
+        tiles = [torch.zeros(1, 4, 4, 3), torch.zeros(1, 5, 4, 3)]
+        with self.assertRaisesRegex(ValueError, "块尺寸一致"):
+            cm._overlap_transform(tiles, [(0, 0, 4, 4), (4, 0, 8, 4)])
+        with self.assertRaisesRegex(ValueError, "块数量不足"):
+            cm._overlap_transform([torch.zeros(1, 4, 4, 3)], [(0, 0, 4, 4), (4, 0, 8, 4)])
+
     def test_single_tile_skips_gracefully(self):
         base = _make_base(64, 64)
         tiles, tile_info = _split(base, base_tile=1024, max_tiles=1)

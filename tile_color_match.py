@@ -17,7 +17,11 @@
 拼合后再调整只能改变整体色调，无法消除接缝。
 """
 
+import logging
+
 import torch
+
+logger = logging.getLogger(__name__)
 
 try:  # 作为包模块（ComfyUI 加载）时
     from . import tile_geometry as _geometry
@@ -88,20 +92,33 @@ def _local_rect(coord, overlap_rect, tile_h, tile_w):
 def _overlap_transform(tiles_b, coords):
     """对同一 batch 的全部块求解重叠区自洽的 gain / bias。
 
-    返回 (gain [N, C], bias [N, C], 重叠对数, 参与校正的块数)。
-    没有重叠约束的块保持恒等变换（gain=1, bias=0）。
+    返回 (gain [N, C], bias [N, C], 重叠对数, 参与校正的块数, 是否回退)。
+    没有重叠约束的块保持恒等变换（gain=1, bias=0）；同一批块尺寸必须一致，
+    线性方程组求解失败（奇异 / 非有限结果）时回退为恒等变换并返回
+    ``fallback=True``，由调用方在 info 中提示。
     """
     n = len(coords)
+    if len(tiles_b) < n:
+        raise ValueError(
+            f"颜色匹配的块数量不足：需要 {n} 块，实际 {len(tiles_b)} 块。"
+        )
     channels = tiles_b[0].shape[-1]
     device = tiles_b[0].device
     dtype = tiles_b[0].dtype
     identity_gain = torch.ones((n, channels), device=device, dtype=dtype)
     zero_bias = torch.zeros((n, channels), device=device, dtype=dtype)
-    if n <= 1:
-        return identity_gain, zero_bias, 0, 0
 
     tile_h = int(tiles_b[0].shape[1])
     tile_w = int(tiles_b[0].shape[2])
+    for index, tile in enumerate(tiles_b):
+        if int(tile.shape[1]) != tile_h or int(tile.shape[2]) != tile_w:
+            raise ValueError(
+                "颜色匹配要求同一批的块尺寸一致："
+                f"第 0 块为 {tile_h}x{tile_w}，第 {index} 块为 "
+                f"{int(tile.shape[1])}x{int(tile.shape[2])}。"
+            )
+    if n <= 1:
+        return identity_gain, zero_bias, 0, 0, False
 
     pair_stats = []
     used = set()
@@ -126,7 +143,7 @@ def _overlap_transform(tiles_b, coords):
             used.add(j)
 
     if not pair_stats:
-        return identity_gain, zero_bias, 0, 0
+        return identity_gain, zero_bias, 0, 0, False
 
     used_list = sorted(used)
     tile_mu = []
@@ -192,10 +209,17 @@ def _overlap_transform(tiles_b, coords):
     normal = torch.einsum("cmi,cmj->cij", weighted, mat)
     target = torch.einsum("cmi,cm->ci", weighted, rhs)
     normal = normal + torch.eye(cols, dtype=torch.float64).unsqueeze(0) * 1e-8
-    solution = torch.linalg.solve(normal, target.unsqueeze(-1)).squeeze(-1)  # [C, 2N]
+    try:
+        solution = torch.linalg.solve(normal, target.unsqueeze(-1)).squeeze(-1)  # [C, 2N]
+    except RuntimeError as exc:  # 包含 torch.linalg.LinAlgError
+        logger.warning("AdaptiveTile color match overlap solve failed: %s", exc)
+        return identity_gain, zero_bias, len(pair_stats), 0, True
+    if not bool(torch.isfinite(solution).all()):
+        logger.warning("AdaptiveTile color match overlap solve returned non-finite values")
+        return identity_gain, zero_bias, len(pair_stats), 0, True
     gain = solution[:, :n].T.to(device=device, dtype=dtype)
     bias = solution[:, n:].T.to(device=device, dtype=dtype)
-    return gain, bias, len(pair_stats), len(used)
+    return gain, bias, len(pair_stats), len(used), False
 
 
 def _match_frame(tile, target, strength):
@@ -377,11 +401,17 @@ def _color_match_core(
             any_pairs = False
             for b in range(batch_size):
                 tiles_b = frames[b * positions:(b + 1) * positions]
-                gain, bias, pairs, used = _overlap_transform(tiles_b, out_coords)
+                gain, bias, pairs, used, fallback = _overlap_transform(tiles_b, out_coords)
                 pair_count += pairs
                 if pairs == 0:
                     skipped += positions
                     solutions.append(None)
+                    continue
+                if fallback:
+                    solutions.append(None)
+                    fallback_note = "重叠区线性求解失败，已回退为恒等变换"
+                    if fallback_note not in notes:
+                        notes.append(fallback_note)
                     continue
                 any_pairs = True
                 skipped += positions - used

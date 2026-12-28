@@ -13,6 +13,7 @@ AdaptiveTileSplit → AdaptiveTileMerge 的切块、羽化与拼接，而不是�
 运行：python tests/test_pixel_regression.py
 """
 import os
+import re
 import sys
 import types
 import unittest
@@ -216,6 +217,8 @@ class TestPixelRegression(unittest.TestCase):
         self.assertLess(max_err, 1e-5, f"roundtrip max error {max_err}")
         self.assertIn("合并 128x96", merge_info)
         self.assertIn("输入块 6", merge_info)
+        self.assertNotIn("已缩放", merge_info)
+        self.assertNotIn("块重采样", merge_info)
         self.assertIn("共 6 块", text)
 
     def test_multibatch_roundtrip_keeps_frame_order(self):
@@ -365,6 +368,8 @@ class TestPixelRegression(unittest.TestCase):
         self.assertTrue(torch.isfinite(merged).all())
         self.assertIn("已缩放回", info)
         self.assertIn("模型链改变了块分辨率", info)
+        total = int(changed.shape[0])
+        self.assertIn(f"{total}/{total} 块重采样", info)
 
     def test_merge_rejects_wrong_tile_count(self):
         image = _gradient(128, 96)
@@ -438,6 +443,12 @@ class TestPixelRegression(unittest.TestCase):
         self.assertEqual(tuple(merged.shape), (1, 319, 319, 3))
         self.assertIn("保留放大模型分辨率", info)
         self.assertIn("已按 Region 尺寸缩放", info)
+        self.assertIn("auto 取整对齐", info)
+        count_match = re.search(r"(\d+)/(\d+) 块重采样", info)
+        self.assertIsNotNone(count_match, info)
+        self.assertEqual(int(count_match.group(2)), int(rounded.shape[0]))
+        self.assertGreaterEqual(int(count_match.group(1)), 1)
+        self.assertLess(int(count_match.group(1)), int(count_match.group(2)))
         self.assertTrue(torch.isfinite(merged).all())
 
     # ---------- 输入校验 ----------

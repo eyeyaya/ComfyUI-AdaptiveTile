@@ -90,6 +90,38 @@ class TestMediaPreviewHelpers(unittest.TestCase):
         frame = np.array([[[np.nan, -1.0, 2.0]]], dtype=np.float32)
         self.assertEqual(mp.frame_to_uint8(frame).tolist(), [[[0, 0, 255]]])
 
+    def test_frame_to_uint8_preserves_channel_semantics(self):
+        gray = mp.frame_to_uint8(np.full((2, 3, 1), 0.5, dtype=np.float32))
+        self.assertEqual(gray.shape, (2, 3))
+        self.assertEqual(int(gray[0, 0]), 127)
+        gray_alpha = mp.frame_to_uint8(np.full((2, 3, 2), 0.5, dtype=np.float32))
+        self.assertEqual(gray_alpha.shape, (2, 3, 2))
+        rgba = mp.frame_to_uint8(np.full((2, 3, 4), 0.5, dtype=np.float32))
+        self.assertEqual(rgba.shape, (2, 3, 4))
+        # 超过 4 通道只保留前 4 通道（RGB + Alpha）。
+        extra = mp.frame_to_uint8(np.full((2, 3, 6), 0.5, dtype=np.float32))
+        self.assertEqual(extra.shape, (2, 3, 4))
+
+    def test_to_rgb_composites_alpha_over_black(self):
+        def rgba(r, g, b, a):
+            frame = np.array([[[r, g, b, a]]], dtype=np.float32)
+            return mp._to_rgb(mp.frame_to_uint8(frame))
+
+        # 全透明白 -> 黑；不透明白保持白；半透明红按黑底预乘。
+        self.assertEqual(rgba(1.0, 1.0, 1.0, 0.0)[0, 0].tolist(), [0, 0, 0])
+        self.assertEqual(rgba(1.0, 1.0, 1.0, 1.0)[0, 0].tolist(), [255, 255, 255])
+        half_red = rgba(1.0, 0.0, 0.0, 0.5)[0, 0].tolist()
+        self.assertLessEqual(abs(half_red[0] - 127), 1)
+        self.assertEqual(half_red[1:], [0, 0])
+        # 灰度 + Alpha 同样黑底合成；2 通道不再被当成纯灰度。
+        ga = mp.frame_to_uint8(np.array([[[1.0, 0.0], [0.5, 0.5]]], dtype=np.float32))
+        rgb = mp._to_rgb(ga)
+        self.assertEqual(rgb[0, 0].tolist(), [0, 0, 0])
+        self.assertTrue(all(abs(int(v) - 64) <= 1 for v in rgb[0, 1]))
+        # 3 通道原样输出。
+        rgb3 = mp._to_rgb(np.array([[[1, 2, 3]]], dtype=np.uint8))
+        self.assertEqual(rgb3[0, 0].tolist(), [1, 2, 3])
+
     def test_fit_preview_size(self):
         self.assertEqual(mp.fit_preview_size(1280, 720, max_edge=2048), (1280, 720, False))
         self.assertEqual(mp.fit_preview_size(2048, 1024, max_edge=2048), (2048, 1024, False))
@@ -111,6 +143,31 @@ class TestMediaPreviewHelpers(unittest.TestCase):
             self.assertIsInstance(reason, str)
         # 第二次调用命中缓存
         self.assertEqual(mp.probe_encoder(), (ok, reason))
+
+    def test_canvas_frame_centers_mixed_sizes_within_one_pixel(self):
+        frame = np.ones((5, 7, 3), dtype=np.float32)
+        canvas = mp._canvas_frame(frame, 10, 8)
+        self.assertEqual(canvas.shape, (8, 10, 3))
+        # 7x5 居中进 10x8：左 1 右 2、上 1 下 2，偏差 1px 以内。
+        self.assertTrue((canvas[:, 0] == 0).all())
+        self.assertTrue((canvas[:, 8:] == 0).all())
+        self.assertTrue((canvas[0, :] == 0).all())
+        self.assertTrue((canvas[6:, :] == 0).all())
+        self.assertTrue((canvas[1:6, 1:8] == 255).all())
+        self.assertEqual((canvas > 0).any(axis=(1, 2)).nonzero()[0].tolist()[0], 1)
+        self.assertEqual((canvas > 0).any(axis=(1, 2)).nonzero()[0].tolist()[-1], 5)
+
+    def test_downscaled_mixed_sizes_keep_symmetric_black_bars(self):
+        frame_a = np.ones((8, 16, 3), dtype=np.float32)  # 16x8
+        frame_b = np.ones((16, 8, 3), dtype=np.float32)  # 8x16
+        canvas_a = mp._canvas_frame(frame_a, 16, 16, 8, 8)
+        self.assertTrue((canvas_a[:2] == 0).all())
+        self.assertTrue((canvas_a[2:6] == 255).all())
+        self.assertTrue((canvas_a[6:] == 0).all())
+        canvas_b = mp._canvas_frame(frame_b, 16, 16, 8, 8)
+        self.assertTrue((canvas_b[:, :2] == 0).all())
+        self.assertTrue((canvas_b[:, 2:6] == 255).all())
+        self.assertTrue((canvas_b[:, 6:] == 0).all())
 
 
 @unittest.skipIf(np is None, "需要 numpy / Pillow（ComfyUI 自带依赖）")
@@ -153,6 +210,74 @@ class TestBuildSideMedia(unittest.TestCase):
             self.assertEqual(saved.format, "PNG")
             self.assertEqual(saved.size, (8, 6))
             self.assertEqual(saved.getpixel((0, 0))[0], 127)
+
+    def test_single_frame_rgba_png_keeps_alpha(self):
+        frame = np.zeros((1, 2, 2, 4), dtype=np.float32)
+        frame[0, 0, 0] = [1.0, 1.0, 1.0, 0.0]  # 全透明白
+        frame[0, 1, 1] = [1.0, 0.0, 0.0, 1.0]  # 不透红
+        side = mp.build_side_media([frame], "a", 24, temp_dir=self.temp_dir)
+        self.assertEqual(side["kind"], "image")
+        with Image.open(os.path.join(self.temp_dir, side["filename"])) as saved:
+            self.assertEqual(saved.mode, "RGBA")
+            self.assertEqual(saved.getpixel((0, 0)), (255, 255, 255, 0))
+            self.assertEqual(saved.getpixel((1, 1)), (255, 0, 0, 255))
+
+    def test_single_frame_gray_alpha_png_keeps_alpha(self):
+        frame = np.zeros((1, 2, 2, 2), dtype=np.float32)
+        frame[0, 0, 0] = [1.0, 0.0]
+        frame[0, 1, 1] = [1.0, 1.0]
+        side = mp.build_side_media([frame], "a", 24, temp_dir=self.temp_dir)
+        self.assertEqual(side["kind"], "image")
+        with Image.open(os.path.join(self.temp_dir, side["filename"])) as saved:
+            self.assertEqual(saved.mode, "LA")
+            self.assertEqual(saved.getpixel((0, 0)), (255, 0))
+            self.assertEqual(saved.getpixel((1, 1)), (255, 255))
+
+    def test_rgba_multi_frame_composites_alpha_over_black(self):
+        batch = np.zeros((3, 8, 8, 4), dtype=np.float32)
+        batch[0] = [1.0, 1.0, 1.0, 0.0]  # 全透明白 -> 黑
+        batch[1] = [1.0, 0.0, 0.0, 0.5]  # 半透红 -> 暗红
+        batch[2] = [0.0, 1.0, 0.0, 1.0]  # 不透绿 -> 不变
+        side = mp.build_side_media([batch], "a", 24, temp_dir=self.temp_dir)
+        self.assertEqual(side["kind"], "video")
+        _, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
+        self.assertEqual(len(decoded), 3)
+        _assert_pixel_close(self, decoded[0][4, 4], [0, 0, 0], tolerance=8)
+        _assert_pixel_close(self, decoded[1][4, 4], [127, 0, 0], tolerance=12)
+        _assert_pixel_close(self, decoded[2][4, 4], [0, 255, 0], tolerance=12)
+
+    def test_gray_alpha_multi_frame_composites_alpha_over_black(self):
+        batch = np.zeros((2, 8, 8, 2), dtype=np.float32)
+        batch[0] = [1.0, 0.0]
+        batch[1] = [1.0, 0.5]
+        side = mp.build_side_media([batch], "a", 24, temp_dir=self.temp_dir)
+        self.assertEqual(side["kind"], "video")
+        _, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
+        self.assertEqual(len(decoded), 2)
+        _assert_pixel_close(self, decoded[0][4, 4], [0, 0, 0], tolerance=8)
+        _assert_pixel_close(self, decoded[1][4, 4], [127, 127, 127], tolerance=12)
+
+    def test_fallback_png_keeps_alpha(self):
+        batch = np.zeros((2, 4, 6, 4), dtype=np.float32)
+        batch[0, 0, 0] = [1.0, 1.0, 1.0, 0.0]
+        batch[1] = [0.0, 1.0, 0.0, 1.0]
+        with unittest.mock.patch.object(mp, "probe_encoder", return_value=(False, "missing")):
+            side = mp.build_side_media([batch], "a", 24, temp_dir=self.temp_dir)
+        self.assertEqual(side["kind"], "image")
+        self.assertEqual(side["fallback"]["code"], "encoder_missing")
+        with Image.open(os.path.join(self.temp_dir, side["filename"])) as saved:
+            self.assertEqual(saved.mode, "RGBA")
+            self.assertEqual(saved.getpixel((0, 0))[3], 0)
+
+    def test_multi_frame_holds_rgb_unchanged(self):
+        batch = np.zeros((2, 8, 8, 3), dtype=np.float32)
+        batch[..., 0] = 0.2
+        batch[..., 1] = 0.6
+        batch[..., 2] = 1.0
+        side = mp.build_side_media([batch], "a", 24, temp_dir=self.temp_dir)
+        self.assertEqual(side["kind"], "video")
+        _, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
+        _assert_pixel_close(self, decoded[0][4, 4], [51, 153, 255], tolerance=12)
 
     def test_multi_frame_encodes_mp4(self):
         frames = self._frames(3, value=0.5)
@@ -224,6 +349,74 @@ class TestBuildSideMedia(unittest.TestCase):
         info, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
         self.assertEqual((info["width"], info["height"]), (16, 10))
         self.assertEqual(len(decoded), 2)
+
+    def test_odd_canvas_visible_pixels_unchanged_and_padding_is_one_pixel(self):
+        # 15x9：左 7 列红、右 8 列蓝，验证补边不改变可见区域内容与位置。
+        batch = np.zeros((2, 9, 15, 3), dtype=np.float32)
+        batch[:, :, :7, 0] = 1.0
+        batch[:, :, 7:, 2] = 1.0
+        side = mp.build_side_media([batch], "a", 24, temp_dir=self.temp_dir)
+        self.assertEqual(side["kind"], "video")
+        self.assertEqual((side["width"], side["height"]), (15, 9))
+        info, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
+        # 流尺寸只比可见尺寸多 1px（奇数补偶），每轴最多补 1px。
+        self.assertEqual(info["width"] - side["width"], 1)
+        self.assertEqual(info["height"] - side["height"], 1)
+        frame = decoded[0]
+        _assert_pixel_close(self, frame[4, 2], [255, 0, 0], tolerance=12)
+        _assert_pixel_close(self, frame[4, 12], [0, 0, 255], tolerance=12)
+        # 补齐行 / 列是边缘像素复制，不是黑边。
+        _assert_pixel_close(self, frame[4, 15], frame[4, 14], tolerance=12)
+        _assert_pixel_close(self, frame[9, 2], frame[8, 2], tolerance=12)
+        _assert_pixel_close(self, frame[9, 12], frame[8, 12], tolerance=12)
+
+    def test_odd_canvas_aspect_error_is_bounded_at_typical_sizes(self):
+        # 常规尺寸（约 400px 以上）下补 1px 带来的宽高比相对误差 < 0.2%，不可察觉。
+        for width, height in ((1023, 1025), (925, 1209), (401, 1001)):
+            self.assertEqual(mp.fit_preview_size(width, height), (width, height, False))
+            enc_w = width + (width & 1)
+            enc_h = height + (height & 1)
+            visible_ratio = width / height
+            encoded_ratio = enc_w / enc_h
+            self.assertLess(abs(encoded_ratio - visible_ratio) / visible_ratio, 0.002)
+
+    def test_downscaled_subject_keeps_center_and_bar_symmetry(self):
+        batch = np.zeros((2, 16, 32, 3), dtype=np.float32)
+        batch[:, 4:12, 12:20, :] = 1.0  # 8x8 白色主体居中
+        with unittest.mock.patch.object(mp, "MAX_PREVIEW_EDGE", 16):
+            side = mp.build_side_media([batch], "a", 24, temp_dir=self.temp_dir)
+        self.assertEqual((side["width"], side["height"]), (16, 8))
+        self.assertTrue(side["downscaled"])
+        _, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
+        frame = decoded[0]
+        bright = frame.mean(axis=-1) > 150
+        ys, xs = bright.nonzero()
+        self.assertGreater(len(xs), 0)
+        center_x = (int(xs.min()) + int(xs.max())) / 2.0
+        center_y = (int(ys.min()) + int(ys.max())) / 2.0
+        self.assertLessEqual(abs(center_x - 7.5), 1.0)
+        self.assertLessEqual(abs(center_y - 3.5), 1.0)
+        left = int(xs.min())
+        right = (16 - 1) - int(xs.max())
+        top = int(ys.min())
+        bottom = (8 - 1) - int(ys.max())
+        self.assertLessEqual(abs(left - right), 1)
+        self.assertLessEqual(abs(top - bottom), 1)
+
+    def test_oversized_preview_geometry_matches_fit_preview_size(self):
+        frames = self._frames(3, height=24, width=40, value=0.5)
+        with unittest.mock.patch.object(mp, "MAX_PREVIEW_EDGE", 16):
+            side_a = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir)
+            side_b = mp.build_side_media(frames, "b", 24, temp_dir=self.temp_dir)
+            expected = mp.fit_preview_size(40, 24, 16)
+        self.assertEqual((side_a["width"], side_a["height"], side_a["downscaled"]), expected)
+        # A / B 相同源画布得到完全相同的预览几何。
+        for key in ("width", "height", "source_width", "source_height", "downscaled"):
+            self.assertEqual(side_a[key], side_b[key])
+        self.assertEqual((side_a["source_width"], side_a["source_height"]), (40, 24))
+        info, decoded = _decode(os.path.join(self.temp_dir, side_a["filename"]))
+        self.assertEqual((info["width"], info["height"]), expected[:2])
+        _assert_pixel_close(self, decoded[0][4, 8], [127, 127, 127])
 
     def test_encoder_missing_falls_back_to_first_frame_png(self):
         frames = [np.full((1, 4, 6, 3), 0.5, dtype=np.float32),

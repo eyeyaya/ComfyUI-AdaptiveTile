@@ -8,6 +8,8 @@ ndarray），本模块只负责：
 - 1 帧输出 PNG（``kind=image``），2 帧及以上输出 H.264 MP4（``kind=video``）；
 - 编码器缺失或编码失败时降级为首帧 PNG（``kind=image`` + ``fallback``）；
 - 尺寸不同的帧统一到最大画布：黑色背景、整数像素居中补齐，不缩放、不裁切；
+- 带 Alpha 的帧（RGBA 或「灰度 + Alpha」）在视频预览链路按黑底预乘合成，
+  单帧 / 降级 PNG 则保留原始 Alpha（2 通道存为 LA）；
 - 超大画布（长边超过 ``MAX_PREVIEW_EDGE``）仅在**视频预览**链路按长边等比缩小
   编码（透传输出与单帧 / 降级 PNG 仍保持原始分辨率），并记录 ``downscaled``、
   ``source_width`` / ``source_height``；
@@ -73,7 +75,13 @@ def validate_fps(fps):
 
 
 def frame_to_uint8(frame):
-    """把单帧 IMAGE 张量 / 数组转换成 uint8 数组，并清理 NaN / inf。"""
+    """把单帧 IMAGE 张量 / 数组转换成 uint8 数组，并清理 NaN / inf。
+
+    保留通道语义：1 通道 → 灰度 ``[H, W]``；2 通道 → 灰度 + Alpha ``[H, W, 2]``
+    （Pillow 存为 ``LA``）；3 通道 → RGB；4 通道及以上取前 4 通道（RGBA）。
+    视频编码路径经 ``_to_rgb`` 把 Alpha 合成到黑底；PNG 路径（单帧 / 降级）
+    直接保存该数组，保留原始 Alpha。
+    """
     if hasattr(frame, "detach"):
         frame = frame.detach().cpu().float().numpy()
     array = np.asarray(frame)
@@ -94,7 +102,7 @@ def frame_to_uint8(frame):
     if channels == 1:
         return array[..., 0]
     if channels == 2:
-        return array[..., 0]
+        return array[..., :2]
     if channels >= 4:
         return array[..., :4]
     return array[..., :3]
@@ -205,17 +213,29 @@ def _reset_encoder_cache():
     _ENCODER_STATUS = None
 
 
+def _composite_black(rgb, alpha):
+    """把 uint8 RGB 按 Alpha 预乘合成到黑色背景（四舍五入）。"""
+    alpha_f = alpha.astype(np.float32) / 255.0
+    return np.clip(np.rint(rgb.astype(np.float32) * alpha_f), 0, 255).astype(np.uint8)
+
+
 def _to_rgb(array):
+    """把 uint8 帧转成 RGB 三通道；带 Alpha 的帧按黑底预乘合成。
+
+    2 通道视为「灰度 + Alpha」，4 通道及以上取 RGB + Alpha；全透明像素合成后为
+    黑色，与混合尺寸画布的黑色背景一致。单帧 / 降级 PNG 不经过这里，保留 Alpha。
+    """
     if array.ndim == 2:
         array = array[..., None]
     channels = array.shape[-1]
     if channels == 1:
         return np.repeat(array, 3, axis=-1)
     if channels == 2:
-        return np.repeat(array[..., :1], 3, axis=-1)
+        gray = np.repeat(array[..., :1], 3, axis=-1)
+        return _composite_black(gray, array[..., 1:2])
     if channels == 3:
         return array
-    return array[..., :3]
+    return _composite_black(array[..., :3], array[..., 3:4])
 
 
 def _resize_rgb(array, width, height):

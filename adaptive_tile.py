@@ -645,9 +645,12 @@ def _merge_impl(
     edge_flags = _mask_edge_flags(meta, regions)
     overlap_stats = _geometry.actual_overlap_stats(meta, regions)
     mask_cache = {}
-    resized_any = any(
-        in_h != region["h"] or in_w != region["w"] for region in regions
+    mismatched_regions = sum(
+        1 for region in regions
+        if in_h != region["h"] or in_w != region["w"]
     )
+    resized_any = mismatched_regions > 0
+    scaled_tiles = mismatched_regions * batch_size
 
     index = 0
     with torch.no_grad():
@@ -716,14 +719,21 @@ def _merge_impl(
             f"已按统一倍率 {scale:.4g}x 输出 {out_w}x{out_h}，保留放大模型分辨率"
         )
     if resized_any:
+        scaled_text = f"{scaled_tiles}/{expected} 块"
         if mode == "split":
             extra.append(
                 f"输入块 {in_h}x{in_w} 已缩放回 {tile_h}x{tile_w}"
-                f"（模型链改变了块分辨率，重采样 {resample_method}）"
+                f"（模型链改变了块分辨率，{scaled_text}重采样 {resample_method}）"
+            )
+        elif scale != 1.0:
+            extra.append(
+                f"输入块 {in_h}x{in_w} 已按 Region 尺寸缩放"
+                f"（auto 取整对齐，{scaled_text}重采样 {resample_method}）"
             )
         else:
             extra.append(
-                f"输入块 {in_h}x{in_w} 已按 Region 尺寸缩放（重采样 {resample_method}）"
+                f"输入块 {in_h}x{in_w} 已按 Region 尺寸缩放"
+                f"（{scaled_text}重采样 {resample_method}）"
             )
     if overlap == 0:
         extra.append("overlap=0，无羽化")
