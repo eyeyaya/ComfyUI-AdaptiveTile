@@ -33,7 +33,13 @@ python scripts/comfyui_smoke_test.py --url http://127.0.0.1:8188
 
 ComfyUI 需正在运行并已加载本插件目录。脚本会检查节点注册、接口、列表透传、Compare 预览、VIDEO Compare 预览 / 透传 / 单侧失败隔离与 legacy 兼容等；会向 `ComfyUI/output` 写入 `adaptive_smoke` 前缀 PNG / MP4、向 `ComfyUI/input` 上传 `adaptive_smoke_*` 测试素材（不自动清理）。
 
-### 2.3 CI
+### 2.3 真实浏览器端到端与资源基准（2.7.0 起涉及媒体预览改动时执行）
+
+- 真实浏览器：用无头 Chrome（或手工打开本机 ComfyUI）加载 `examples/07_video_compare.json` 与高分辨率 / 长帧数工作流，验证双路 4K 预览全交互（播放同步、逐帧步进、时间轴、缩放 / 平移 / 重置、下载命名）、单侧损坏隔离、不支持类型（`VideoFromList`）提示文案、长视频（300 帧）与重复运行后的内存观察；
+- 资源基准：在独立子进程中记录解码 / 编码耗时、RSS 与子进程峰值工作集、`tracemalloc`、临时文件大小与清理，验收数据与报告放入工作区 `docs/reports/` 与 `artifacts/`（不进入仓库）；
+- 单帧资源预检常量（`MAX_FRAME_PIXELS` / `MAX_FRAME_WORKING_SET_BYTES`）的阈值调整必须附 4K 与 8K 实测数据，并在 README / `docs/USAGE.md` 中说明其为解码前预检门槛而非 RSS 上限。
+
+### 2.4 CI
 
 - `unittest` 作业：全量单测 + 前端语法检查。
 - `ui-smoke` 作业：无头 Chrome 界面冒烟（`scripts/ui_smoke/`，中英文各一遍）。

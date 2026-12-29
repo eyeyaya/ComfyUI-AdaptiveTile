@@ -2,6 +2,7 @@
 
 运行：python tests/test_media_preview.py
 """
+import gc
 import importlib.util
 import os
 import shutil
@@ -9,6 +10,8 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+import weakref
+from fractions import Fraction
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -30,6 +33,11 @@ try:
     import av as _av
 except Exception:  # pragma: no cover
     _av = None
+
+try:
+    import video_preview as vp
+except Exception:  # pragma: no cover
+    vp = None
 
 
 def _decode(path):
@@ -743,6 +751,950 @@ class TestEncodeSequence(unittest.TestCase):
 
         written = mp.encode_sequence(iter(frames), output, 12, 4, 4, progress=broken)
         self.assertEqual(written, 3)
+
+
+class _RecordingStream:
+    """PyAV 编码流代理：记录逐帧/无参 flush 调用次数，可注入逐帧失败。"""
+
+    def __init__(self, real, on_encode=None):
+        object.__setattr__(self, "_real", real)
+        object.__setattr__(self, "_on_encode", on_encode)
+        object.__setattr__(self, "stats", {"frame_calls": 0, "flush_calls": 0})
+
+    def encode(self, *args, **kwargs):
+        is_frame = bool(args or kwargs)
+        key = "frame_calls" if is_frame else "flush_calls"
+        self.stats[key] += 1
+        if self._on_encode is not None:
+            self._on_encode(self.stats, is_frame)
+        return self._real.encode(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._real, name, value)
+
+
+class _RecordingContainer:
+    """PyAV 容器代理：记录 add_stream / mux / close 调用次数，可在真实关闭后注入异常。"""
+
+    def __init__(self, real, *, on_close=None, on_mux=None, stream_wrapper=None):
+        object.__setattr__(self, "_real", real)
+        object.__setattr__(self, "_on_close", on_close)
+        object.__setattr__(self, "_on_mux", on_mux)
+        object.__setattr__(self, "_stream_wrapper", stream_wrapper)
+        object.__setattr__(
+            self,
+            "stats",
+            {"add_stream_calls": 0, "mux_calls": 0, "close_calls": 0, "stream": None},
+        )
+
+    def add_stream(self, *args, **kwargs):
+        self.stats["add_stream_calls"] += 1
+        real_stream = self._real.add_stream(*args, **kwargs)
+        if self._stream_wrapper is not None:
+            stream = self._stream_wrapper(real_stream)
+        else:
+            stream = _RecordingStream(real_stream)
+        self.stats["stream"] = stream
+        return stream
+
+    def mux(self, packet):
+        self.stats["mux_calls"] += 1
+        if self._on_mux is not None:
+            self._on_mux(self.stats)
+        return self._real.mux(packet)
+
+    def close(self):
+        self.stats["close_calls"] += 1
+        try:
+            return self._real.close()
+        finally:
+            if self._on_close is not None:
+                self._on_close(self.stats)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _patch_av_open(wrapper):
+    """临时包装 av.open：把真实容器交给 wrapper 返回代理对象。"""
+    real_open = _av.open
+
+    def fake_open(*args, **kwargs):
+        return wrapper(real_open(*args, **kwargs))
+
+    return unittest.mock.patch.object(_av, "open", new=fake_open)
+
+
+def _rgb_plane(height, width, r, g, b):
+    """生成单色 RGB uint8 帧（逐通道写入，避免 np.full 对元组填充值的标量转换）。"""
+    frame = np.empty((height, width, 3), dtype=np.uint8)
+    frame[..., 0] = r
+    frame[..., 1] = g
+    frame[..., 2] = b
+    return frame
+
+
+def _decode_error(message):
+    """构造帧源解码异常：优先使用真实 VideoPreviewError，独立加载时退回替身。"""
+    if vp is not None:
+        return vp.VideoPreviewError("decode_failed", message)
+    class _DecodeError(Exception):
+        code = "decode_failed"
+    return _DecodeError(message)
+
+
+@unittest.skipIf(np is None or _av is None, "需要 numpy / PyAV（ComfyUI 自带依赖）")
+class TestEncodeRgb24Sequence(unittest.TestCase):
+    """encode_rgb24_sequence：uint8 直通、严格帧尺寸、单编码器与异常分包。"""
+
+    def setUp(self):
+        ok, reason = mp.probe_encoder()
+        if not ok:
+            self.skipTest(f"PyAV / libx264 不可用：{reason}")
+        self.temp_dir = tempfile.mkdtemp(prefix="adaptive_rgb24_test_")
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _frames(self, count, height=4, width=6, value=None):
+        frames = []
+        for index in range(count):
+            level = index * 40 if value is None else value
+            frames.append(np.full((height, width, 3), level, dtype=np.uint8))
+        return frames
+
+    def test_uint8_passthrough_color_not_rescaled(self):
+        output = os.path.join(self.temp_dir, "color.mp4")
+        frames = [np.full((8, 8, 3), value, dtype=np.uint8) for value in (0, 128, 255)]
+        written = mp.encode_rgb24_sequence(iter(frames), output, 12, 8, 8)
+        self.assertEqual(written, 3)
+        info, decoded = _decode(output)
+        self.assertEqual(len(decoded), 3)
+        self.assertEqual((info["width"], info["height"]), (8, 8))
+        for frame, expected in zip(decoded, (0, 128, 255)):
+            mean = float(frame[2:6, 2:6].astype(np.int32).mean())
+            self.assertLessEqual(abs(mean - expected), 6, f"expected ~{expected}, got {mean}")
+
+    def test_non_uint8_rejected(self):
+        for dtype in (np.float32, np.float64, np.uint16, np.int32):
+            output = os.path.join(self.temp_dir, f"dtype_{np.dtype(dtype).name}.mp4")
+            with self.subTest(dtype=dtype):
+                frame = np.zeros((4, 6, 3), dtype=dtype)
+                with self.assertRaises(mp.EncodeError):
+                    mp.encode_rgb24_sequence(iter([frame]), output, 12, 6, 4)
+                self.assertFalse(os.path.exists(output))
+        # 列表/非数组同样不满足 uint8 ndarray 契约
+        output = os.path.join(self.temp_dir, "dtype_list.mp4")
+        with self.assertRaises(mp.EncodeError):
+            mp.encode_rgb24_sequence(iter([[[0, 0, 0]] * 6] * 4), output, 12, 6, 4)
+        self.assertFalse(os.path.exists(output))
+
+    def test_strict_frame_size_rejected(self):
+        good = np.zeros((4, 6, 3), dtype=np.uint8)
+        bad_frames = {
+            "wider": np.zeros((4, 7, 3), dtype=np.uint8),
+            "narrower": np.zeros((4, 5, 3), dtype=np.uint8),
+            "taller": np.zeros((5, 6, 3), dtype=np.uint8),
+            "shorter": np.zeros((3, 6, 3), dtype=np.uint8),
+            "rgba": np.zeros((4, 6, 4), dtype=np.uint8),
+            "gray": np.zeros((4, 6), dtype=np.uint8),
+            "flat": np.zeros((1, 4, 6, 3), dtype=np.uint8),
+        }
+        for name, bad in bad_frames.items():
+            output = os.path.join(self.temp_dir, f"strict_{name}.mp4")
+            with self.subTest(name=name):
+                with self.assertRaises(mp.EncodeError):
+                    mp.encode_rgb24_sequence(iter([good, bad]), output, 12, 6, 4)
+                self.assertFalse(os.path.exists(output))
+
+    def test_odd_dimensions_edge_padded_to_even(self):
+        output = os.path.join(self.temp_dir, "odd.mp4")
+        frames = [np.full((241, 321, 3), 160, dtype=np.uint8) for _ in range(2)]
+        written = mp.encode_rgb24_sequence(iter(frames), output, 12, 321, 241)
+        self.assertEqual(written, 2)
+        info, decoded = _decode(output)
+        self.assertEqual((info["width"], info["height"]), (322, 242))
+        self.assertEqual(len(decoded), 2)
+        self.assertLessEqual(abs(float(decoded[0][100:140, 100:140, 0].mean()) - 160), 10)
+
+    def test_single_encoder_flush_and_progress(self):
+        output = os.path.join(self.temp_dir, "single.mp4")
+        seen = []
+        captured = {}
+
+        def wrapper(real):
+            container = _RecordingContainer(real)
+            captured["container"] = container
+            return container
+
+        with _patch_av_open(wrapper):
+            written = mp.encode_rgb24_sequence(
+                iter(self._frames(3)),
+                output,
+                12,
+                6,
+                4,
+                progress=lambda done: seen.append(done),
+            )
+        self.assertEqual(written, 3)
+        self.assertEqual(seen, [1, 2, 3])
+        stats = captured["container"].stats
+        self.assertEqual(stats["add_stream_calls"], 1)
+        self.assertEqual(stats["stream"].stats["frame_calls"], 3)
+        self.assertEqual(stats["stream"].stats["flush_calls"], 1)
+        self.assertEqual(stats["close_calls"], 1)
+        self.assertGreaterEqual(stats["mux_calls"], 1)
+
+        # 进度回调异常不影响编码结果。
+        broken_calls = []
+
+        def broken(done):
+            broken_calls.append(done)
+            raise RuntimeError("progress boom")
+
+        output = os.path.join(self.temp_dir, "broken_progress.mp4")
+        with _patch_av_open(lambda real: _RecordingContainer(real)):
+            written = mp.encode_rgb24_sequence(
+                iter(self._frames(2)), output, 12, 6, 4, progress=broken
+            )
+        self.assertEqual(written, 2)
+        self.assertEqual(broken_calls, [1, 2])
+
+    def test_encoder_unavailable_propagates(self):
+        output = os.path.join(self.temp_dir, "missing.mp4")
+        with unittest.mock.patch.object(mp, "probe_encoder", return_value=(False, "missing")):
+            with self.assertRaises(mp.EncoderUnavailable):
+                mp.encode_rgb24_sequence(iter(self._frames(1)), output, 12, 6, 4)
+        self.assertFalse(os.path.exists(output))
+
+    def test_encoder_init_failure_wrapped(self):
+        output = os.path.join(self.temp_dir, "init_fail.mp4")
+        with unittest.mock.patch.object(mp, "probe_encoder", return_value=(True, None)), \
+                unittest.mock.patch.object(_av, "open", side_effect=RuntimeError("open boom")):
+            with self.assertRaises(mp.EncodeError) as ctx:
+                mp.encode_rgb24_sequence(iter(self._frames(1)), output, 12, 6, 4)
+        self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+        self.assertIn("open boom", str(ctx.exception.__cause__))
+        self.assertFalse(os.path.exists(output))
+
+    def test_from_ndarray_failure_wrapped(self):
+        output = os.path.join(self.temp_dir, "ndarray_fail.mp4")
+
+        class _FailingVideoFrame:
+            @staticmethod
+            def from_ndarray(*args, **kwargs):
+                raise RuntimeError("ndarray boom")
+
+        with unittest.mock.patch.object(_av, "VideoFrame", _FailingVideoFrame):
+            with self.assertRaises(mp.EncodeError) as ctx:
+                mp.encode_rgb24_sequence(iter(self._frames(2)), output, 12, 6, 4)
+        self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+        self.assertIn("ndarray boom", str(ctx.exception.__cause__))
+        self.assertFalse(os.path.exists(output))
+
+    def test_stream_encode_failure_wrapped_and_cleaned(self):
+        output = os.path.join(self.temp_dir, "encode_fail.mp4")
+        captured = {}
+
+        def stream_wrapper(real):
+            def on_encode(stats, is_frame):
+                if is_frame and stats["frame_calls"] == 2:
+                    raise RuntimeError("encode boom")
+
+            return _RecordingStream(real, on_encode=on_encode)
+
+        def container_wrapper(real):
+            container = _RecordingContainer(real, stream_wrapper=stream_wrapper)
+            captured["container"] = container
+            return container
+
+        with _patch_av_open(container_wrapper):
+            with self.assertRaises(mp.EncodeError) as ctx:
+                mp.encode_rgb24_sequence(iter(self._frames(3)), output, 12, 6, 4)
+        self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+        self.assertIn("encode boom", str(ctx.exception.__cause__))
+        self.assertFalse(os.path.exists(output))
+        stats = captured["container"].stats
+        self.assertEqual(stats["stream"].stats["frame_calls"], 2)
+        self.assertEqual(stats["stream"].stats["flush_calls"], 0)
+        self.assertGreaterEqual(stats["close_calls"], 1)
+
+    def test_mux_failure_wrapped_and_cleaned(self):
+        output = os.path.join(self.temp_dir, "mux_fail.mp4")
+
+        def container_wrapper(real):
+            def on_mux(stats):
+                raise RuntimeError("mux boom")
+
+            return _RecordingContainer(real, on_mux=on_mux)
+
+        with _patch_av_open(container_wrapper):
+            with self.assertRaises(mp.EncodeError) as ctx:
+                mp.encode_rgb24_sequence(iter(self._frames(4)), output, 12, 6, 4)
+        self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+        self.assertIn("mux boom", str(ctx.exception.__cause__))
+        self.assertFalse(os.path.exists(output))
+
+    def test_frame_source_exception_propagates_unwrapped(self):
+        decode_error = _decode_error("第二帧解码失败")
+        output = os.path.join(self.temp_dir, "source_fail.mp4")
+
+        def gen():
+            yield np.zeros((4, 6, 3), dtype=np.uint8)
+            raise decode_error
+
+        with self.assertRaises(type(decode_error)) as ctx:
+            mp.encode_rgb24_sequence(gen(), output, 12, 6, 4)
+        self.assertIs(ctx.exception, decode_error)
+        self.assertEqual(getattr(ctx.exception, "code", None), "decode_failed")
+        self.assertEqual(str(ctx.exception), "第二帧解码失败")
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertFalse(os.path.exists(output))
+
+        # 第一帧即抛出的任意自定义异常同样原样传播、不包装为 EncodeError。
+        class CustomBoom(Exception):
+            pass
+
+        custom = CustomBoom("first frame boom")
+
+        def gen_first():
+            raise custom
+            yield  # pragma: no cover
+
+        output = os.path.join(self.temp_dir, "source_fail_first.mp4")
+        with self.assertRaises(CustomBoom) as ctx2:
+            mp.encode_rgb24_sequence(gen_first(), output, 12, 6, 4)
+        self.assertIs(ctx2.exception, custom)
+        self.assertIsNone(ctx2.exception.__cause__)
+        self.assertFalse(os.path.exists(output))
+
+    def test_cleanup_exception_does_not_override_source_error(self):
+        decode_error = _decode_error("第二帧失败")
+        output = os.path.join(self.temp_dir, "close_boom.mp4")
+
+        def gen():
+            yield np.zeros((4, 6, 3), dtype=np.uint8)
+            raise decode_error
+
+        def container_wrapper(real):
+            def on_close(stats):
+                raise RuntimeError("close boom")
+
+            return _RecordingContainer(real, on_close=on_close)
+
+        with _patch_av_open(container_wrapper):
+            with self.assertLogs(mp.logger, level="WARNING") as logs:
+                with self.assertRaises(type(decode_error)) as ctx:
+                    mp.encode_rgb24_sequence(gen(), output, 12, 6, 4)
+        self.assertIs(ctx.exception, decode_error)
+        self.assertEqual(str(ctx.exception), "第二帧失败")
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertFalse(os.path.exists(output))
+        self.assertTrue(any("close boom" in line for line in logs.output))
+
+        # 半成品删除也失败时仍不覆盖原始异常。
+        output = os.path.join(self.temp_dir, "remove_boom.mp4")
+        with _patch_av_open(container_wrapper), \
+                unittest.mock.patch.object(mp.os.path, "exists", return_value=True), \
+                unittest.mock.patch.object(mp.os, "remove", side_effect=OSError("remove boom")):
+            with self.assertLogs(mp.logger, level="WARNING") as logs2:
+                with self.assertRaises(type(decode_error)) as ctx2:
+                    mp.encode_rgb24_sequence(gen(), output, 12, 6, 4)
+        self.assertIs(ctx2.exception, decode_error)
+        self.assertEqual(str(ctx2.exception), "第二帧失败")
+        self.assertTrue(any("remove boom" in line for line in logs2.output))
+
+    def test_close_failure_without_prior_error_wrapped(self):
+        output = os.path.join(self.temp_dir, "close_fail.mp4")
+
+        def container_wrapper(real):
+            def on_close(stats):
+                raise RuntimeError("close boom")
+
+            return _RecordingContainer(real, on_close=on_close)
+
+        with _patch_av_open(container_wrapper):
+            with self.assertLogs(mp.logger, level="WARNING"):
+                with self.assertRaises(mp.EncodeError) as ctx:
+                    mp.encode_rgb24_sequence(iter(self._frames(2)), output, 12, 6, 4)
+        self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+        self.assertIn("close boom", str(ctx.exception.__cause__))
+        self.assertFalse(os.path.exists(output))
+
+
+@unittest.skipIf(np is None or _av is None, "需要 numpy / PyAV（ComfyUI 自带依赖）")
+class TestBuildWindowMediaStream(unittest.TestCase):
+    """build_window_media_stream：payload v2、异常分包与首帧缓存降级。"""
+
+    def setUp(self):
+        ok, reason = mp.probe_encoder()
+        if not ok:
+            self.skipTest(f"PyAV / libx264 不可用：{reason}")
+        self.temp_dir = tempfile.mkdtemp(prefix="adaptive_stream_test_")
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _frames(self, count, height=4, width=6):
+        return [
+            np.full((height, width, 3), index * 60, dtype=np.uint8)
+            for index in range(count)
+        ]
+
+    def test_single_frame_png_does_not_start_encoder(self):
+        frame = _rgb_plane(4, 6, 10, 120, 240)
+        with unittest.mock.patch.object(
+            mp, "encode_rgb24_sequence", side_effect=AssertionError("encoder must not start")
+        ):
+            payload = mp.build_window_media_stream(
+                iter([frame]),
+                "a",
+                Fraction(24000, 1001),
+                total=5,
+                total_frames_exact=False,
+                start=0,
+                width=6,
+                height=4,
+                expected_frame_count=1,
+                temp_dir=self.temp_dir,
+            )
+        self.assertEqual(payload["kind"], "image")
+        self.assertNotIn("fallback", payload)
+        self.assertEqual(payload["frame_count"], 1)
+        self.assertEqual((payload["start"], payload["total"]), (0, 5))
+        self.assertEqual(payload["fps"], 24000 / 1001)
+        self.assertEqual(payload["source_fps"], {"numerator": 24000, "denominator": 1001})
+        self.assertTrue(payload["truncated"])  # 0 + 1 < 5
+        self.assertFalse(payload["total_frames_exact"])
+        self.assertEqual(len(payload["images"]), 1)
+        self.assertEqual(payload["images"][0]["index"], 0)
+        png_path = os.path.join(self.temp_dir, payload["filename"])
+        self.assertTrue(os.path.isfile(png_path))
+        with Image.open(png_path) as saved:
+            self.assertEqual(saved.size, (6, 4))
+            self.assertEqual(saved.convert("RGB").getpixel((0, 0)), (10, 120, 240))
+        self.assertEqual([n for n in os.listdir(self.temp_dir) if n.endswith(".mp4")], [])
+
+        # 末帧窗口：truncated False
+        payload = mp.build_window_media_stream(
+            iter([frame]),
+            "b",
+            24,
+            total=1,
+            total_frames_exact=True,
+            start=0,
+            width=6,
+            height=4,
+            expected_frame_count=1,
+            temp_dir=self.temp_dir,
+        )
+        self.assertEqual(payload["kind"], "image")
+        self.assertFalse(payload["truncated"])
+        self.assertTrue(payload["total_frames_exact"])
+
+    def test_multi_frame_video_payload_fields_and_decode(self):
+        frames = [np.full((4, 6, 3), value, dtype=np.uint8) for value in (0, 128, 255)]
+        calls = []
+        payload = mp.build_window_media_stream(
+            iter(frames),
+            "b",
+            Fraction(24000, 1001),
+            total=10,
+            total_frames_exact=False,
+            start=2,
+            width=6,
+            height=4,
+            expected_frame_count=3,
+            temp_dir=self.temp_dir,
+            progress=lambda done, total: calls.append((done, total)),
+        )
+        self.assertEqual(payload["kind"], "video")
+        self.assertEqual(
+            set(payload),
+            {
+                "kind", "filename", "subfolder", "type", "width", "height",
+                "source_width", "source_height", "downscaled", "fps",
+                "source_fps", "frame_count", "duration", "start", "total",
+                "truncated", "mixed_sizes", "total_frames_exact",
+            },
+        )
+        self.assertEqual(payload["side"] if "side" in payload else "b", "b")
+        self.assertEqual((payload["width"], payload["height"]), (6, 4))
+        self.assertEqual((payload["source_width"], payload["source_height"]), (6, 4))
+        self.assertFalse(payload["downscaled"])
+        self.assertFalse(payload["mixed_sizes"])
+        self.assertEqual(payload["fps"], float(Fraction(24000, 1001)))
+        self.assertEqual(payload["source_fps"], {"numerator": 24000, "denominator": 1001})
+        self.assertEqual(payload["frame_count"], 3)
+        self.assertEqual(
+            payload["duration"],
+            round(float(Fraction(3) / Fraction(24000, 1001)), 6),
+        )
+        self.assertEqual((payload["start"], payload["total"]), (2, 10))
+        self.assertTrue(payload["truncated"])
+        self.assertFalse(payload["total_frames_exact"])
+        self.assertEqual(calls, [(1, 3), (2, 3), (3, 3)])
+        self.assertEqual(payload["subfolder"], "")
+        self.assertEqual(payload["type"], "temp")
+        self.assertTrue(payload["filename"].endswith(".mp4"))
+        info, decoded = _decode(os.path.join(self.temp_dir, payload["filename"]))
+        self.assertEqual((info["width"], info["height"]), (6, 4))
+        self.assertEqual(len(decoded), 3)
+        self.assertAlmostEqual(info["fps"], 24000 / 1001, places=2)
+        for frame, expected in zip(decoded, (0, 128, 255)):
+            mean = float(frame[1:3, 1:5].astype(np.int32).mean())
+            self.assertLessEqual(abs(mean - expected), 7, f"expected ~{expected}, got {mean}")
+
+        # 完整窗口（start=0, total=frame_count）→ truncated False
+        payload = mp.build_window_media_stream(
+            iter(frames[:2]),
+            "a",
+            24,
+            total=2,
+            total_frames_exact=True,
+            start=0,
+            width=6,
+            height=4,
+            expected_frame_count=2,
+            temp_dir=self.temp_dir,
+        )
+        self.assertEqual(payload["kind"], "video")
+        self.assertFalse(payload["truncated"])
+        self.assertTrue(payload["total_frames_exact"])
+        self.assertEqual(payload["duration"], round(2 / 24, 6))
+
+    def test_total_nonpositive_returns_empty_and_does_not_consume_frames(self):
+        consumed = []
+
+        def gen():
+            consumed.append(True)
+            yield np.zeros((4, 6, 3), dtype=np.uint8)
+
+        for total in (0, -3):
+            with self.subTest(total=total):
+                payload = mp.build_window_media_stream(
+                    gen(),
+                    "a",
+                    24,
+                    total=total,
+                    total_frames_exact=False,
+                    start=0,
+                    width=6,
+                    height=4,
+                    expected_frame_count=0,
+                    temp_dir=self.temp_dir,
+                )
+                self.assertEqual(payload, {"kind": "empty"})
+        self.assertEqual(consumed, [])
+        self.assertEqual(os.listdir(self.temp_dir), [])
+
+    def test_empty_frames_returns_empty_frames_error(self):
+        payload = mp.build_window_media_stream(
+            iter([]),
+            "a",
+            24,
+            total=5,
+            total_frames_exact=True,
+            start=1,
+            width=6,
+            height=4,
+            expected_frame_count=2,
+            temp_dir=self.temp_dir,
+        )
+        self.assertEqual(payload["kind"], "error")
+        self.assertEqual(payload["code"], "empty_frames")
+        self.assertEqual((payload["start"], payload["total"]), (1, 5))
+        self.assertTrue(payload["total_frames_exact"])
+        self.assertEqual(payload["frame_count"], 0)
+        self.assertTrue(payload["truncated"])
+        self.assertEqual(os.listdir(self.temp_dir), [])
+
+    def test_invalid_params_raise_value_error(self):
+        base = {
+            "total": 5,
+            "total_frames_exact": False,
+            "start": 0,
+            "width": 6,
+            "height": 4,
+            "expected_frame_count": 2,
+            "temp_dir": self.temp_dir,
+        }
+        bad_overrides = [
+            ("fps", 0), ("fps", None), ("fps", "abc"), ("fps", True), ("fps", float("nan")),
+            ("start", -1), ("start", 1.5), ("start", "x"), ("start", None), ("start", True),
+            ("width", 0), ("width", -2), ("width", 2.5), ("width", True),
+            ("height", 0), ("height", -1), ("height", None),
+            ("expected_frame_count", -1), ("expected_frame_count", 1.5),
+            ("expected_frame_count", None),
+            ("total", "x"), ("total", 1.5), ("total", None),
+        ]
+        for key, value in bad_overrides:
+            with self.subTest(key=key, value=value):
+                kwargs = dict(base)
+                if key == "fps":
+                    args = (iter([]), "a", value)
+                else:
+                    args = (iter([]), "a", 24)
+                    kwargs[key] = value
+                with self.assertRaises(ValueError):
+                    mp.build_window_media_stream(*args, **kwargs)
+
+        # 即使 total <= 0，非法参数仍先抛 ValueError。
+        with self.assertRaises(ValueError):
+            mp.build_window_media_stream(
+                iter([]), "a", 0, **{**base, "total": 0}
+            )
+
+    def test_first_frame_contract_violation_raises_not_fallback(self):
+        closed = []
+
+        def gen():
+            try:
+                yield np.zeros((4, 6, 3), dtype=np.float32)  # shape 合法但 dtype 错误
+            finally:
+                closed.append(True)
+
+        with self.assertRaises(mp.EncodeError):
+            mp.build_window_media_stream(
+                gen(), "a", 24, total=3, total_frames_exact=True, start=0,
+                width=6, height=4, expected_frame_count=2, temp_dir=self.temp_dir,
+            )
+        self.assertEqual(closed, [True])
+        self.assertEqual(os.listdir(self.temp_dir), [])
+
+        with self.assertRaises(mp.EncodeError):
+            mp.build_window_media_stream(
+                iter([np.zeros((4, 7, 3), dtype=np.uint8), np.zeros((4, 7, 3), dtype=np.uint8)]),
+                "a", 24, total=3, total_frames_exact=True, start=0,
+                width=6, height=4, expected_frame_count=2, temp_dir=self.temp_dir,
+            )
+        self.assertEqual(os.listdir(self.temp_dir), [])
+
+    def test_source_error_at_first_frame_propagates(self):
+        decode_error = _decode_error("首帧失败")
+
+        def gen():
+            raise decode_error
+            yield  # pragma: no cover
+
+        with self.assertRaises(type(decode_error)) as ctx:
+            mp.build_window_media_stream(
+                gen(), "a", 24, total=3, total_frames_exact=True, start=0,
+                width=6, height=4, expected_frame_count=2, temp_dir=self.temp_dir,
+            )
+        self.assertIs(ctx.exception, decode_error)
+        self.assertEqual(str(ctx.exception), "首帧失败")
+        self.assertEqual(os.listdir(self.temp_dir), [])
+
+    def test_source_error_at_second_frame_propagates_without_png(self):
+        decode_error = _decode_error("第二帧失败")
+        closed = []
+
+        def gen():
+            try:
+                yield np.zeros((4, 6, 3), dtype=np.uint8)
+                raise decode_error
+            finally:
+                closed.append(True)
+
+        with unittest.mock.patch.object(
+            mp, "encode_rgb24_sequence", side_effect=AssertionError("should not encode")
+        ):
+            with self.assertRaises(type(decode_error)) as ctx:
+                mp.build_window_media_stream(
+                    gen(), "a", 24, total=3, total_frames_exact=True, start=0,
+                    width=6, height=4, expected_frame_count=2, temp_dir=self.temp_dir,
+                )
+        self.assertIs(ctx.exception, decode_error)
+        self.assertEqual(closed, [True])
+        self.assertEqual(os.listdir(self.temp_dir), [])
+
+    def test_source_error_during_encoding_propagates_no_fallback(self):
+        decode_error = _decode_error("第三帧失败")
+        yielded = []
+        closed = []
+
+        def gen():
+            try:
+                for index in range(4):
+                    if index == 2:
+                        raise decode_error
+                    yielded.append(index)
+                    yield np.full((4, 6, 3), index * 60, dtype=np.uint8)
+            finally:
+                closed.append(True)
+
+        with self.assertRaises(type(decode_error)) as ctx:
+            mp.build_window_media_stream(
+                gen(), "a", 24, total=4, total_frames_exact=True, start=0,
+                width=6, height=4, expected_frame_count=4, temp_dir=self.temp_dir,
+            )
+        self.assertIs(ctx.exception, decode_error)
+        self.assertEqual(str(ctx.exception), "第三帧失败")
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertEqual(yielded, [0, 1])
+        self.assertEqual(closed, [True])
+        self.assertEqual(os.listdir(self.temp_dir), [])
+        self.assertFalse(any(name.endswith(".png") for name in os.listdir(self.temp_dir)))
+
+    def test_source_error_with_close_failure_still_propagates(self):
+        decode_error = _decode_error("第三帧失败")
+
+        def gen():
+            yield np.zeros((4, 6, 3), dtype=np.uint8)
+            yield np.zeros((4, 6, 3), dtype=np.uint8)
+            raise decode_error
+
+        def container_wrapper(real):
+            def on_close(stats):
+                raise RuntimeError("close boom")
+
+            return _RecordingContainer(real, on_close=on_close)
+
+        with _patch_av_open(container_wrapper):
+            with self.assertLogs(mp.logger, level="WARNING") as logs:
+                with self.assertRaises(type(decode_error)) as ctx:
+                    mp.build_window_media_stream(
+                        gen(), "a", 24, total=3, total_frames_exact=True, start=0,
+                        width=6, height=4, expected_frame_count=3, temp_dir=self.temp_dir,
+                    )
+        self.assertIs(ctx.exception, decode_error)
+        self.assertEqual(str(ctx.exception), "第三帧失败")
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertEqual(os.listdir(self.temp_dir), [])
+        self.assertTrue(any("close boom" in line for line in logs.output))
+
+    def test_encoder_missing_falls_back_to_first_frame_png(self):
+        frames = [_rgb_plane(4, 6, r, g, b) for r, g, b in ((20, 140, 240), (100, 30, 200), (240, 10, 90))]
+        consumed = []
+        closed = []
+
+        def gen():
+            try:
+                for index, frame in enumerate(frames):
+                    consumed.append(index)
+                    yield frame
+            finally:
+                closed.append(True)
+
+        with unittest.mock.patch.object(mp, "probe_encoder", return_value=(False, "missing")):
+            with self.assertLogs(mp.logger, level="WARNING"):
+                payload = mp.build_window_media_stream(
+                    gen(), "a", Fraction(25, 1), total=6, total_frames_exact=False,
+                    start=4, width=6, height=4, expected_frame_count=2,
+                    temp_dir=self.temp_dir,
+                )
+        self.assertEqual(payload["kind"], "image")
+        self.assertEqual(
+            payload["fallback"],
+            {"code": "encoder_missing", "message": "Video preview unavailable"},
+        )
+        self.assertEqual(payload["frame_count"], 1)
+        self.assertEqual((payload["start"], payload["total"]), (4, 6))
+        self.assertEqual(payload["fps"], 25.0)
+        self.assertEqual(payload["source_fps"], {"numerator": 25, "denominator": 1})
+        self.assertTrue(payload["truncated"])
+        self.assertFalse(payload["total_frames_exact"])
+        self.assertEqual(payload["images"][0]["index"], 0)
+        with Image.open(os.path.join(self.temp_dir, payload["filename"])) as saved:
+            self.assertEqual(saved.size, (6, 4))
+            self.assertEqual(saved.convert("RGB").getpixel((0, 0)), (20, 140, 240))
+        self.assertEqual(consumed, [0, 1])  # 降级不重读源：只取到决策所需的前两帧
+        self.assertEqual(closed, [True])
+        self.assertEqual([n for n in os.listdir(self.temp_dir) if n.endswith(".mp4")], [])
+
+    def test_encode_failure_falls_back_to_png_and_removes_mp4(self):
+        frames = [_rgb_plane(4, 6, r, g, b) for r, g, b in ((30, 130, 250), (100, 30, 200), (240, 10, 90))]
+
+        def stream_wrapper(real):
+            def on_encode(stats, is_frame):
+                if is_frame and stats["frame_calls"] == 2:
+                    raise RuntimeError("encoder boom")
+
+            return _RecordingStream(real, on_encode=on_encode)
+
+        def container_wrapper(real):
+            return _RecordingContainer(real, stream_wrapper=stream_wrapper)
+
+        with _patch_av_open(container_wrapper):
+            with self.assertLogs(mp.logger, level="WARNING"):
+                payload = mp.build_window_media_stream(
+                    iter(frames), "b", 12, total=3, total_frames_exact=True,
+                    start=0, width=6, height=4, expected_frame_count=3,
+                    temp_dir=self.temp_dir,
+                )
+        self.assertEqual(payload["kind"], "image")
+        self.assertEqual(payload["fallback"]["code"], "encode_failed")
+        self.assertEqual(payload["fallback"]["message"], "Video preview unavailable")
+        self.assertEqual(payload["frame_count"], 1)
+        self.assertEqual((payload["start"], payload["total"]), (0, 3))
+        self.assertTrue(payload["truncated"])  # 0 + 1 < 3
+        self.assertTrue(payload["total_frames_exact"])
+        with Image.open(os.path.join(self.temp_dir, payload["filename"])) as saved:
+            self.assertEqual(saved.size, (6, 4))
+            self.assertEqual(saved.convert("RGB").getpixel((0, 0)), (30, 130, 250))
+        self.assertEqual([n for n in os.listdir(self.temp_dir) if n.endswith(".mp4")], [])
+
+    def test_close_failure_without_source_error_falls_back_encode_failed(self):
+        frames = [_rgb_plane(4, 6, r, g, b) for r, g, b in ((15, 75, 135), (100, 30, 200), (240, 10, 90))]
+
+        def container_wrapper(real):
+            def on_close(stats):
+                raise RuntimeError("close boom")
+
+            return _RecordingContainer(real, on_close=on_close)
+
+        with _patch_av_open(container_wrapper):
+            with self.assertLogs(mp.logger, level="WARNING"):
+                payload = mp.build_window_media_stream(
+                    iter(frames), "a", 24, total=3, total_frames_exact=True,
+                    start=0, width=6, height=4, expected_frame_count=3,
+                    temp_dir=self.temp_dir,
+                )
+        self.assertEqual(payload["kind"], "image")
+        self.assertEqual(payload["fallback"]["code"], "encode_failed")
+        self.assertEqual([n for n in os.listdir(self.temp_dir) if n.endswith(".mp4")], [])
+        with Image.open(os.path.join(self.temp_dir, payload["filename"])) as saved:
+            self.assertEqual(saved.convert("RGB").getpixel((0, 0)), (15, 75, 135))
+
+    def test_fallback_png_failure_returns_error_payload(self):
+        frames = [_rgb_plane(4, 6, 10, 20, 30), _rgb_plane(4, 6, 40, 50, 60)]
+        with unittest.mock.patch.object(mp, "probe_encoder", return_value=(False, "missing")), \
+                unittest.mock.patch.object(mp, "_save_png", side_effect=OSError("disk full")):
+            with self.assertLogs(mp.logger, level="WARNING"):
+                payload = mp.build_window_media_stream(
+                    iter(frames), "a", 24, total=2, total_frames_exact=False,
+                    start=1, width=6, height=4, expected_frame_count=1,
+                    temp_dir=self.temp_dir,
+                )
+        self.assertEqual(
+            payload,
+            {
+                "kind": "error",
+                "code": "encoder_missing",
+                "message": "Video preview unavailable",
+                "start": 1,
+                "total": 2,
+                "total_frames_exact": False,
+                "frame_count": 0,
+                "truncated": True,
+            },
+        )
+
+    def test_single_frame_png_failure_returns_preview_failed(self):
+        with unittest.mock.patch.object(mp, "_save_png", side_effect=OSError("disk full")):
+            with self.assertLogs(mp.logger, level="WARNING"):
+                payload = mp.build_window_media_stream(
+                    iter([np.zeros((4, 6, 3), dtype=np.uint8)]), "a", 24,
+                    total=1, total_frames_exact=True, start=0,
+                    width=6, height=4, expected_frame_count=1,
+                    temp_dir=self.temp_dir,
+                )
+        self.assertEqual(payload["kind"], "error")
+        self.assertEqual(payload["code"], "preview_failed")
+        self.assertIn("disk full", payload["message"])
+        self.assertEqual((payload["start"], payload["total"]), (0, 1))
+        self.assertTrue(payload["total_frames_exact"])
+        self.assertEqual(payload["frame_count"], 0)
+        self.assertTrue(payload["truncated"])
+
+    def test_odd_dimensions_padded_only_in_encoder(self):
+        frames = [np.full((241, 321, 3), 160, dtype=np.uint8) for _ in range(2)]
+        payload = mp.build_window_media_stream(
+            iter(frames), "a", 12, total=2, total_frames_exact=True, start=0,
+            width=321, height=241, expected_frame_count=2, temp_dir=self.temp_dir,
+        )
+        self.assertEqual(payload["kind"], "video")
+        self.assertEqual((payload["width"], payload["height"]), (321, 241))
+        self.assertEqual((payload["source_width"], payload["source_height"]), (321, 241))
+        self.assertFalse(payload["downscaled"])
+        info, decoded = _decode(os.path.join(self.temp_dir, payload["filename"]))
+        self.assertEqual((info["width"], info["height"]), (322, 242))
+        self.assertEqual(len(decoded), 2)
+
+    def test_wide_canvas_not_downscaled(self):
+        frames = [
+            np.zeros((4, 2500, 3), dtype=np.uint8),
+            np.full((4, 2500, 3), 200, dtype=np.uint8),
+        ]
+        payload = mp.build_window_media_stream(
+            iter(frames), "a", 24, total=2, total_frames_exact=True, start=0,
+            width=2500, height=4, expected_frame_count=2, temp_dir=self.temp_dir,
+        )
+        self.assertEqual(payload["kind"], "video")
+        self.assertEqual((payload["width"], payload["height"]), (2500, 4))
+        self.assertFalse(payload["downscaled"])
+        info, decoded = _decode(os.path.join(self.temp_dir, payload["filename"]))
+        self.assertEqual((info["width"], info["height"]), (2500, 4))
+        self.assertEqual(len(decoded), 2)
+
+    def test_progress_reports_written_and_expected(self):
+        frames = [np.zeros((4, 6, 3), dtype=np.uint8) for _ in range(3)]
+        calls = []
+        payload = mp.build_window_media_stream(
+            iter(frames), "a", 24, total=3, total_frames_exact=True, start=0,
+            width=6, height=4, expected_frame_count=5, temp_dir=self.temp_dir,
+            progress=lambda done, expected: calls.append((done, expected)),
+        )
+        self.assertEqual(payload["kind"], "video")
+        self.assertEqual(calls, [(1, 5), (2, 5), (3, 5)])
+
+        broken = []
+
+        def raising(done, expected):
+            broken.append(done)
+            raise RuntimeError("progress boom")
+
+        payload = mp.build_window_media_stream(
+            iter(frames), "a", 24, total=3, total_frames_exact=True, start=0,
+            width=6, height=4, expected_frame_count=3, temp_dir=self.temp_dir,
+            progress=raising,
+        )
+        self.assertEqual(payload["kind"], "video")
+        self.assertEqual(payload["frame_count"], 3)
+        self.assertEqual(broken, [1, 2, 3])
+
+    def test_first_frame_cache_released_after_success(self):
+        refs = []
+
+        def gen():
+            for index in range(3):
+                frame = np.full((4, 6, 3), index * 50, dtype=np.uint8)
+                refs.append(weakref.ref(frame))
+                yield frame
+
+        payload = mp.build_window_media_stream(
+            gen(), "a", 24, total=3, total_frames_exact=True, start=0,
+            width=6, height=4, expected_frame_count=3, temp_dir=self.temp_dir,
+        )
+        self.assertEqual(payload["kind"], "video")
+        gc.collect()
+        self.assertEqual(len(refs), 3)
+        self.assertTrue(
+            all(ref() is None for ref in refs),
+            "编码成功后不应保留源帧或首帧降级缓存引用",
+        )
+
+    def test_generator_closed_after_single_frame_png(self):
+        closed = []
+
+        def gen():
+            try:
+                yield np.full((4, 6, 3), 90, dtype=np.uint8)
+            finally:
+                closed.append(True)
+
+        payload = mp.build_window_media_stream(
+            gen(), "a", 24, total=3, total_frames_exact=True, start=2,
+            width=6, height=4, expected_frame_count=1, temp_dir=self.temp_dir,
+        )
+        self.assertEqual(payload["kind"], "image")
+        self.assertEqual((payload["start"], payload["total"]), (2, 3))
+        self.assertTrue(payload["truncated"])
+        self.assertEqual(closed, [True])
 
 
 if __name__ == "__main__":

@@ -2,17 +2,29 @@
 
 从分块放大工作流中提取出来的自适应分块插件。输入一张图，自动推算分块网格、重叠与块尺寸，按原始几何切出真实切片送模型；模型输出后由统一的 `AdaptiveTileMerge`（同时接收 Batch 与 List 输入）按统一几何与 Region 级羽化重建整图。
 
-> Adaptive image tiling for ComfyUI: automatic grid/overlap calculation, pure tile slicing, unified geometry with scalar scaling, sine-feathered region reconstruction, a single Merge node for both batch and low-VRAM list inputs, tile / single-image color matching, an in-node A/B image compare viewer for batch and tile-list inputs with PNG / synchronized MP4 video preview, and a dedicated native VIDEO compare viewer with per-side source-fps preview and original VIDEO pass-through (audio preserved).
+> Adaptive image tiling for ComfyUI: automatic grid/overlap calculation, pure tile slicing, unified geometry with scalar scaling, sine-feathered region reconstruction, a single Merge node for both batch and low-VRAM list inputs, tile / single-image color matching, an in-node A/B image compare viewer for batch and tile-list inputs with PNG / synchronized MP4 video preview, and a dedicated native VIDEO compare viewer with streaming per-side source-fps preview (source resolution, no whole-window budget), diagnostics and original VIDEO pass-through (audio preserved).
 
-> 详细操作说明（Alt+滚轮缩放、左键平移、复位判定、2.4 视频预览与播放器、2.4.2 媒体边界与稳健性修正、2.5 对比查看器界面交互与逐帧定位升级、2.5.1 帧号越界切起点 / 侧别徽标 / 编码进度 / 界面标签 A·B 简化、2.6 原生 VIDEO 对比节点与共享播放器、2.3.1 预览生命周期与界面修正、颜色匹配选型、2.3 ColorMatch 统一入口、2.2 对比节点列表支持与 2.2.1 界面优化、2.1 升级、2.0 迁移与 FAQ）见 **[docs/USAGE.md](docs/USAGE.md)**。
+> 详细操作说明（Alt+滚轮缩放、左键平移、复位判定、2.4 视频预览与播放器、2.4.2 媒体边界与稳健性修正、2.5 对比查看器界面交互与逐帧定位升级、2.5.1 帧号越界切起点 / 侧别徽标 / 编码进度 / 界面标签 A·B 简化、2.6 原生 VIDEO 对比节点与共享播放器、2.7 VIDEO 预览逐帧流式解码与源分辨率保留、2.3.1 预览生命周期与界面修正、颜色匹配选型、2.3 ColorMatch 统一入口、2.2 对比节点列表支持与 2.2.1 界面优化、2.1 升级、2.0 迁移与 FAQ）见 **[docs/USAGE.md](docs/USAGE.md)**。
 
 [![ComfyUI Registry](https://img.shields.io/badge/Registry-eyeya--adaptive--tile-2f6fed)](https://registry.comfy.org/nodes/eyeya-adaptive-tile)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-2.6.0-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
+[![Version](https://img.shields.io/badge/Version-2.7.0-2f6fed)](https://github.com/eyeyaya/ComfyUI-AdaptiveTile/releases)
 
 ## 更新日志
 
-### v2.6.0（当前版本）
+### v2.7.0（当前版本）
+
+`AdaptiveTileVideoCompare` 的 VIDEO 预览链路改为**逐帧流式解码 + uint8 持续编码**，取消整窗帧缓存与 768 MiB 整窗预算，保留源有效分辨率（`video_preview.py`、`media_preview.py`、`video_compare_viewer.py`、`tests/`、`docs/`、`scripts/comfyui_smoke_test.py`；**前端 `web/compare_viewer.js` 无改动**，`AdaptiveTileCompare` 与 `AdaptiveTileVideoCompare` 的节点接口 / payload v2 字段 / 透传语义不变）：
+
+- **逐帧流式 + 源分辨率**：每侧只读元数据后按 `min(剩余帧数, 300, floor(30 × 源帧率))` 逐帧解码，单编码器持续写入 H.264 / `yuv420p` / `+faststart` MP4（1 帧仍为 PNG）；不物化整窗帧缓存、不再缩到长边 2048，`downscaled` 恒 `false`、`width/height` 为源有效尺寸（旋转 + 裁剪后）。4K 121 / 300 帧与 1080p 均可完整预览，不再被 768 MiB 整窗预算截短。
+- **有效视频 Adapter 层**：`VideoFromFile`（`Load Video`）直接读取有界流，支持 trim / crop / 90° 步进旋转与镜像（按容器方向合成后作用于像素）、ProRes 4444 等 Alpha（整数黑底合成）；`VideoFromComponents`（`Create Video` 默认 `codec="none"`）直接按帧切片 `images`（float32 / float64 / uint8、非连续张量、独立 Alpha 或第四通道），不再整段序列化，960×540×121 实测 1.56 s / 峰值增量 77.6 MiB（探测旧路径 3.69 s / 1488 MiB）；`VideoFromList` 及其他未注册 VIDEO 类型返回 `streaming_unavailable`（提示改用默认 `codec="none"` 或落盘后 `Load Video`），不静默回退整段解码。
+- **窗口与单帧资源预检**：窗口不再按整窗预算收紧；解码前按旋转后、裁剪前的单帧像素与估算工作集预检，超限报 `preview_resource_limit` 且不解码。阈值已按 2.4 的 4K / 8K 实测定稿：`MAX_FRAME_PIXELS = 33,177,600`、`MAX_FRAME_WORKING_SET_BYTES = 512 MiB`（4K 含 Alpha 与 7680×4320 通过，超过 8K 的源如 8000×6000 拒绝）；该预检是分辨率门槛而非 RSS 上限（4K 完整编码峰值增量约 1.07–1.09 GiB、8K 约 1.2–1.3 GiB，主要来自 FFmpeg / libx264 内部缓冲）。
+- **帧定位与诊断**：从起点按 0 起索引逐帧读取，达到计划帧数或 EOF 即停（`trimmed_tail_frames` 恒 0，不再使用时间终点裁剪）；新增 `total_frames_exact`（仅 `mov` 家族无 trim 且容器帧数可用、`VideoFromComponents`、流式计数正常 EOF 为 `true`）；`decoded_frame_count` 为实际读取并进入合成的帧数（编码降级时不改为 1）；编码降级（`fallback.code` 为 `encoder_missing` / `encode_failed`）与错误 payload 不写 `shortfall_reason`；`truncated` 保留 2.6.0 兼容语义（基于 metadata `total`，VFR 估算多 1 帧时 `true` 不代表仍有未预览帧）。
+- **错误与降级边界**：`VideoFromFile` 缺少 `get_stream_source()` / `get_active_trim_window()` / `get_active_crop_rect()` 或其返回值非法时返回 `metadata_failed`（`details.reason` 指明 `unsupported_stream_source` / `missing_trim_api` / `missing_crop_api` / `invalid_trim_window` / `invalid_crop_rect`），不再静默按无 trim / crop 处理；帧源解码异常原样传播为该侧 `decode_failed` 错误、不再被 PNG 降级掩盖；清理异常不覆盖原始错误；2.6.0 的 `trim_unavailable` / `trim_failed` / `frame_position_uncertain` 不再产生。
+- **验收数据（16 GB 内存 / 无头 Chrome）**：4K 121 帧解码 2.08 s / +480.4 MiB、完整编码 8.20 s / +1091.9 MiB；4K 300 帧解码 4.69 s / +481.1 MiB、完整编码 19.91 s / +1093.8 MiB（Python 侧 `tracemalloc` 当前分配 23.75 → 23.80 MiB，无按帧数累积）；双路 4K 顺序峰值不累加（+1092.9 MiB）；8K 4 帧解码 +1224.9 MiB、编码 +1313.7 MiB；10-bit 样本正常解码 / 编码无崩溃；真实浏览器双路 4K 121 帧全交互 + 损坏隔离 + `VideoFromList` + 4K 300 帧 + 重跑 3 次堆增长 0.9 MiB，32/32 通过。
+- **测试**：全量 **402 项**（`tests/test_video_compare.py` 75 项，其中 5 项真实 ComfyUI 契约需 `PYTHONPATH` 含 ComfyUI 根目录；`tests/test_media_preview.py` 82 项，新增 33 项流式编码用例）；`node --check` 通过；无头 Chrome 界面冒烟中英文各 **57/57**；真实 ComfyUI 0.50.0 冒烟 12/12 与阶段二专项 15/15；真实浏览器端到端 32/32、`check_comfyui_extra.py` 2/2。
+
+### v2.6.0
 
 新增原生 VIDEO 对比查看节点 `AdaptiveTileVideoCompare`（`video_compare_viewer.py`、`video_preview.py`、`media_preview.py`、`web/compare_viewer.js`、`__init__.py`；`AdaptiveTileCompare` 接口与行为不变）：
 
@@ -257,18 +269,22 @@ Load Image（原图）──────────────→ AdaptiveTile
 - 输出：API 名为 `video_a`、`video_b`，socket 显示为 **`A`** / **`B`**；原样透传两侧的原始 `VIDEO` 对象（不重新封装、不重编码、不复制，音频等轨道完整保留），可继续接 `Save Video`、`Get Video Components` 等下游节点。与图像对比节点一致声明 `INPUT_IS_LIST = True`、`OUTPUT_IS_LIST = (True, True)`：输出端始终是列表容器（单侧输入也以 `[video]` 透传，元素仍是同一 `VIDEO` 对象），未连接侧为 `[None]`（不要接到下游）；节点为 `OUTPUT_NODE`，两个输出都不接线时运行工作流也会刷新预览。
 - 预览解码 / 编码失败、单侧失败隔离与降级都不影响透传输出；预览临时媒体写入 ComfyUI `temp` 目录，不随工作流保存。
 
-**预览生成规则**
+**预览生成规则（2.7.0 起：逐帧流式解码 + uint8 持续编码，保留源有效分辨率）**
 
 | 项目 | 规则 |
 |---|---|
-| 逐侧独立解码 | A / B 各自读取源视频元数据、规划预览窗口，互不影响；1 帧 → PNG，2 帧及以上 → 按该侧源帧率编码 H.264 / `yuv420p` / `+faststart` MP4 |
-| 窗口上限 | `min(剩余帧数, 300, floor(30 × 源帧率))`，再按单侧解码内存预算 `768 MiB ÷ (W × H × 3 × 4)` 收紧：约 1080p **32 帧**、720p **72 帧**、4K **8 帧**（A / B 独立计算）；单帧超预算时该侧报 `preview_resource_limit` |
-| 只解码窗口 | 仅通过 `VIDEO.as_trimmed()` 解码预览窗口，不使用整段 `get_components()` 兜底；不支持时报 `trim_unavailable` |
-| 帧定位 | 起点精确帧边界（不带回上一帧）；终点保留 1/4 帧容差，最多多带 1 帧尾部帧并裁掉（`trimmed_tail_frames`）；无法确认首帧位置时报 `frame_position_uncertain`；实际少帧不补帧，记录 `shortfall_frames` / `shortfall_reason` |
-| 诊断字段 | payload 每侧带 `source_fps: {numerator, denominator}`、兼容浮点 `fps`、`expected_frame_count`、`decoded_frame_count`、`trimmed_tail_frames`、`shortfall_frames`、`shortfall_reason`、`truncated` 等 |
-| Alpha | 带 Alpha 的视频（如 ProRes 4444）逐帧按黑底预乘合成（透明 → 黑，半透明按比例变暗），窗口只剩 1 帧或降级 PNG 同样按黑底合成；VP9 Alpha WebM 不被 ComfyUI `VideoFromFile` 返回 Alpha 时按不透明显示 |
-| 编码降级 | 缺少 PyAV / `libx264` 或编码失败时降级为预览窗口首帧 PNG 并提示，不影响透传 |
-| VFR | 第一版以 CFR 为准确支持目标；VFR 按平均帧率近似定位，不承诺帧级精确定位；联动播放按预览窗口相对时间同步 |
+| 逐侧独立解码 | A / B 各自读取元数据、规划窗口并逐帧解码/编码，互不影响；1 帧 → PNG，2 帧及以上 → 单编码器持续写入 H.264 / `yuv420p` / `+faststart` MP4；不物化整窗帧缓存、不缩放（`downscaled=false`） |
+| 预览来源（Adapter） | `Load Video`（`VideoFromFile`）直接读取有界流；`Create Video` 默认 `codec="none"` 的 `VideoFromComponents` 直接按帧切片（保留 Alpha）；`VideoFromList` 及其他未注册类型返回 `streaming_unavailable`，不静默回退整段解码 |
+| 窗口上限 | 仅 `min(剩余帧数, 300, floor(30 × 源帧率))`，不再按 768 MiB 整窗预算收紧（1080p / 4K 均可完整 300 帧）；解码前按旋转后、裁剪前的**单帧**像素做资源预检，超限报 `preview_resource_limit`（不进行解码；阈值 `MAX_FRAME_PIXELS = 33,177,600` / `MAX_FRAME_WORKING_SET_BYTES = 512 MiB` 已按 2.4 的 4K / 8K 实测定稿：4K（含 Alpha）与 8K 通过，超过 8K 的源（如 8000×6000）直接拒绝；该预检是分辨率门槛而非 RSS 上限，实测峰值见 `docs/USAGE.md`） |
+| 有效尺寸与方向 | 旋转（90° 步进）与镜像按容器方向合成后变换像素，再应用 trim / crop；`width/height` 为旋转 + 裁剪后的有效显示尺寸；奇数尺寸只在编码侧补 1px 偶边，可见尺寸与降级 PNG 不变 |
+| 帧定位 | 不再使用时间终点裁剪：从起点按 0 起索引逐帧读取并在达到计划帧数或 EOF 时停止（`trimmed_tail_frames` 恒 0）；实际少帧不补帧，记录 `shortfall_frames` / `shortfall_reason`（`end_of_stream` 表示窗口覆盖到 metadata 估算末尾仍少帧，含 VFR 多估 1 帧；`decode_shortfall` 表示未到末尾却少帧） |
+| 诊断字段 | payload 每侧带 `source_fps: {numerator, denominator}`、兼容浮点 `fps`、`expected_frame_count`、`decoded_frame_count`（实际读取并进入合成的帧数，编码降级时也不改为 1）、`trimmed_tail_frames`、`shortfall_frames`、`shortfall_reason`（仅正常完成且少帧时写入；编码降级/错误 payload 不写，避免误标 `end_of_stream`）、`total_frames_exact`（已知 metadata 的 payload 含降级 PNG 与 error 均带；仅 metadata 阶段失败无此字段）、`truncated` 等 |
+| `truncated` 兼容语义 | 保留 2.6.0 公式 `start > 0 or start + frame_count < total`（基于 metadata `total`）；当 `total_frames_exact=false` 且 `shortfall_reason="end_of_stream"`（如 VFR 估算 7 帧实际 6 帧）时 `truncated=true` 只表示实际产出少于估算总数，**不代表仍有未预览帧**；判断是否仍有未预览内容须结合 `frame_count` / `expected_frame_count` / `shortfall_*` |
+| `total_frames_exact` | 仅 `mov` 家族容器（含 `mov,mp4,m4a,3gp,3g2,mj2` 别名串）无 trim 且容器帧数可用时为 `true`；MKV/VFR、带 trim、时长估算为 `false`；`VideoFromComponents` 恒 `true` |
+| 接口与错误 | `VideoFromFile` 缺少 `get_stream_source()` / `get_active_trim_window()` / `get_active_crop_rect()` 或其返回值非法时报 `metadata_failed`（`details.reason` 指明缺失项），不再静默按无 trim/crop 处理；容器/元数据读取失败报 `metadata_failed`，损坏或空视频等报 `invalid_video` / `decode_failed` |
+| Alpha | 带 Alpha 的视频（如 ProRes 4444）与 `VideoFromComponents` 的独立 Alpha 逐帧按整数公式 `(rgb × alpha + 127) // 255` 黑底合成（全透明 → 黑，半透明按比例变暗）；单帧 PNG 或降级 PNG 同样按黑底合成；VP9 Alpha WebM 不被 ComfyUI `VideoFromFile` 返回 Alpha 时按不透明显示 |
+| 编码降级 | 仅编码侧问题（缺少 PyAV / `libx264` 或编码失败）才降级为窗口首帧 PNG 并提示（`fallback.code` 为 `encoder_missing` / `encode_failed`）；帧源解码异常原样传播为该侧 `decode_failed` 错误，不再被 PNG 降级掩盖；清理异常不覆盖原始异常 |
+| VFR | VFR 起点按平均帧率近似定位、按帧计数停止（不承诺帧级精确定位）；metadata 估算总帧数可能多 1 帧（`total_frames_exact=false`）；联动播放按预览窗口相对时间同步 |
 
 **界面与时间语义**
 
@@ -570,14 +586,14 @@ python -m unittest discover -s tests -p "test_*.py" -v
 - 发布前一键检查：`python scripts/release_check.py`（`node --check` + 全量单测 + 界面冒烟）。
 - 发布流程与“固定版本”约定见 [docs/RELEASE.md](docs/RELEASE.md)；更早版本日志见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。
 
-当前全量 **325 项**（0 skipped）：
+当前全量 **402 项**（默认 `unittest discover` 跳过 5 项需本机 `comfy_api` 的真实 ComfyUI 契约 / 集成用例；带 `PYTHONPATH` 指向 ComfyUI 根目录运行 `tests/test_video_compare.py` 时 75 项全部执行）：
 
 - `tests/test_adaptive_tile.py`（30 项）：用 stub 模拟 torch / ComfyUI，验证公式、坐标、Params 输出槽位与弃用占位、Split / SplitList 纯切片与 v2 `tile_info`、统一 Merge 的 `INPUT_IS_LIST` 与严格解包、接口校验与参数报错等，无需安装 ComfyUI。
 - `tests/test_tile_geometry.py`（50 项）：纯 Python 验证 `map_coord` half-up、`resolve_uniform_scale` 最小二乘与 2px 容差、画布尺寸、`build_tile_info` / `validate_tile_info` 的结构与覆盖两层校验、`resolve_output_geometry` 的 split / auto / 取整 Region / 邻接标记 / 零尺寸与越界拒绝，以及 `actual_overlap_stats` 网格邻接重叠统计（含零重叠、1px / 2px、映射后无重叠、单块与数量不匹配）。
 - `tests/test_node_utils.py`（11 项）：严格单值解包边界（单元素、空 list 默认 / 报错、多元素报错、`hint` 追加提示、原值透传）与共享校验 `validate_option` / `validate_unit_interval`（含 bool、非数、NaN、inf、越界）。
-- `tests/test_media_preview.py`（49 项）：payload v2 媒体生成——`validate_fps` / `validate_preview_start`、帧计数与生成器、按 `start` 偏移取窗口（跨容器跳过、越界夹到末帧、窗口仅 1 帧按 PNG）、截断（帧数上限 / 时长上限）、单帧 PNG 与多帧 MP4（PyAV `libx264` / `yuv420p` / `+faststart` / `moov` 前置 / 解码读回）、混合尺寸最大画布黑底居中、奇数画布补偶（可见像素不变、补边 ≤1px 且为边缘复制、常规尺寸宽高比误差 < 0.2%）、超大画布（`MAX_PREVIEW_EDGE`）等比缩小且单帧与降级 PNG 不缩小、缩小后主体居中与黑边对称（误差 ≤1px）、A / B 同源画布预览尺寸一致、`encode_sequence` 预览尺寸与失败清理、编码进度回调（逐帧 `1..N`、回调异常不影响编码）、编码器缺失 / 编码失败降级窗口首帧 PNG 与 `fallback` 字段（含起点非 0）；RGBA / 灰度 + Alpha 视频黑底合成、单帧 / 降级 PNG 保留 Alpha（`RGBA` / `LA`）与 3 通道不变；缺少 PyAV 时跳过编码类用例。
+- `tests/test_media_preview.py`（82 项）：payload v2 媒体生成——`validate_fps` / `validate_preview_start`、帧计数与生成器、按 `start` 偏移取窗口（跨容器跳过、越界夹到末帧、窗口仅 1 帧按 PNG）、截断（帧数上限 / 时长上限）、单帧 PNG 与多帧 MP4（PyAV `libx264` / `yuv420p` / `+faststart` / `moov` 前置 / 解码读回）、混合尺寸最大画布黑底居中、奇数画布补偶（可见像素不变、补边 ≤1px 且为边缘复制、常规尺寸宽高比误差 < 0.2%）、超大画布（`MAX_PREVIEW_EDGE`）等比缩小且单帧与降级 PNG 不缩小、缩小后主体居中与黑边对称（误差 ≤1px）、A / B 同源画布预览尺寸一致、`encode_sequence` 预览尺寸与失败清理、编码进度回调（逐帧 `1..N`、回调异常不影响编码）、编码器缺失 / 编码失败降级窗口首帧 PNG 与 `fallback` 字段（含起点非 0）；RGBA / 灰度 + Alpha 视频黑底合成、单帧 / 降级 PNG 保留 Alpha（`RGBA` / `LA`）与 3 通道不变；**2.7.0 流式编码**（新增 33 项）：`encode_rgb24_sequence`（严格 `(height,width,3)` uint8 契约、不缩放 / 奇数 1px 补边、单编码器 flush / close、编码侧失败清理、帧源异常原样传播且清理异常 / 半成品删除失败不覆盖原始错误、`EncodeError`/`EncoderUnavailable` 分包）与 `build_window_media_stream`（参数校验、`total<=0`→empty、空迭代→`empty_frames`、单帧直出 PNG、多帧首帧缓存降级与释放、仅编码侧失败降级 PNG（`encoder_missing` / `encode_failed`）、PNG 也失败→error payload、payload v2 字段与 `total_frames_exact`）；缺少 PyAV 时跳过编码类用例。
 - `tests/test_compare_viewer.py`（40 项）：对比节点接口与列表声明（`INPUT_IS_LIST` / `OUTPUT_IS_LIST`）、`hidden.unique_id`、`fps` 与 `preview_start` 控件及非法参数、预览起点偏移 / 截断 / 越界夹到末帧 / 降级窗口首帧、Batch / List 透传与未连接侧 `[None]` 容器、单帧 PNG / 多帧 MP4（Batch 与 List 等价）、List 展平与混合尺寸、嵌套 list / None 跳过、空列表与非法秩、输入规范化、0 帧批次、编码器缺失与编码失败降级且保留透传、编码进度上报（`_build_progress_reporter` 文本 / 节点 ID / 缺失 server 兜底、`compare` 传入 `unique_id` 上报首帧与末帧）、注册信息；前端契约（payload 不持久化、无圆角 / 错误遮罩、断线清理、运行失败提示、payload v2 媒体层与播放器关键符号、原生 `fps` / `preview_start` 行隐藏与工具栏控件、循环默认开启、点击预览区切换播放、播放条固定宽度、角标不显示帧率、单张隐藏 `fps` 与「起点」控件 / 角标帧数 / 按帧吸附与悬停全局帧号 / 帧号输入跳转 / 速度 0.25×–4× / 键盘快捷键 / 时间码与刻度线已移除 / 提示条折叠、`start` 偏移与全局帧号 / 区间角标 / 预览区间提示 / 全局帧号跳转夹取 / 全局帧号下载命名、帧中点逐帧定位 `frameSeekTime`、纯图标联动开关与视频侧角标翻页器 `sidePreviewFrameCount` / `sidePagerInfo` / `stepSide`、独立态不强同步、独立态播放条作用范围 `independentPlayback` / `barMaster` / `barFrameCount` / `seekBarFrame` / `seekSideFrame`（只动主侧、帧号与时间轴按主侧帧数、独立播放保持偏移）、帧号越界提示与 Enter 切起点并 `queuePrompt` / 失焦不生效、独立态 `A` / `B` 侧别徽标与 `masterSide` 持久化、界面标签简化 `A` / `B` 且下载文件名与 API 名保持不变）、VIDEO 前端共享契约（`COMPARE_NODE_CONFIGS` 配置表与单扩展、`timelineMode="master"` 的主控侧时长 / 帧数 / 时间 / 结束判定、`hasFpsWidget=false` 隐藏 fps、`error` payload 的 `message` / `start` / `total` 与单侧失败文案、`stringOverrides` 的 Load Video 提示）；缺少 numpy / Pillow 时跳过依赖图像库的用例。
-- `tests/test_video_compare.py`（31 项）：`AdaptiveTileVideoCompare` 后端与 VIDEO 预览辅助——输入解包与严格报错（`[None]` / 多元素 / 非 VIDEO）、元数据读取与窗口规划（`preview_start` 偏移 / 越界夹到末帧 / 300 帧与 30 秒上限 / 单侧解码内存预算 1080p 32 · 720p 72 · 4K 8 帧 / 超预算 `preview_resource_limit`）、仅 `as_trimmed()` 窗口解码（窗口缺失 / 调用失败 / 起点精确边界与终点容差 / 尾部 1 帧裁剪 / 多帧 `frame_position_uncertain` / Alpha 黑底预乘 / 少帧不补帧与 `shortfall_reason` 诊断）、payload v2 字段（`source_fps` 有理数与浮点 `fps`、实际编码帧数、`truncated`）、单帧 / 多帧 / 编码降级、单侧失败隔离与透传（`VIDEO` 对象身份与未连接 `[None]`、音频不进入预览但对象完整透传）、节点接口 / 注册 / 无 `fps` 控件与 `unique_id` 进度上报。
+- `tests/test_video_compare.py`（75 项；其中 5 项真实 ComfyUI 契约 / 集成用例需 `PYTHONPATH` 含 ComfyUI 根目录，否则跳过）：`AdaptiveTileVideoCompare` 后端与 2.7.0 流式 VIDEO 预览链路——节点接口 / 注册（无 `fps` 控件、`unique_id` 进度上报、流式描述）、输入解包与严格报错（`[None]` / 多元素 / 非 VIDEO）、VIDEO 透传身份 / 音频保留 / 未连接 `[None]`、`preview_start` 偏移与越界夹到末帧、计划窗口（300 帧 / 30 秒、4K / 1080p 不再受整窗预算收紧、`preview_resource_limit` 单帧资源预检与 details）、有效视频 Adapter（精确类型注册表与 `streaming_unavailable`、`is_exact_frame_count_container` 逗号别名、`VideoFromFile` trim / crop / 旋转与镜像按最终像素比对、VFR 索引换算与固定回归值、非零 PTS `VideoFrame.time`、ProRes 4444 / WebM Alpha、非零时长流式计数回退、接口缺失 / 非法 `metadata_failed`+`details.reason`、`BytesIO` 所有权与 30 次解码句柄稳定、fMP4；`VideoFromComponents` float32 / float64 / uint8 / 非连续 / 独立与第四通道 Alpha / 形状与 dtype 校验 / 零 `get_stream_source` / 帧对象生命周期与 360 帧子进程 RSS 两层验收）、`build_video_side_preview` 新链路（诊断字段与实际产出一致、`total_frames_exact`、VFR `truncated=true` 兼容语义、逐帧流式不物化整窗、编码降级 PNG 保留可见尺寸且 `decoded_frame_count` 不改 1 / 不误写 `shortfall_reason`、error payload 少帧不误写 `shortfall_reason` 且保留 `total_frames_exact` / 日志按原因措辞、帧源异常原样传播不降级 PNG 且无残留、A/B 两侧清理顺序、旧整窗链路 / 旧错误码 / `memory_budget_bytes` 参数已移除）、单帧 / 多帧 / 编码降级 / 单侧失败隔离、真实 `VideoFromFile`（含 trim）/ `VideoFromList` 端到端。
 - `tests/test_color_match.py`（44 项）：参考图对齐、重叠区自洽、强度混合、增益限幅、单块 / 无重叠跳过、多 batch 与参考图广播、统一入口 Batch / List 等价（含 ComfyUI `[batch_tensor]` 形态、`strength=0` 容器保持）、重叠求解异常 / 非有限结果 / 转低精度 dtype 溢出回退恒等变换（Batch 与 List 链路、多 batch 单批失败仅透传失败批、全失败透传且提示只出现一次）、同批块尺寸与数量一致性校验、`resample_method` 校验与透传、与 Merge 共用同一几何入口的跨节点一致性、严格解包与 reference 多元素提示、v1 元数据拒绝、非法参数报错与注册信息。
 - `tests/test_image_color_match.py`（12 项）：单图均值/标准差匹配、直方图分布匹配、参考图缩放、batch 广播与循环取帧、通道保持、强度线性混合、缺少参考图报错及注册信息。
 - `tests/test_pixel_regression.py`（36 项）：Split 纯切片与原图逐像素一致、Split → Merge 像素级往返、多 batch、极端宽高比、overlap=0 与混合模式、Batch / List 逐元素一致、Region 级 Mask（只羽化邻接边 / 1px 重叠安全 / 缓存）、映射后重叠提示（无实际重叠 / 不足 2px）、模型改变块分辨率后的 `resample_method` 缩放、无效权重 / NaN 结果报错与包围盒统计、v2 元数据校验报错、fp32 / fp16 / bf16 行为以及 List 链路不做整批 `cat` 等内存特性。

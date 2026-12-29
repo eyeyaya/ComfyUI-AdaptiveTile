@@ -804,7 +804,8 @@ def main():
         payload = payloads[0]
         side_a, side_b = payload["a"], payload["b"]
         expected_codes = {
-            "metadata_failed", "trim_failed", "trim_unavailable", "decode_failed", "invalid_video",
+            "metadata_failed", "decode_failed", "invalid_video",
+            "preview_resource_limit", "streaming_unavailable",
         }
         if side_a.get("kind") != "error" or side_a.get("code") not in expected_codes:
             raise AssertionError(f"损坏 A 侧应为 error payload：{side_a}")

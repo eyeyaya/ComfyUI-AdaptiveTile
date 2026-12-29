@@ -1,27 +1,31 @@
-"""VIDEO 预览辅助：元数据读取、预览窗口规划、裁剪解码与内存预算。
+"""VIDEO 预览辅助：有效视频 Adapter、窗口规划、逐帧读取、单帧合成与节点预览构建。
 
-本模块与 ComfyUI / torch 解耦：VIDEO 对象按鸭子类型调用（``get_frame_count`` /
-``get_frame_rate`` / ``get_dimensions`` / ``as_trimmed`` / ``get_components``），
-不强制导入 ComfyUI 类型。流程：
+2.7.0 流式链路：
 
-1. 只读元数据，计算预览窗口与时间范围（不触碰整段解码）；
-2. 按 RGB float32 解码张量的理论字节数做单侧内存预算，超出预算时缩短预览窗口；
-3. 通过 ``as_trimmed()`` 只解码窗口内的帧（不提供整段 ``get_components()`` 兜底）；
-4. 起点使用**精确帧边界**（不提前），避免带回上一帧；终点保留 1/4 帧容差防止
-   末帧因取整被漏掉，因此可能多带回 1 帧尾部帧，由解码端裁掉；
-5. 按实际解码帧数裁剪多余尾帧、不补少帧，并保留预期 / 实际解码 / 实际编码帧数
-   与少帧原因等诊断字段；再交给 ``media_preview`` 统一编码与生成 payload v2
-   （带精确有理数 ``source_fps`` 与兼容浮点 ``fps``）。
-
-第一版以 CFR（恒定帧率）为准确支持目标；VFR 视频按平均帧率近似定位，不承诺
-帧级精确。Alpha 预览按黑底预乘逐帧合成（不生成整窗口第二份帧序列）；音频不进入
-预览，但原始 VIDEO 对象完整透传。
+1. ``open_video_adapter(video)`` 按**精确类型**从显式注册表选择 Adapter：
+   ``VideoFromFile → StreamSourceAdapter``、``VideoFromComponents → ComponentsAdapter``；
+   ``VideoFromList`` 与其他未注册类型返回 ``streaming_unavailable``；
+2. ``adapter.metadata()`` 返回有效视频 ``VideoMetadata``（旋转后/裁剪后有效尺寸、
+   trim/crop、帧率、Alpha、总帧数与可信度、容器格式）；
+3. ``plan_preview_window(metadata, preview_start)`` 统一做 1 起始 → 0 起始转换与
+   300 帧 / 30 秒窗口规划，并在解码前做单帧资源预检；
+4. ``adapter.iter_frames(start_index, count)`` 逐帧产出 uint8 ``VideoFrame``
+   （已按 镜像 → 旋转 → 裁剪 处理），不物化整窗张量、不跨帧保留上一帧缓冲；
+5. ``build_video_side_preview`` 逐帧合成 Alpha 后交给
+   ``media_preview.build_window_media_stream`` 持续编码并写回诊断字段。
 """
 
 from __future__ import annotations
 
+import io
 import logging
+import math
+import struct
+import time
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from fractions import Fraction
+from typing import Iterator
 
 import numpy as np
 
@@ -32,25 +36,14 @@ except ImportError:  # 兼容测试中以顶层模块方式加载本文件
 
 logger = logging.getLogger(__name__)
 
-# 单侧「解码后 RGB float32 帧张量」估算预算（理论值 N × W × H × 3 × 4 字节）。
-# 该预算只用于限制解码张量本身，不等价于整个节点执行的峰值内存上限：
-# Alpha 通道、逐帧合成临时数组、NumPy / PyAV 编码缓冲等都会额外占用，因此保留
-# 安全余量。A/B 两侧独立计算（一侧 4K 不会收紧另一侧 1080p）。
-VIDEO_DECODE_MEMORY_BUDGET_BYTES = 768 * 1024 * 1024
-RGB_CHANNELS = 3
-FLOAT32_BYTES = 4
+# 单帧资源预检阈值（2.7.0 阶段 2.4 依据 4K 必过 / 8K 实测数据定稿）。
+# 仅用于解码前按解码尺寸拒绝明显超限的源，不是已验证的 RSS 上限：实测峰值还受 FFmpeg
+# 解码线程缓冲与 libx264 内部缓冲影响（4K 完整编码增量约 1.07 GiB，8K 约 1.2–1.3 GiB）。
+MAX_FRAME_PIXELS = 33_177_600                    # 7680 × 4320（8K UHD）像素上限
+MAX_FRAME_WORKING_SET_BYTES = 512 * 1024 * 1024  # 单帧解码 + 预处理估算工作集上限
 
-# 起点使用精确帧边界（0 容差）：真实 VideoFromFile 以 `frame.pts < start_pts`
-# 过滤帧，start_time = offset / fps 落在目标帧 pts 上（取整后仍包含目标帧），
-# 且前一帧 pts 明显更小，不会把前一帧带进窗口；因此无需提前 1/4 帧，也就不存在
-# 「额外前置帧」无法判定归属的问题。终点保留 1/4 帧容差，避免末帧因浮点取整落到
-# end_pts 之外被漏掉；该容差在 CFR 下最多多带回 1 帧尾部帧，由解码端裁掉。
-# 如果裁剪结果比预期多出超过 1 帧（或窗口已到视频末尾仍多帧），说明裁剪实现未
-# 遵守窗口语义，无法确认首帧位置，返回 frame_position_uncertain 而不是猜测。
-DECODE_START_EPSILON_FRAMES = Fraction(0)
-DECODE_END_EPSILON_FRAMES = Fraction(1, 4)
-MAX_TAIL_EXTRA_FRAMES = 1
-
+# 精确帧数白名单：FFmpeg demuxer 名称（不是文件扩展名）。
+EXACT_FRAME_COUNT_CONTAINERS = frozenset({"mov"})
 
 class VideoPreviewError(Exception):
     """VIDEO 预览失败（输出透传不受影响）。``code`` 供前端 / 测试区分原因。"""
@@ -117,53 +110,6 @@ def unwrap_single_video(raw, name="video"):
     return raw
 
 
-def read_video_metadata(video):
-    """只读轻量元数据：源总帧数、精确源帧率（Fraction）与显示尺寸。"""
-    try:
-        get_count = getattr(video, "get_frame_count", None)
-        if not callable(get_count):
-            raise ValueError("缺少 get_frame_count()")
-        total = int(get_count())
-        if total <= 0:
-            raise ValueError(f"帧数必须为正整数，收到 {total}")
-    except Exception as exc:
-        raise VideoPreviewError(
-            "metadata_failed", f"无法读取视频帧数：{exc}"
-        ) from exc
-
-    try:
-        get_rate = getattr(video, "get_frame_rate", None)
-        if not callable(get_rate):
-            raise ValueError("缺少 get_frame_rate()")
-        fps = media_preview.coerce_positive_fps(get_rate())
-    except Exception as exc:
-        raise VideoPreviewError(
-            "metadata_failed", f"无法读取源视频帧率：{exc}"
-        ) from exc
-
-    try:
-        get_dims = getattr(video, "get_dimensions", None)
-        if not callable(get_dims):
-            raise ValueError("缺少 get_dimensions()")
-        dims = get_dims()
-        if not isinstance(dims, (tuple, list)) or len(dims) != 2:
-            raise ValueError(f"尺寸必须是 (width, height)，收到 {dims!r}")
-        width, height = int(dims[0]), int(dims[1])
-        if width <= 0 or height <= 0:
-            raise ValueError(f"尺寸必须为正数，收到 {width}x{height}")
-    except Exception as exc:
-        raise VideoPreviewError(
-            "metadata_failed", f"无法读取视频尺寸：{exc}"
-        ) from exc
-
-    return {
-        "total_frames": total,
-        "fps": fps,
-        "width": width,
-        "height": height,
-    }
-
-
 def preview_frame_limit(fps):
     """按源帧率沿用现有上限：min(MAX_PREVIEW_FRAMES, floor(MAX_PREVIEW_SECONDS × fps))。"""
     rate = media_preview.coerce_positive_fps(fps)
@@ -171,33 +117,1076 @@ def preview_frame_limit(fps):
     return max(1, min(int(media_preview.MAX_PREVIEW_FRAMES), seconds_cap))
 
 
-def _resource_limit_error(offset, total, width, height, bytes_per_frame, budget):
-    return VideoPreviewError(
-        "preview_resource_limit",
-        f"单帧 RGB float32 解码约 {bytes_per_frame} 字节，已超出单侧预算 "
-        f"{budget} 字节；连一帧都无法在预算内预览，未进行解码。",
-        details={
-            "start": int(offset),
-            "total": int(total),
-            "expected_frame_count": 0,
-            "decoded_frame_count": 0,
-            "frame_count": 0,
-            "trimmed_tail_frames": 0,
-            "duration": 0,
-            "truncated": True,
-            "width": int(width),
-            "height": int(height),
-            "bytes_per_frame": int(bytes_per_frame),
-            "budget_bytes": int(budget),
-        },
+# ===========================================================================
+# 2.7.0 新链路：Adapter 层 / 窗口规划 / 单帧合成（阶段 2.1）
+# ===========================================================================
+
+
+def is_exact_frame_count_container(format_name):
+    """判断 FFmpeg 容器格式名是否属于精确帧数白名单（按逗号拆分 demuxer 别名）。
+
+    ``container.format.name`` 可能为 ``"mov,mp4,m4a,3gp,3g2,mj2"`` 这类逗号分隔别名串；
+    白名单成员是 FFmpeg demuxer 名称，不是用户文件扩展名。白名单不扩大。
+    """
+    if not format_name:
+        return False
+    names = {name.strip().lower() for name in str(format_name).split(",") if name.strip()}
+    return bool(names & EXACT_FRAME_COUNT_CONTAINERS)
+
+
+@dataclass(frozen=True)
+class VideoMetadata:
+    kind: str                                   # "file" | "components"
+    width: int                                  # 有效显示宽（旋转后、裁剪后）
+    height: int                                 # 有效显示高
+    decoded_width: int                          # 解码帧显示宽（旋转后、裁剪前）
+    decoded_height: int                         # 解码帧显示高（旋转后、裁剪前）
+    frame_rate: Fraction                        # 源帧率（精确有理数）
+    total_frames: int                           # 有效视频总帧数（可能为估算值）
+    total_frames_exact: bool                    # True=可确认的精确计数；False=估算/不可确认
+    duration: float                             # 有效视频时长（秒）
+    trim_start: float                           # 有效 trim 起点（相对原始流）
+    trim_duration: float                        # 有效 trim 时长；0 表示到末尾
+    crop_rect: tuple | None                     # (x, y, w, h)，相对已旋转显示坐标系
+    rotation_quadrant: int                      # 0..3
+    mirrored: bool
+    has_alpha: bool
+    container_format: str | None                # 仅 file 来源（原始 format.name）
+    time_base: Fraction | None                  # 仅 file 来源
+
+
+@dataclass(frozen=True)
+class VideoFrame:
+    image_rgb: np.ndarray                       # uint8 [H, W, 3] C 连续，已应用旋转/镜像/裁剪
+    alpha: np.ndarray | None                    # uint8 [H, W] C 连续（未合成）；无 Alpha 为 None
+    width: int                                  # 有效显示宽（= metadata.width）
+    height: int                                 # 有效显示高（= metadata.height）
+    source_index: int                           # 有效视频内 0 起始帧序号
+    pts: int | None                             # 容器原始 pts（未减 trim 起点；Components 为 None）
+    time: float | None                          # 有效视频相对时间（秒）
+
+
+@dataclass(frozen=True)
+class PreviewPlan:
+    start_index: int            # 0 起，有效视频内
+    expected_frame_count: int   # min(total - start_index, preview_frame_limit(fps))
+    total: int                  # metadata.total_frames（可能为估算值）
+    total_frames_exact: bool
+    fps: Fraction               # 源帧率（精确有理数）
+    preview_start: int          # 1 起用户值（已校验）
+    available: int              # total - start_index
+    frame_limit: int            # preview_frame_limit(fps)
+    truncated: bool             # 兼容字段（基于 metadata total，不代表实际存在未预览帧）
+    end_clamped: bool           # start_index + expected_frame_count >= total
+
+
+def _meta_failed(reason, message):
+    return VideoPreviewError("metadata_failed", message, details={"reason": reason})
+
+
+def _invalid_video(message):
+    return VideoPreviewError("invalid_video", message)
+
+
+def validate_frame_geometry(frame, metadata):
+    """固定不变量：帧 RGB / Alpha shape、dtype 与 metadata 有效尺寸严格一致。"""
+    expected_rgb = (int(metadata.height), int(metadata.width), 3)
+    rgb = frame.image_rgb
+    if (
+        not isinstance(rgb, np.ndarray)
+        or rgb.dtype != np.uint8
+        or rgb.shape != expected_rgb
+        or not rgb.flags["C_CONTIGUOUS"]
+    ):
+        actual = f"shape={getattr(rgb, 'shape', None)}, dtype={getattr(rgb, 'dtype', None)}"
+        raise VideoPreviewError(
+            "decode_failed",
+            f"解码帧 RGB 与有效视频元数据不一致：期望 shape={expected_rgb} uint8 C 连续，实际 {actual}。",
+        )
+    if frame.alpha is not None:
+        expected_alpha = (int(metadata.height), int(metadata.width))
+        alpha = frame.alpha
+        if (
+            not isinstance(alpha, np.ndarray)
+            or alpha.dtype != np.uint8
+            or alpha.shape != expected_alpha
+            or not alpha.flags["C_CONTIGUOUS"]
+        ):
+            raise VideoPreviewError(
+                "decode_failed",
+                f"解码帧 Alpha 与有效视频元数据不一致：期望 shape={expected_alpha} uint8 C 连续，"
+                f"实际 shape={getattr(alpha, 'shape', None)}, dtype={getattr(alpha, 'dtype', None)}。",
+            )
+
+
+class VideoFrameAdapter(ABC):
+    """有效视频适配器基类；内置 Adapter 不持有跨调用容器句柄。"""
+
+    @abstractmethod
+    def metadata(self) -> VideoMetadata: ...
+
+    @abstractmethod
+    def iter_frames(self, start_index: int, count: int) -> Iterator[VideoFrame]:
+        """从有效视频第 start_index 帧（0 起）开始最多产出 count 帧。
+
+        允许少于 count（EOF），不补帧、不重复帧。生成器提前关闭或异常时释放资源。
+        """
+
+    def close(self) -> None:
+        return None
+
+    def __enter__(self) -> "VideoFrameAdapter":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+_ADAPTER_UNREGISTERED = object()
+ADAPTER_REGISTRY: dict[type, type[VideoFrameAdapter] | None] = {}
+
+
+def register_video_adapter(video_cls, adapter_cls):
+    """显式注册 VIDEO 精确类型 → Adapter 类（或 None 表示明确不支持）。"""
+    if not isinstance(video_cls, type):
+        raise TypeError(f"video_cls 必须是类型对象，收到 {video_cls!r}")
+    if adapter_cls is not None:
+        if not isinstance(adapter_cls, type) or not issubclass(adapter_cls, VideoFrameAdapter):
+            raise TypeError("adapter_cls 必须是 VideoFrameAdapter 的子类或 None")
+    ADAPTER_REGISTRY[video_cls] = adapter_cls
+
+
+def _register_builtin_adapters():
+    try:
+        from comfy_api.latest import InputImpl
+    except Exception:  # 缺少 ComfyUI 时内置表为空，不影响测试显式注册
+        return
+    builtins = (
+        ("VideoFromFile", StreamSourceAdapter),
+        ("VideoFromComponents", ComponentsAdapter),
+        ("VideoFromList", None),
+    )
+    for name, adapter_cls in builtins:
+        video_cls = getattr(InputImpl, name, None)
+        if isinstance(video_cls, type) and video_cls not in ADAPTER_REGISTRY:
+            ADAPTER_REGISTRY[video_cls] = adapter_cls
+
+
+def open_video_adapter(video):
+    """按精确类型选择并构造 Adapter；不支持类型抛 ``streaming_unavailable``。"""
+    video_cls = type(video)
+    if video_cls not in ADAPTER_REGISTRY:
+        _register_builtin_adapters()
+    adapter_cls = ADAPTER_REGISTRY.get(video_cls, _ADAPTER_UNREGISTERED)
+    type_name = video_cls.__name__
+    if adapter_cls is _ADAPTER_UNREGISTERED:
+        raise VideoPreviewError(
+            "streaming_unavailable",
+            f"VIDEO 类型 {type_name} 未注册流式适配器；2.7.0 仅支持 VideoFromFile 与 "
+            f"VideoFromComponents（VideoFromList 及其他类型暂不支持）。",
+            details={"video_type": type_name},
+        )
+    if adapter_cls is None:
+        raise VideoPreviewError(
+            "streaming_unavailable",
+            f"VIDEO 来源 {type_name} 暂不支持流式预览（例如 CreateVideo 的 codec 非 \"none\" "
+            f"时输出为 VideoFromList）；请改用 CreateVideo 的默认 codec=\"none\"（输出 "
+            f"VideoFromComponents），或先将视频保存为文件后用 LoadVideo 加载。",
+            details={"video_type": type_name},
+        )
+    return adapter_cls(video)
+
+
+def _rotation_quadrant(frame):
+    return int(round(frame.rotation // 90)) % 4 if frame.rotation else 0
+
+
+class _OrientationReader:
+    """独立的显示方向读取（复刻 ComfyUI v0.50.0 ``_FrameOrientationReader``）。"""
+
+    def __init__(self):
+        self._graph = None
+        self._encoder = None
+        self._reformatter = None
+
+    def read(self, frame):
+        import av
+        from av.video.reformatter import VideoReformatter
+
+        if self._graph is None:
+            graph = av.filter.Graph()
+            graph.threads = 1
+            graph.link_nodes(
+                graph.add_buffer(template=frame),
+                graph.add("sidedata", "mode=select:type=DISPLAYMATRIX"),
+                graph.add("buffersink"),
+            )
+            graph.configure()
+            self._graph = graph
+        self._graph.push(frame)
+        try:
+            sample = self._graph.pull()
+        except av.error.BlockingIOError:  # 无显示矩阵
+            return 0, False
+        if self._encoder is None:
+            encoder = av.CodecContext.create("tiff", "w")
+            encoder.width = encoder.height = 1
+            encoder.pix_fmt = "gray"
+            encoder.time_base = frame.time_base
+            encoder.thread_count = 1
+            self._reformatter = VideoReformatter()
+            self._encoder = encoder
+        sample = self._reformatter.reformat(
+            sample, 1, 1, "gray", interpolation="POINT", threads=1
+        )
+        packet, = self._encoder.encode(sample)
+        data = memoryview(packet)
+        directory, = struct.unpack_from("<I", data, 4)
+        count, = struct.unpack_from("<H", data, directory)
+        start = directory + 2
+        for tag, value in struct.iter_unpack("<H6xH2x", data[start:start + 12 * count]):
+            if tag == 274:
+                return _rotation_quadrant(frame), value in (2, 4, 5, 7)
+        return 0, False
+
+
+def composite_on_black(rgb_u8, alpha_u8):
+    """uint8 整数黑底合成：``round(rgb * alpha / 255)``，按行块计算避免整帧 float 中间数组。"""
+    rgb = np.asarray(rgb_u8)
+    alpha = np.asarray(alpha_u8)
+    if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3:
+        raise ValueError(f"rgb_u8 必须是 uint8 [H, W, 3]，收到 shape={rgb.shape} dtype={rgb.dtype}")
+    if alpha.dtype != np.uint8 or alpha.shape != rgb.shape[:2]:
+        raise ValueError(
+            f"alpha_u8 必须是 uint8 [H, W] 且与 RGB 匹配，收到 shape={alpha.shape} dtype={alpha.dtype}"
+        )
+    height, width = rgb.shape[:2]
+    out = np.empty_like(rgb)
+    block_rows = max(1, 2_000_000 // max(1, width))
+    for y0 in range(0, height, block_rows):
+        y1 = min(height, y0 + block_rows)
+        block = rgb[y0:y1].astype(np.uint16)
+        a = alpha[y0:y1, :, None].astype(np.uint16)
+        out[y0:y1] = ((block * a + 127) // 255).astype(np.uint8)
+        del block, a
+    return out
+
+
+def plan_preview_window(metadata, preview_start):
+    """按有效视频元数据规划预览窗口（不解码）；超单帧资源预检上限抛 ``preview_resource_limit``。"""
+    if not isinstance(metadata, VideoMetadata):
+        raise TypeError(f"metadata 必须是 VideoMetadata，收到 {type(metadata).__name__}")
+    total = int(metadata.total_frames)
+    width = int(metadata.width)
+    height = int(metadata.height)
+    decoded_width = int(metadata.decoded_width)
+    decoded_height = int(metadata.decoded_height)
+    if total <= 0 or width <= 0 or height <= 0 or decoded_width <= 0 or decoded_height <= 0:
+        raise _invalid_video(
+            f"无效的视频元数据：总帧数 {total}，可见尺寸 {width}x{height}，解码尺寸 {decoded_width}x{decoded_height}。"
+        )
+    try:
+        rate = media_preview.coerce_positive_fps(metadata.frame_rate)
+    except ValueError as exc:
+        raise _meta_failed("invalid_frame_rate", f"无法读取源视频帧率：{exc}") from exc
+
+    try:
+        start_value = media_preview.validate_preview_start(preview_start)
+    except ValueError as exc:
+        raise VideoPreviewError("invalid_preview_start", str(exc)) from exc
+
+    start_index = min(max(0, start_value - 1), total - 1)
+    frame_limit = preview_frame_limit(rate)
+    available = total - start_index
+    expected = min(available, frame_limit)
+
+    pixels = decoded_width * decoded_height
+    factor = 10 if metadata.has_alpha else 6
+    estimated_frame_bytes = pixels * factor
+    if pixels > MAX_FRAME_PIXELS or estimated_frame_bytes > MAX_FRAME_WORKING_SET_BYTES:
+        raise VideoPreviewError(
+            "preview_resource_limit",
+            f"单帧解码估算工作集约 {estimated_frame_bytes} 字节（{pixels} 像素 × {factor}），"
+            f"超过单帧资源预检上限（像素上限 {MAX_FRAME_PIXELS}，估算工作集上限 "
+            f"{MAX_FRAME_WORKING_SET_BYTES} 字节）；未进行解码。",
+            details={
+                "start": int(start_index),
+                "total": total,
+                "total_frames_exact": bool(metadata.total_frames_exact),
+                "expected_frame_count": 0,
+                "decoded_frame_count": 0,
+                "frame_count": 0,
+                "trimmed_tail_frames": 0,
+                "duration": 0,
+                "truncated": True,
+                "width": width,
+                "height": height,
+                "decoded_width": decoded_width,
+                "decoded_height": decoded_height,
+                "estimated_frame_bytes": int(estimated_frame_bytes),
+                "pixel_limit": int(MAX_FRAME_PIXELS),
+                "byte_limit": int(MAX_FRAME_WORKING_SET_BYTES),
+            },
+        )
+
+    return PreviewPlan(
+        start_index=int(start_index),
+        expected_frame_count=int(expected),
+        total=total,
+        total_frames_exact=bool(metadata.total_frames_exact),
+        fps=rate,
+        preview_start=int(start_value),
+        available=int(available),
+        frame_limit=int(frame_limit),
+        truncated=bool(start_index > 0 or start_index + expected < total),
+        end_clamped=bool(start_index + expected >= total),
     )
 
 
+# ---- 内部：来源打开与流式原始帧迭代 --------------------------------------
+
+
+def _validate_index_and_count(start_index, count):
+    if isinstance(start_index, bool) or not isinstance(start_index, (int, np.integer)) or int(start_index) < 0:
+        raise ValueError(f"start_index 必须是非负整数，收到 {start_index!r}")
+    if isinstance(count, bool) or not isinstance(count, (int, np.integer)) or int(count) < 0:
+        raise ValueError(f"count 必须是非负整数，收到 {count!r}")
+
+
+def _iter_source_raw_frames(source, trim_start, frame_rate, start_index, count=None):
+    """共享解码逻辑：有效 trim 起点定位 + pts 过滤 + 帧计数/EOF 停止（不检查终点）。
+
+    产出 ``(av.VideoFrame, time_base)``；生成器关闭/异常时容器在 ``finally`` 中关闭。
+    """
+    import av
+
+    if isinstance(source, io.BytesIO):
+        source.seek(0)
+    try:
+        container = av.open(source, mode="r")
+    except Exception as exc:
+        raise VideoPreviewError("decode_failed", f"视频解码失败：{exc}") from exc
+    try:
+        try:
+            if len(container.streams.video) == 0:
+                raise ValueError("未找到视频流")
+            stream = container.streams.video[0]
+            stream.thread_type = "AUTO"
+            tb_raw = stream.time_base
+            if tb_raw is None:
+                raise ValueError("视频流缺少 time_base")
+            time_base = Fraction(tb_raw)
+            decode_start_time = trim_start + float(Fraction(int(start_index)) / frame_rate)
+            start_pts = int(decode_start_time / time_base)
+            if start_pts != 0:
+                container.seek(start_pts, stream=stream)
+            produced = 0
+            for packet in container.demux(stream):
+                for frame in packet.decode():
+                    if frame.pts is not None and frame.pts < start_pts:
+                        continue
+                    yield frame, time_base
+                    produced += 1
+                    if count is not None and produced >= count:
+                        return
+        except VideoPreviewError:
+            raise
+        except Exception as exc:
+            raise VideoPreviewError("decode_failed", f"视频解码失败：{exc}") from exc
+    finally:
+        try:
+            container.close()
+        except Exception:
+            logger.warning("AdaptiveTile failed to close video container", exc_info=True)
+
+
+def _open_source_container(av_module, source):
+    if isinstance(source, io.BytesIO):
+        source.seek(0)
+    container = av_module.open(source, mode="r")
+    try:
+        if len(container.streams.video) == 0:
+            raise ValueError("未找到视频流")
+    except Exception:
+        container.close()
+        raise
+    return container, container.streams.video[0]
+
+
+def _resolve_crop_rect(raw, decoded_width, decoded_height):
+    if raw is None:
+        return None
+    x, y, w, h = raw
+    if w <= 0 or h <= 0:
+        raise _invalid_video(f"裁剪矩形尺寸必须为正：{(x, y, w, h)}")
+    if x < 0 or y < 0 or x + w > decoded_width or y + h > decoded_height:
+        cx = max(0, min(int(x), decoded_width - 1))
+        cy = max(0, min(int(y), decoded_height - 1))
+        cx -= cx % 2
+        cy -= cy % 2
+        cw = min(int(w), decoded_width - cx)
+        ch = min(int(h), decoded_height - cy)
+        cw -= cw % 2
+        ch -= ch % 2
+        if cw <= 0 or ch <= 0:
+            raise _invalid_video(
+                f"裁剪矩形越界且夹取后非法：{(x, y, w, h)}，解码尺寸 {decoded_width}x{decoded_height}"
+            )
+        return (int(cx), int(cy), int(cw), int(ch))
+    return (int(x), int(y), int(w), int(h))
+
+
+class StreamSourceAdapter(VideoFrameAdapter):
+    """``VideoFromFile`` 的流式适配器：直接读取流来源，逐帧解码为 uint8。"""
+
+    def __init__(self, video):
+        self._video = video
+        self._metadata = None
+
+    def close(self) -> None:
+        return None
+
+    def _get_source(self):
+        get_source = getattr(self._video, "get_stream_source", None)
+        if not callable(get_source):
+            raise VideoPreviewError(
+                "metadata_failed",
+                "VIDEO 对象缺少 get_stream_source()，无法读取流来源；不回退 save_to()。",
+                details={"reason": "unsupported_stream_source"},
+            )
+        try:
+            source = get_source()
+        except Exception as exc:
+            raise VideoPreviewError(
+                "metadata_failed",
+                f"get_stream_source() 调用失败：{exc}",
+                details={"reason": "unsupported_stream_source"},
+            ) from exc
+        if isinstance(source, io.BytesIO):
+            source.seek(0)
+            return source
+        if isinstance(source, str):
+            return source
+        raise VideoPreviewError(
+            "metadata_failed",
+            f"get_stream_source() 返回类型 {type(source).__name__} 不受支持（仅支持路径 str 与 "
+            f"io.BytesIO）；不回退 save_to()。",
+            details={"reason": "unsupported_stream_source"},
+        )
+
+    def _read_trim_window(self):
+        get_trim = getattr(self._video, "get_active_trim_window", None)
+        if not callable(get_trim):
+            raise _meta_failed(
+                "missing_trim_api",
+                "VIDEO 对象缺少 get_active_trim_window()，无法确认有效裁剪窗口；不按无裁剪处理，"
+                "请使用已验证的 ComfyUI 版本。",
+            )
+        try:
+            raw = get_trim()
+        except Exception as exc:
+            raise _meta_failed(
+                "invalid_trim_window", f"get_active_trim_window() 调用失败：{exc}"
+            ) from exc
+        if not isinstance(raw, (tuple, list)) or len(raw) != 2:
+            raise _meta_failed(
+                "invalid_trim_window",
+                f"get_active_trim_window() 必须返回 (start_time, duration)，收到 {raw!r}",
+            )
+        try:
+            start = float(raw[0])
+            duration = float(raw[1])
+        except (TypeError, ValueError) as exc:
+            raise _meta_failed(
+                "invalid_trim_window", f"get_active_trim_window() 返回值不是数值：{raw!r}"
+            ) from exc
+        if not (math.isfinite(start) and math.isfinite(duration)) or start < 0 or duration < 0:
+            raise _meta_failed(
+                "invalid_trim_window", f"get_active_trim_window() 返回值非法：{raw!r}"
+            )
+        return start, duration
+
+    def _read_crop_rect(self):
+        get_crop = getattr(self._video, "get_active_crop_rect", None)
+        if not callable(get_crop):
+            raise _meta_failed(
+                "missing_crop_api",
+                "VIDEO 对象缺少 get_active_crop_rect()，无法确认有效裁剪区域；不按无裁剪处理，"
+                "请使用已验证的 ComfyUI 版本。",
+            )
+        try:
+            raw = get_crop()
+        except Exception as exc:
+            raise _meta_failed(
+                "invalid_crop_rect", f"get_active_crop_rect() 调用失败：{exc}"
+            ) from exc
+        if raw is None:
+            return None
+        if (
+            not isinstance(raw, (tuple, list))
+            or len(raw) != 4
+            or any(isinstance(v, bool) or not isinstance(v, (int, np.integer)) for v in raw)
+        ):
+            raise _meta_failed(
+                "invalid_crop_rect",
+                f"get_active_crop_rect() 必须返回 None 或 (x, y, w, h) 整数四元组，收到 {raw!r}",
+            )
+        return tuple(int(v) for v in raw)
+
+    def _stream_count_frames(self, source, trim_start, frame_rate, raw_duration):
+        """流式计数回退：返回 ``(count, exact)``。
+
+        - 容器提供时长元数据但缺少可用的 ``stream.frames`` / ``stream.duration`` 时，
+          沿用 2.6.0 / ComfyUI ``get_frame_count`` 的流式计数口径（按解复用项计数，
+          可能含末尾刷新项多 1 帧），已知可能不精确，故 ``exact=False``；
+        - 时长完全无法确定时，按逐帧解码计数（与 ``iter_frames`` 相同的起点定位与
+          pts 过滤），正常读到 EOF 才返回，``exact=True``；
+        - 任一路径遇到解码/读取异常都抛 ``metadata_failed``（``stream_count_failed``），
+          不返回部分计数。
+        """
+        started = time.perf_counter()
+        try:
+            if raw_duration is not None:
+                count = self._count_packets_compat(source, trim_start, frame_rate)
+                exact = False
+                mode = "packets"
+            else:
+                count = 0
+                for _frame, _time_base in _iter_source_raw_frames(
+                    source, trim_start, frame_rate, 0, count=None
+                ):
+                    count += 1
+                exact = True
+                mode = "frames"
+        except VideoPreviewError as exc:
+            raise _meta_failed("stream_count_failed", f"流式帧计数失败：{exc}") from exc
+        except Exception as exc:
+            raise _meta_failed("stream_count_failed", f"流式帧计数失败：{exc}") from exc
+        elapsed = time.perf_counter() - started
+        logger.warning(
+            "AdaptiveTile VIDEO metadata streaming frame count fallback: counted=%d mode=%s elapsed=%.3fs "
+            "(missing container frame count/duration).",
+            count, mode, elapsed,
+        )
+        return count, exact
+
+    def _count_packets_compat(self, source, trim_start, frame_rate):
+        import av
+
+        if isinstance(source, io.BytesIO):
+            source.seek(0)
+        with av.open(source, mode="r") as container:
+            if len(container.streams.video) == 0:
+                raise ValueError("未找到视频流")
+            stream = container.streams.video[0]
+            time_base = Fraction(stream.time_base)
+            start_pts = int(trim_start / time_base)
+            container.seek(start_pts, stream=stream)
+            count = 0
+            started = False
+            for packet in container.demux(stream):
+                if not started:
+                    if packet.pts is not None and packet.pts < start_pts:
+                        continue
+                    started = True
+                count += 1
+            return count
+
+    def metadata(self):
+        if self._metadata is not None:
+            return self._metadata
+        try:
+            import av
+        except Exception as exc:
+            raise _meta_failed("pyav_unavailable", f"缺少 PyAV，无法读取视频元数据：{exc}") from exc
+
+        source = self._get_source()
+        trim_start, trim_duration = self._read_trim_window()
+        crop_raw = self._read_crop_rect()
+        try:
+            container, stream = _open_source_container(av, source)
+        except VideoPreviewError:
+            raise
+        except Exception as exc:
+            raise _meta_failed("open_failed", f"无法打开视频容器：{exc}") from exc
+
+        first_frame = None
+        try:
+            try:
+                container_format = container.format.name if container.format is not None else None
+                stream_frames = int(stream.frames) if stream.frames else 0
+                stream_duration = stream.duration
+                average_rate = stream.average_rate
+                container_duration = container.duration
+                raw_width = int(stream.width or 0)
+                raw_height = int(stream.height or 0)
+                tb_raw = stream.time_base
+                if tb_raw is None:
+                    raise _meta_failed("time_base_missing", "视频流缺少 time_base。")
+                time_base = Fraction(tb_raw)
+
+                try:
+                    first_frame = next(container.decode(stream), None)
+                except Exception as exc:
+                    raise _meta_failed(
+                        "first_frame_failed", f"读取首帧方向/Alpha 失败：{exc}"
+                    ) from exc
+                if first_frame is None:
+                    raise _invalid_video("视频没有可解码帧。")
+                try:
+                    rotation_quadrant, mirrored = _OrientationReader().read(first_frame)
+                    has_alpha = any(
+                        bool(getattr(comp, "is_alpha", False))
+                        for comp in first_frame.format.components
+                    )
+                except Exception as exc:
+                    raise _meta_failed(
+                        "orientation_failed", f"读取显示方向失败：{exc}"
+                    ) from exc
+            except VideoPreviewError:
+                raise
+            except Exception as exc:
+                raise _meta_failed("read_failed", f"无法读取视频元数据：{exc}") from exc
+        finally:
+            first_frame = None
+            try:
+                container.close()
+            except Exception:
+                logger.warning("AdaptiveTile failed to close container after metadata", exc_info=True)
+
+        if raw_width <= 0 or raw_height <= 0:
+            raise _invalid_video(f"无效的视频尺寸：{raw_width}x{raw_height}。")
+        decoded_width, decoded_height = raw_width, raw_height
+        if rotation_quadrant in (1, 3):
+            decoded_width, decoded_height = raw_height, raw_width
+        crop_rect = _resolve_crop_rect(crop_raw, decoded_width, decoded_height)
+        if crop_rect is not None:
+            width, height = crop_rect[2], crop_rect[3]
+        else:
+            width, height = decoded_width, decoded_height
+        if width <= 0 or height <= 0:
+            raise _invalid_video(f"无效的有效视频尺寸：{width}x{height}。")
+
+        raw_duration = None
+        if stream_duration is not None:
+            try:
+                raw_duration = float(Fraction(stream_duration) * time_base)
+            except Exception:
+                raw_duration = None
+        if raw_duration is None and container_duration is not None:
+            try:
+                raw_duration = float(container_duration / av.time_base)
+            except Exception:
+                raw_duration = None
+        if raw_duration is not None and (not math.isfinite(raw_duration) or raw_duration < 0):
+            raise _meta_failed(
+                "invalid_duration", f"视频时长非法：{raw_duration!r}（stream.duration={stream_duration!r}）"
+            )
+
+        rate = None
+        if average_rate:
+            try:
+                rate = media_preview.coerce_positive_fps(Fraction(average_rate))
+            except Exception:
+                rate = None
+        if rate is None and stream_frames > 0 and raw_duration and raw_duration > 0:
+            try:
+                rate = media_preview.coerce_positive_fps(
+                    Fraction(stream_frames / raw_duration).limit_denominator()
+                )
+            except Exception:
+                rate = None
+        estimated_rate = rate
+        frame_rate = rate if rate is not None else Fraction(1)
+
+        duration = None
+        if raw_duration is not None:
+            if trim_duration > 0:
+                duration = min(trim_duration, max(0.0, raw_duration - trim_start))
+            else:
+                duration = max(0.0, raw_duration - trim_start)
+
+        trim_active = trim_start != 0 or trim_duration != 0
+        total = None
+        exact = False
+        if not trim_active and stream_frames > 0:
+            total = int(stream_frames)
+            exact = is_exact_frame_count_container(container_format)
+        elif stream_duration is not None and duration is not None and estimated_rate is not None:
+            total = max(1, int(round(duration * float(estimated_rate))))
+            exact = False
+        else:
+            total, exact = self._stream_count_frames(source, trim_start, frame_rate, raw_duration)
+            if total <= 0:
+                raise _invalid_video("视频没有有效帧。")
+        if duration is None:
+            duration = float(Fraction(int(total)) / frame_rate)
+
+        metadata = VideoMetadata(
+            kind="file",
+            width=int(width),
+            height=int(height),
+            decoded_width=int(decoded_width),
+            decoded_height=int(decoded_height),
+            frame_rate=frame_rate,
+            total_frames=int(total),
+            total_frames_exact=bool(exact),
+            duration=float(duration),
+            trim_start=float(trim_start),
+            trim_duration=float(trim_duration),
+            crop_rect=crop_rect,
+            rotation_quadrant=int(rotation_quadrant),
+            mirrored=bool(mirrored),
+            has_alpha=bool(has_alpha),
+            container_format=container_format,
+            time_base=time_base,
+        )
+        self._metadata = metadata
+        return metadata
+
+    def iter_frames(self, start_index, count):
+        _validate_index_and_count(start_index, count)
+        metadata = self._metadata if self._metadata is not None else self.metadata()
+        if int(count) == 0:
+            return iter(())
+        return self._generate_frames(metadata, int(start_index), int(count))
+
+    def _generate_frames(self, metadata, start_index, count):
+        source = self._get_source()
+        apng = metadata.container_format == "apng"
+        reader = _OrientationReader() if apng else None
+        produced = 0
+        raw_iter = _iter_source_raw_frames(
+            source, metadata.trim_start, metadata.frame_rate, start_index, count=count
+        )
+        try:
+            for raw_frame, time_base in raw_iter:
+                try:
+                    alpha_channel = any(
+                        bool(getattr(comp, "is_alpha", False))
+                        for comp in raw_frame.format.components
+                    )
+                    if alpha_channel:
+                        array = raw_frame.to_ndarray(format="rgba")
+                        rgb = array[..., :3]
+                        alpha = array[..., 3]
+                    else:
+                        rgb = raw_frame.to_ndarray(format="rgb24")
+                        alpha = None
+                    if apng:
+                        rotation_quadrant, mirrored = reader.read(raw_frame)
+                    else:
+                        rotation_quadrant = metadata.rotation_quadrant
+                        mirrored = metadata.mirrored
+                    if mirrored:
+                        rgb = rgb[::-1]
+                        if alpha is not None:
+                            alpha = alpha[::-1]
+                    if rotation_quadrant:
+                        rgb = np.rot90(rgb, k=rotation_quadrant)
+                        if alpha is not None:
+                            alpha = np.rot90(alpha, k=rotation_quadrant)
+                    if metadata.crop_rect is not None:
+                        cx, cy, cw, ch = metadata.crop_rect
+                        rgb = rgb[cy:cy + ch, cx:cx + cw]
+                        if alpha is not None:
+                            alpha = alpha[cy:cy + ch, cx:cx + cw]
+                    image_rgb = np.ascontiguousarray(rgb)
+                    alpha_out = None if alpha is None else np.ascontiguousarray(alpha)
+                    pts = int(raw_frame.pts) if raw_frame.pts is not None else None
+                    frame_time = (
+                        float(pts * time_base) - metadata.trim_start
+                        if pts is not None
+                        else None
+                    )
+                    frame = VideoFrame(
+                        image_rgb=image_rgb,
+                        alpha=alpha_out,
+                        width=metadata.width,
+                        height=metadata.height,
+                        source_index=start_index + produced,
+                        pts=pts,
+                        time=frame_time,
+                    )
+                    validate_frame_geometry(frame, metadata)
+                except VideoPreviewError:
+                    raise
+                except Exception as exc:
+                    raise VideoPreviewError(
+                        "decode_failed",
+                        f"视频解码失败：{exc}",
+                        details={"start": start_index, "source_index": start_index + produced},
+                    ) from exc
+                produced += 1
+                yield frame
+                frame = None
+                image_rgb = None
+                alpha_out = None
+                rgb = None
+                alpha = None
+        finally:
+            try:
+                raw_iter.close()
+            except Exception:
+                pass
+
+
+def _shape_of(value):
+    shape = getattr(value, "shape", None)
+    if shape is None:
+        shape = np.asarray(value).shape
+    return tuple(int(dim) for dim in shape)
+
+
+def _classify_dtype(value):
+    dtype = getattr(value, "dtype", None)
+    if dtype is None:
+        try:
+            dtype = np.asarray(value).dtype
+        except Exception:
+            return None
+    if isinstance(dtype, np.dtype):
+        if dtype == np.uint8:
+            return "uint8"
+        if dtype.kind == "f":
+            return "float"
+        return None
+    name = str(dtype)
+    if name in ("uint8", "torch.uint8"):
+        return "uint8"
+    if name in (
+        "float16", "float32", "float64", "bfloat16",
+        "torch.float16", "torch.float32", "torch.float64", "torch.bfloat16",
+    ):
+        return "float"
+    return None
+
+
+def _component_to_uint8(value):
+    """单帧切片转 uint8：浮点 [0,1] 用 clip + rint(x*255)，uint8 原值；不做整段复制。"""
+    if hasattr(value, "detach"):
+        value = value.detach()
+        name = str(value.dtype)
+        if name == "torch.uint8":
+            arr = value.cpu().numpy()
+        elif name in ("torch.float16", "torch.float32", "torch.float64", "torch.bfloat16"):
+            arr = value.cpu().float().numpy()
+        else:
+            raise ValueError(f"不支持的帧 dtype：{name}")
+    else:
+        arr = np.asarray(value)
+    if arr.dtype == np.uint8:
+        return np.ascontiguousarray(arr)
+    if arr.dtype.kind == "f":
+        arr32 = np.array(arr, dtype=np.float32, copy=True)
+        np.nan_to_num(arr32, copy=False, nan=0.0, posinf=1.0, neginf=0.0)
+        np.clip(arr32, 0.0, 1.0, out=arr32)
+        arr32 *= 255.0
+        np.rint(arr32, out=arr32)
+        return np.ascontiguousarray(arr32.astype(np.uint8))
+    raise ValueError(f"不支持的帧 dtype：{arr.dtype}")
+
+
+class ComponentsAdapter(VideoFrameAdapter):
+    """``VideoFromComponents`` 的流式适配器：逐帧切片读取 Tensor 输入。"""
+
+    def __init__(self, video):
+        self._video = video
+        self._metadata = None
+        self._images = None
+        self._alpha = None
+        self._alpha_mode = "none"
+        self._rgb_kind = "float"
+        self._alpha_kind = "float"
+        self._fps = None
+
+    def close(self) -> None:
+        return None
+
+    def metadata(self):
+        if self._metadata is not None:
+            return self._metadata
+        get_components = getattr(self._video, "get_components", None)
+        if not callable(get_components):
+            raise _meta_failed("components_unavailable", "VIDEO 对象缺少 get_components()。")
+        try:
+            components = get_components()
+        except Exception as exc:
+            raise _meta_failed("components_unavailable", f"无法读取视频组件：{exc}") from exc
+        images = getattr(components, "images", None)
+        alpha = getattr(components, "alpha", None)
+        if images is None:
+            raise _invalid_video("视频组件缺少 images。")
+        try:
+            shape = _shape_of(images)
+        except Exception as exc:
+            raise _invalid_video(f"无法读取 images 形状：{exc}") from exc
+        if len(shape) != 4:
+            raise _invalid_video(f"images 必须是 [T, H, W, C]，收到 shape={shape}")
+        total, height, width, channels = shape
+        if total <= 0 or height <= 0 or width <= 0:
+            raise _invalid_video(f"无效的视频尺寸/帧数：T={total}, {width}x{height}")
+        if channels not in (3, 4):
+            raise _invalid_video(
+                f"images 通道数仅支持 3（RGB）或 4（RGBA），收到 C={channels}"
+            )
+        rgb_kind = _classify_dtype(images)
+        if rgb_kind is None:
+            raise _invalid_video(
+                f"images dtype 不受支持（仅支持浮点 [0,1] 与 uint8）：{getattr(images, 'dtype', type(images).__name__)}"
+            )
+        alpha_mode = "none"
+        alpha_kind = rgb_kind
+        if alpha is not None:
+            try:
+                alpha_shape = _shape_of(alpha)
+            except Exception as exc:
+                raise _invalid_video(f"无法读取 alpha 形状：{exc}") from exc
+            if len(alpha_shape) == 4:
+                if alpha_shape[3] != 1 or alpha_shape[:3] != (total, height, width):
+                    raise _invalid_video(
+                        f"alpha 形状必须为 [T, H, W] 或 [T, H, W, 1] 且与 images 匹配，收到 {alpha_shape}"
+                    )
+            elif len(alpha_shape) == 3:
+                if alpha_shape != (total, height, width):
+                    raise _invalid_video(
+                        f"alpha 形状必须为 [T, H, W] 或 [T, H, W, 1] 且与 images 匹配，收到 {alpha_shape}"
+                    )
+            else:
+                raise _invalid_video(
+                    f"alpha 形状必须为 [T, H, W] 或 [T, H, W, 1]，收到 {alpha_shape}"
+                )
+            alpha_kind = _classify_dtype(alpha)
+            if alpha_kind is None:
+                raise _invalid_video(
+                    f"alpha dtype 不受支持（仅支持浮点 [0,1] 与 uint8）：{getattr(alpha, 'dtype', type(alpha).__name__)}"
+                )
+            alpha_mode = "separate"
+            if channels == 4:
+                logger.warning(
+                    "AdaptiveTile Components 同时提供独立 alpha 与 4 通道 images：使用独立 alpha，忽略 images 第 4 通道。"
+                )
+        elif channels == 4:
+            alpha_mode = "fourth"
+        try:
+            frame_rate = media_preview.coerce_positive_fps(
+                getattr(components, "frame_rate", None)
+            )
+        except Exception as exc:
+            raise _meta_failed("frame_rate_unavailable", f"无法读取 Components 帧率：{exc}") from exc
+
+        metadata = VideoMetadata(
+            kind="components",
+            width=int(width),
+            height=int(height),
+            decoded_width=int(width),
+            decoded_height=int(height),
+            frame_rate=frame_rate,
+            total_frames=int(total),
+            total_frames_exact=True,
+            duration=float(Fraction(int(total)) / frame_rate),
+            trim_start=0.0,
+            trim_duration=0.0,
+            crop_rect=None,
+            rotation_quadrant=0,
+            mirrored=False,
+            has_alpha=bool(alpha_mode != "none"),
+            container_format=None,
+            time_base=None,
+        )
+        self._images = images
+        self._alpha = alpha
+        self._alpha_mode = alpha_mode
+        self._rgb_kind = rgb_kind
+        self._alpha_kind = alpha_kind
+        self._fps = frame_rate
+        self._metadata = metadata
+        return metadata
+
+    def iter_frames(self, start_index, count):
+        _validate_index_and_count(start_index, count)
+        metadata = self._metadata if self._metadata is not None else self.metadata()
+        if int(count) == 0:
+            return iter(())
+        return self._generate_frames(metadata, int(start_index), int(count))
+
+    def _generate_frames(self, metadata, start_index, count):
+        total = metadata.total_frames
+        begin = min(max(0, start_index), total)
+        end = min(total, begin + count)
+        fps_float = float(self._fps)
+        for index in range(begin, end):
+            try:
+                frame = self._convert_frame(index, metadata, fps_float)
+            except VideoPreviewError:
+                raise
+            except Exception as exc:
+                raise VideoPreviewError(
+                    "decode_failed",
+                    f"Components 帧转换失败：{exc}",
+                    details={"source_index": index},
+                ) from exc
+            yield frame
+            frame = None
+
+    def _convert_frame(self, index, metadata, fps_float):
+        height, width = metadata.height, metadata.width
+        rgb_full = _component_to_uint8(self._images[index])
+        if rgb_full.ndim != 3 or rgb_full.shape[0] != height or rgb_full.shape[1] != width:
+            raise ValueError(
+                f"images[{index}] shape={rgb_full.shape} 与有效尺寸 {(height, width)} 不一致"
+            )
+        if self._alpha_mode == "fourth":
+            if rgb_full.shape[2] != 4:
+                raise ValueError(
+                    f"images[{index}] 应有 4 个通道（第四通道为 Alpha），实际 {rgb_full.shape[2]}"
+                )
+            rgb = np.ascontiguousarray(rgb_full[..., :3])
+            alpha = np.ascontiguousarray(rgb_full[..., 3])
+        elif self._alpha_mode == "separate":
+            if rgb_full.shape[2] == 4:
+                rgb = np.ascontiguousarray(rgb_full[..., :3])
+            elif rgb_full.shape[2] == 3:
+                rgb = rgb_full
+            else:
+                raise ValueError(
+                    f"images[{index}] 通道数不受支持：{rgb_full.shape[2]}"
+                )
+            alpha_full = _component_to_uint8(self._alpha[index])
+            if alpha_full.ndim == 3 and alpha_full.shape[2] == 1:
+                alpha_full = alpha_full[..., 0]
+            if alpha_full.shape != (height, width):
+                raise ValueError(
+                    f"alpha[{index}] shape={alpha_full.shape} 与有效尺寸 {(height, width)} 不一致"
+                )
+            alpha = np.ascontiguousarray(alpha_full)
+        else:
+            if rgb_full.shape[2] != 3:
+                raise ValueError(
+                    f"images[{index}] 应有 3 个通道，实际 {rgb_full.shape[2]}"
+                )
+            rgb = rgb_full
+            alpha = None
+        frame = VideoFrame(
+            image_rgb=np.ascontiguousarray(rgb),
+            alpha=alpha,
+            width=width,
+            height=height,
+            source_index=index,
+            pts=None,
+            time=float(index) / fps_float,
+        )
+        validate_frame_geometry(frame, metadata)
+        return frame
+
+
 def _window_error_details(plan, **overrides):
+    """错误 payload details：基于 PreviewPlan 的窗口摘要，可用调用方字段覆盖。"""
     details = {
-        "start": int(plan["offset"]),
-        "total": int(plan["total"]),
-        "expected_frame_count": int(plan["expected"]),
+        "start": int(plan.start_index),
+        "total": int(plan.total),
+        "total_frames_exact": bool(plan.total_frames_exact),
+        "expected_frame_count": int(plan.expected_frame_count),
         "decoded_frame_count": 0,
         "frame_count": 0,
         "trimmed_tail_frames": 0,
@@ -208,267 +1197,56 @@ def _window_error_details(plan, **overrides):
     return details
 
 
-def plan_preview_window(
-    total_frames,
-    fps,
-    preview_start,
-    width,
-    height,
-    memory_budget_bytes=None,
-):
-    """计算单侧预览窗口（不解码）。
+def _apply_stream_diagnostics(payload, plan, stats, side):
+    """写回 VIDEO 诊断字段（仅在``shortfall_frames > 0``时写 ``shortfall_reason``）。
 
-    返回包含 ``offset``（0 起全局偏移）、``expected``（预期预览帧数）、``total``、
-    ``truncated`` 与 ``decode_start_time`` / ``decode_duration`` 的字典。
-    ``preview_start`` 越界时夹到最后一帧；超过帧数 / 时长 / 内存预算时收紧窗口。
-    连一帧都放不进预算时抛 ``VideoPreviewError(code="preview_resource_limit")``。
+    ``decoded_frame_count`` 始终是实际读取并进入合成的帧数；编码降级（``fallback``）
+    或 ``kind="error"`` 时不写 ``shortfall_reason``，避免把编码失败/错误误标为
+    ``end_of_stream``。``truncated`` 保持 2.6.0 兼容公式（由 ``build_window_media_stream``
+    按实际 ``frame_count`` 计算，基于 metadata ``total``）。
     """
-    total = int(total_frames)
-    width = int(width)
-    height = int(height)
-    if total <= 0 or width <= 0 or height <= 0:
-        raise VideoPreviewError(
-            "invalid_video",
-            f"无效的视频元数据：总帧数 {total}，尺寸 {width}x{height}。",
+    expected = int(plan.expected_frame_count)
+    decoded = int(stats["decoded"])
+    payload.setdefault("expected_frame_count", expected)
+    # 已知 metadata 的 payload（含降级 PNG 与 error）统一带 total_frames_exact，
+    # 与正常完成 payload 保持一致；metadata 阶段失败时无此字段。
+    payload.setdefault("total_frames_exact", bool(plan.total_frames_exact))
+    payload["decoded_frame_count"] = decoded
+    payload["trimmed_tail_frames"] = 0
+    shortfall = max(0, expected - decoded)
+    payload["shortfall_frames"] = int(shortfall)
+    is_plain_error = payload.get("kind") == "error"
+    has_fallback = payload.get("fallback") is not None
+    if shortfall > 0 and not has_fallback and not is_plain_error:
+        payload["shortfall_reason"] = (
+            "end_of_stream"
+            if plan.start_index + plan.expected_frame_count >= plan.total
+            else "decode_shortfall"
         )
-    try:
-        rate = media_preview.coerce_positive_fps(fps)
-    except ValueError as exc:
-        raise VideoPreviewError("metadata_failed", f"无法读取源视频帧率：{exc}") from exc
-
-    try:
-        start_value = media_preview.validate_preview_start(preview_start)
-    except ValueError as exc:
-        raise VideoPreviewError("invalid_preview_start", str(exc)) from exc
-
-    offset = min(max(0, start_value - 1), total - 1)
-    frame_limit = preview_frame_limit(rate)
-    available = total - offset
-    desired = min(available, frame_limit)
-
-    bytes_per_frame = width * height * RGB_CHANNELS * FLOAT32_BYTES
-    budget = (
-        VIDEO_DECODE_MEMORY_BUDGET_BYTES
-        if memory_budget_bytes is None
-        else int(memory_budget_bytes)
-    )
-    max_budget_frames = budget // bytes_per_frame if bytes_per_frame > 0 else 0
-    if max_budget_frames < 1:
-        raise _resource_limit_error(
-            offset, total, width, height, bytes_per_frame, budget
-        )
-
-    limit = min(desired, int(max_budget_frames))
-    if limit <= 0:
-        raise _resource_limit_error(
-            offset, total, width, height, bytes_per_frame, budget
-        )
-
-    # 解码时间范围（秒）：起点取精确帧边界（不含前一帧）；终点延后 1/4 帧避免
-    # 末帧被漏掉，且不超过按元数据推算的源视频末尾（total / fps）。
-    decode_start = max(
-        Fraction(0), Fraction(offset) - DECODE_START_EPSILON_FRAMES
-    ) / rate
-    decode_end = min(
-        Fraction(total),
-        Fraction(offset + limit) + DECODE_END_EPSILON_FRAMES,
-    ) / rate
-    if decode_end <= decode_start:  # pragma: no cover - 防御性检查
-        raise VideoPreviewError(
-            "invalid_video", "预览窗口时间范围为空。", details=_window_error_details(
-                {"offset": offset, "total": total, "expected": limit}
-            ),
-        )
-
-    return {
-        "offset": int(offset),
-        "total": int(total),
-        "expected": int(limit),
-        "available": int(available),
-        "frame_limit": int(frame_limit),
-        "truncated": bool(offset > 0 or offset + limit < total),
-        "end_clamped": bool(offset + limit >= total),
-        "memory_limited": bool(limit < desired),
-        "memory_budget_bytes": int(budget),
-        "bytes_per_frame": int(bytes_per_frame),
-        "fps": rate,
-        "preview_start": int(start_value),
-        "decode_start_time": decode_start,
-        "decode_duration": decode_end - decode_start,
-    }
-
-
-def _to_numpy(value):
-    if hasattr(value, "detach"):
-        value = value.detach().cpu()
-    if hasattr(value, "numpy"):
-        value = value.numpy()
-    return np.asarray(value)
-
-
-class _AlphaCompositedFrames:
-    """把 RGB 帧与独立 Alpha 逐帧预乘到黑底，不一次性生成整窗口副本。
-
-    构造时只保存 RGB / Alpha 原张量引用与 ``shape``，不分配合成数组；每次
-    ``__getitem__`` 才读取单帧并返回该帧的预乘结果，峰值只增加 1 帧临时内存。
-    """
-
-    def __init__(self, images, alpha):
-        shape = getattr(images, "shape", None)
-        if shape is None:
-            images = np.asarray(images)
-            shape = images.shape
-        self._images = images
-        self._alpha = alpha
-        self.shape = (int(shape[0]), int(shape[1]), int(shape[2]), RGB_CHANNELS)
-
-    def __len__(self):
-        return int(self.shape[0])
-
-    def __getitem__(self, index):
-        rgb = _to_numpy(self._images[index])
-        alpha = _to_numpy(self._alpha[index])
-        rgb = np.asarray(rgb, dtype=np.float32)
-        if rgb.ndim == 2:
-            rgb = rgb[..., None]
-        if rgb.shape[-1] == 1:
-            rgb = np.repeat(rgb, RGB_CHANNELS, axis=-1)
-        elif rgb.shape[-1] > RGB_CHANNELS:
-            rgb = rgb[..., :RGB_CHANNELS]
-        alpha = np.asarray(alpha, dtype=np.float32)
-        if alpha.ndim == 2:
-            alpha = alpha[..., None]
-        elif alpha.ndim == 3 and alpha.shape[-1] != 1:
-            alpha = alpha[..., :1]
-        if alpha.ndim != 3 or rgb.shape[:2] != alpha.shape[:2]:
-            raise ValueError(
-                f"Alpha 尺寸 {alpha.shape} 与帧尺寸 {rgb.shape} 不匹配。"
-            )
-        return np.ascontiguousarray(rgb * alpha)
-
-
-def decode_preview_window(video, plan):
-    """按 ``plan`` 通过 ``as_trimmed()`` 只解码预览窗口。
-
-    不提供整段 ``get_components()`` 兜底：``as_trimmed`` 不可用 / 返回 None 时抛
-    ``trim_unavailable``。起点是精确帧边界，正常不会出现前置帧；终点 1/4 帧容差
-    最多多带回 1 帧尾部帧，裁掉并记录 ``trimmed_tail_frames``；如果多出超过 1 帧
-    或窗口已覆盖视频末尾仍多帧，无法确认首帧位置，抛 ``frame_position_uncertain``
-    （不猜测前置帧数量）。少于预期时保留实际帧数、不补帧。
-    """
-    as_trimmed = getattr(video, "as_trimmed", None)
-    if not callable(as_trimmed):
-        raise VideoPreviewError(
-            "trim_unavailable",
-            "VIDEO 对象不支持 as_trimmed() 裁剪；第一版拒绝整段 get_components() 解码。",
-            details=_window_error_details(plan),
-        )
-
-    start_time = float(plan["decode_start_time"])
-    duration = float(plan["decode_duration"])
-    try:
-        try:
-            trimmed = as_trimmed(start_time, duration, strict_duration=False)
-        except TypeError:
-            # 兼容只接受位置参数的鸭子类型实现。
-            trimmed = as_trimmed(start_time, duration)
-    except Exception as exc:
-        raise VideoPreviewError(
-            "trim_failed",
-            f"as_trimmed() 调用失败：{exc}",
-            details=_window_error_details(plan),
-        ) from exc
-    if trimmed is None:
-        raise VideoPreviewError(
-            "trim_unavailable",
-            "as_trimmed() 未返回可裁剪窗口（可能超出可裁剪范围）；未解码整段视频。",
-            details=_window_error_details(plan),
-        )
-
-    try:
-        get_components = getattr(trimmed, "get_components", None)
-        if not callable(get_components):
-            raise ValueError("裁剪结果缺少 get_components()")
-        components = get_components()
-        images = getattr(components, "images", None)
-        if images is None:
-            raise ValueError("视频组件缺少 images")
-        shape = getattr(images, "shape", None)
-        if shape is None:
-            images = np.asarray(images)
-            shape = images.shape
-        if len(shape) != 4:
-            raise ValueError(
-                f"解码帧张量必须是 [T, H, W, C]，收到 shape={tuple(shape)}"
-            )
-    except Exception as exc:
-        raise VideoPreviewError(
-            "decode_failed",
-            f"视频解码失败：{exc}",
-            details=_window_error_details(plan),
-        ) from exc
-
-    actual_decoded = int(shape[0])
-    if actual_decoded <= 0:
-        raise VideoPreviewError(
-            "decode_failed",
-            "视频解码结果为空帧。",
-            details=_window_error_details(plan, decoded_frame_count=0),
-        )
-    expected = int(plan["expected"])
-    trimmed_tail = 0
-    if actual_decoded > expected:
-        extras = actual_decoded - expected
-        # 终点容差最多多带 1 帧尾部帧；窗口已到视频末尾（终点无容差）或超出
-        # 尾部容差仍多帧时，无法判断多出的帧在头部还是尾部，不猜测裁剪。
-        if plan.get("end_clamped") or extras > MAX_TAIL_EXTRA_FRAMES:
-            raise VideoPreviewError(
-                "frame_position_uncertain",
-                f"裁剪结果比预期多 {extras} 帧（预期 {expected} 帧，实际解码 "
-                f"{actual_decoded} 帧），无法确认首帧对应源视频第 "
-                f"{int(plan['offset']) + 1} 帧；未生成可能错位的预览。",
-                details=_window_error_details(
-                    plan,
-                    decoded_frame_count=actual_decoded,
-                    trimmed_tail_frames=0,
-                ),
-            )
-        images = images[:expected]
-        trimmed_tail = extras
-        actual = expected
     else:
-        actual = actual_decoded
-
-    alpha = getattr(components, "alpha", None)
-    frames = images
-    if alpha is not None:
-        try:
-            alpha_shape = getattr(alpha, "shape", None)
-            if alpha_shape is None:
-                alpha = np.asarray(alpha)
-                alpha_shape = alpha.shape
-            if len(alpha_shape) not in (3, 4) or int(alpha_shape[0]) < actual:
-                raise ValueError(
-                    f"Alpha 张量 shape={tuple(alpha_shape)} 与 {actual} 帧不匹配"
-                )
-            alpha = alpha[:actual]
-            frames = _AlphaCompositedFrames(images, alpha)
-        except Exception as exc:
-            raise VideoPreviewError(
-                "decode_failed",
-                f"Alpha 处理失败：{exc}",
-                details=_window_error_details(plan),
-            ) from exc
-
-    return {
-        "frames": frames,
-        "frame_count": actual,
-        "decoded_frame_count": actual_decoded,
-        "expected_frame_count": expected,
-        "trimmed_tail_frames": trimmed_tail,
-        "width": int(shape[2]),
-        "height": int(shape[1]),
-    }
+        payload.pop("shortfall_reason", None)
+    if shortfall > 0:
+        upper_side = str(side).upper()
+        if has_fallback:
+            # 编码降级：少读的帧是编码失败后提前停读，不是解码短帧或 EOF。
+            logger.warning(
+                "AdaptiveTile VIDEO %s side preview encoding failed after reading %d/%d frames "
+                "(start=%d total=%d); fell back to first-frame PNG, not a decode shortfall.",
+                upper_side, decoded, expected, int(plan.start_index), int(plan.total),
+            )
+        elif is_plain_error:
+            logger.warning(
+                "AdaptiveTile VIDEO %s side preview ended with error after reading %d/%d frames "
+                "(start=%d total=%d code=%s).",
+                upper_side, decoded, expected, int(plan.start_index), int(plan.total),
+                payload.get("code"),
+            )
+        else:
+            logger.warning(
+                "AdaptiveTile VIDEO %s side preview decoded fewer frames than planned: "
+                "start=%d expected=%d actual=%d total=%d; not padding.",
+                upper_side, int(plan.start_index), expected, decoded, int(plan.total),
+            )
 
 
 def build_video_side_preview(
@@ -477,63 +1255,84 @@ def build_video_side_preview(
     preview_start,
     temp_dir=None,
     progress=None,
-    memory_budget_bytes=None,
+    *,
+    crf=media_preview.DEFAULT_CRF,
 ):
     """生成 VIDEO 节点一侧的预览 payload；失败抛 ``VideoPreviewError``。
 
-    ``side`` 只用于文件名与日志（``a`` / ``b``）；原始 VIDEO 对象不会被修改，
-    实际解码帧数少于预期时只按实际帧数生成 payload（不补帧）。
+    2.7.0 流式链路：``open_video_adapter`` → ``metadata`` → ``plan_preview_window`` →
+    ``iter_frames``（逐帧 Alpha 黑底合成）→ ``build_window_media_stream``（持续编码，
+    不物化整窗帧缓存）。帧源异常原样传播（由 ``video_compare_viewer._build_side``
+    转为该侧错误 payload）；编码侧失败由 ``build_window_media_stream`` 降级首帧 PNG。
+    返回/异常前 ``with adapter`` 关闭适配器，生成器及其底层资源由流式层关闭。
     """
-    metadata = read_video_metadata(video)
-    plan = plan_preview_window(
-        metadata["total_frames"],
-        metadata["fps"],
-        preview_start,
-        metadata["width"],
-        metadata["height"],
-        memory_budget_bytes=memory_budget_bytes,
-    )
-    decoded = decode_preview_window(video, plan)
-    actual = int(decoded["frame_count"])
-    if actual < plan["expected"]:
-        logger.warning(
-            "AdaptiveTile VIDEO %s side preview decoded fewer frames than planned: "
-            "start=%d expected=%d actual=%d total=%d; not padding.",
-            str(side).upper(), plan["offset"], plan["expected"], actual, plan["total"],
-        )
-    if plan["memory_limited"]:
-        logger.info(
-            "AdaptiveTile VIDEO %s side preview window limited by decode memory budget: "
-            "expected=%d (< desired=%d) budget=%d bytes start=%d total=%d.",
-            str(side).upper(), plan["expected"], min(plan["available"], plan["frame_limit"]),
-            plan["memory_budget_bytes"], plan["offset"], plan["total"],
+    adapter = open_video_adapter(video)
+    with adapter:
+        metadata = adapter.metadata()
+        plan = plan_preview_window(metadata, preview_start)
+        stats = {"decoded": 0}
+
+        def composited_frames():
+            frame_iter = None
+            try:
+                frame_iter = adapter.iter_frames(
+                    plan.start_index, plan.expected_frame_count
+                )
+                for frame in frame_iter:
+                    stats["decoded"] += 1
+                    rgb = frame.image_rgb
+                    if frame.alpha is not None:
+                        rgb = composite_on_black(rgb, frame.alpha)
+                    yield rgb
+            except VideoPreviewError as exc:
+                raise VideoPreviewError(
+                    exc.code,
+                    str(exc),
+                    details={
+                        **_window_error_details(plan, decoded_frame_count=stats["decoded"]),
+                        **exc.details,
+                    },
+                ) from exc
+            except Exception as exc:
+                raise VideoPreviewError(
+                    "decode_failed",
+                    f"视频解码失败：{exc}",
+                    details=_window_error_details(plan, decoded_frame_count=stats["decoded"]),
+                ) from exc
+            finally:
+                close = getattr(frame_iter, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        logger.warning(
+                            "AdaptiveTile VIDEO %s side failed to close frame iterator",
+                            str(side).upper(), exc_info=True,
+                        )
+
+        payload = media_preview.build_window_media_stream(
+            composited_frames(),
+            side,
+            metadata.frame_rate,
+            total=metadata.total_frames,
+            total_frames_exact=metadata.total_frames_exact,
+            start=plan.start_index,
+            width=metadata.width,
+            height=metadata.height,
+            expected_frame_count=plan.expected_frame_count,
+            temp_dir=temp_dir,
+            progress=progress,
+            crf=crf,
         )
 
-    payload = media_preview.build_window_media(
-        decoded["frames"],
-        side,
-        plan["fps"],
-        total=plan["total"],
-        start=plan["offset"],
-        temp_dir=temp_dir,
-        progress=progress,
-    )
-    if isinstance(payload, dict):
-        expected = int(plan["expected"])
-        decoded_count = int(decoded.get("decoded_frame_count", actual))
-        payload.setdefault("expected_frame_count", expected)
-        payload["decoded_frame_count"] = decoded_count
-        payload["trimmed_tail_frames"] = int(decoded.get("trimmed_tail_frames", 0))
-        shortfall = max(0, expected - actual)
-        payload["shortfall_frames"] = int(shortfall)
-        if shortfall > 0:
-            # 窗口规划已按源视频剩余帧数截断 expected：
-            # - expected 覆盖到源视频末尾（offset + expected >= total）仍少帧：
-            #   归因于流末尾 / 元数据帧数偏差（end_of_stream）；
-            # - 窗口未到末尾却少帧：裁剪 / 解码异常（decode_shortfall）。
-            payload["shortfall_reason"] = (
-                "end_of_stream"
-                if plan["offset"] + plan["expected"] >= plan["total"]
-                else "decode_shortfall"
-            )
-    return payload
+        if isinstance(payload, dict):
+            empty_window = payload.get("code") == "empty_frames"
+            zero_decoded = stats["decoded"] == 0 and plan.expected_frame_count > 0
+            if empty_window or zero_decoded:
+                raise VideoPreviewError(
+                    "decode_failed",
+                    "视频解码结果为空帧。",
+                    details=_window_error_details(plan, decoded_frame_count=0),
+                )
+            _apply_stream_diagnostics(payload, plan, stats, side)
+        return payload

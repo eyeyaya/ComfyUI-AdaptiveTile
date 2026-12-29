@@ -22,6 +22,7 @@ ndarray），本模块只负责：
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 import os
@@ -495,6 +496,165 @@ def encode_sequence(
         raise EncodeError(str(exc)) from exc
 
 
+def _validate_rgb24_frame(frame, width, height):
+    """校验 ``encode_rgb24_sequence`` 的单帧契约：严格 ``(height, width, 3)`` uint8。
+
+    不做任何 dtype 转换、缩放、裁剪或画布补齐；不符即抛 ``EncodeError``。
+    """
+    shape = getattr(frame, "shape", None)
+    dtype = getattr(frame, "dtype", None)
+    try:
+        is_uint8 = dtype is not None and np.dtype(dtype) == np.dtype(np.uint8)
+    except TypeError:
+        is_uint8 = False
+    if not is_uint8:
+        raise EncodeError(f"帧 dtype 必须为 uint8，收到 {dtype!r}。")
+    try:
+        actual = tuple(int(dim) for dim in shape)
+    except Exception:
+        raise EncodeError("帧必须是 [H, W, 3] 的 uint8 numpy 数组。") from None
+    expected = (height, width, 3)
+    if actual != expected:
+        raise EncodeError(
+            f"帧 shape 必须严格为 {expected}（[H, W, 3]），收到 {actual}。"
+        )
+
+
+def _cleanup_encode_failure(container, output_path):
+    """清理失败的编码容器与半成品文件；任何清理异常只记 warning，不向外抛出。"""
+    if container is not None:
+        try:
+            container.close()
+        except Exception as exc:
+            logger.warning("AdaptiveTile encode cleanup failed (container.close): %s", exc)
+    try:
+        if output_path and os.path.exists(output_path):
+            os.remove(output_path)
+    except Exception as exc:
+        logger.warning("AdaptiveTile encode cleanup failed (remove output): %s", exc)
+
+
+def encode_rgb24_sequence(
+    frames,
+    output_path,
+    fps,
+    width,
+    height,
+    crf=DEFAULT_CRF,
+    preset=VIDEO_PRESET,
+    progress=None,
+):
+    """把 uint8 RGB 帧序列持续写入同一个 H.264 编码器（2.7.0 视频预览编码入口）。
+
+    契约：
+      - 每帧必须严格为 ``(height, width, 3)`` 的 ``np.uint8`` 数组；不做 dtype
+        转换、不乘 255、不缩放、不做隐式画布适配，不符即抛 ``EncodeError``；
+      - 单编码器实例贯穿整个窗口：逐帧 ``from_ndarray(rgb24)`` → ``stream.encode``
+        → ``container.mux``，结束后先 flush 再关闭容器；
+      - 奇数边长仅在编码侧用 1px ``edge`` 补齐到偶数（yuv420p 要求），可见尺寸
+        仍由调用方保留；
+      - **帧源异常原样传播**：从 ``frames`` 取下一帧时抛出的任何异常都不包装、
+        不修改类型/消息/异常链，仍先关闭容器、删除半成品后原样重抛；
+      - 仅编码侧异常（编码器探测/初始化、帧格式转换、encode、mux、flush、close）
+        包装为 ``EncodeError``（``EncoderUnavailable`` 原样抛出），保留 ``__cause__``；
+      - 清理异常（flush/close/删除半成品）不得覆盖已有原始异常，只记 warning 日志。
+    """
+    ok, reason = probe_encoder()
+    if not ok:
+        raise EncoderUnavailable(reason or "video encoder is unavailable")
+    fps_rate = coerce_positive_fps(fps)
+    try:
+        width = int(width)
+        height = int(height)
+    except (TypeError, ValueError):
+        raise EncodeError(f"画布尺寸必须为正数，收到 {width!r}x{height!r}。") from None
+    if isinstance(width, bool) or isinstance(height, bool) or width <= 0 or height <= 0:
+        raise EncodeError(f"画布尺寸必须为正数，收到 {width}x{height}。")
+    encoded_width = width + (width & 1)
+    encoded_height = height + (height & 1)
+
+    import av
+
+    container = None
+    written = 0
+    try:
+        try:
+            container = av.open(output_path, mode="w", options={"movflags": "+faststart"})
+            stream = container.add_stream(CODEC_NAME, rate=fps_rate)
+            stream.width = encoded_width
+            stream.height = encoded_height
+            stream.pix_fmt = "yuv420p"
+            stream.codec_context.options = {
+                "crf": str(crf),
+                "preset": str(preset),
+            }
+        except EncoderUnavailable:
+            raise
+        except Exception as exc:
+            raise EncodeError(f"编码器初始化失败：{exc}") from exc
+
+        iterator = iter(frames)
+        while True:
+            # 拉取下一帧：帧源异常不包装、不替换，交由外层清理后原样重抛。
+            try:
+                frame = next(iterator)
+            except StopIteration:
+                break
+
+            try:
+                _validate_rgb24_frame(frame, width, height)
+                if encoded_width != width or encoded_height != height:
+                    canvas = np.pad(
+                        frame,
+                        (
+                            (0, encoded_height - height),
+                            (0, encoded_width - width),
+                            (0, 0),
+                        ),
+                        mode="edge",
+                    )
+                else:
+                    canvas = np.ascontiguousarray(frame)
+                video_frame = av.VideoFrame.from_ndarray(canvas, format="rgb24")
+                for packet in stream.encode(video_frame):
+                    container.mux(packet)
+            except Exception as exc:
+                if isinstance(exc, EncodeError):
+                    raise
+                raise EncodeError(f"视频编码失败：{exc}") from exc
+            finally:
+                # 逐帧释放引用，避免循环变量保留上一帧的像素缓冲。
+                canvas = None
+                video_frame = None
+                frame = None
+
+            written += 1
+            if progress is not None:
+                try:
+                    progress(written)
+                except Exception:
+                    # 进度回调只用于界面提示，不应影响编码结果。
+                    pass
+
+        if written <= 0:
+            raise EncodeError("没有可编码的视频帧。")
+        try:
+            for packet in stream.encode():
+                container.mux(packet)
+        except Exception as exc:
+            raise EncodeError(f"视频编码刷新失败：{exc}") from exc
+        try:
+            container.close()
+        except Exception as exc:
+            raise EncodeError(f"编码容器关闭失败：{exc}") from exc
+        container = None
+        return written
+    except BaseException:
+        # 清理异常一律只记 warning，绝不覆盖正在传播的原始异常。
+        _cleanup_encode_failure(container, output_path)
+        raise
+
+
 def _default_temp_dir():
     try:
         import folder_paths
@@ -835,3 +995,295 @@ def build_window_media(
     }
     payload["source_fps"] = dict(source_fps)
     return payload
+
+
+# ---------------------------------------------------------------------------
+# 2.7.0 VIDEO 流式窗口 payload 构建
+# ---------------------------------------------------------------------------
+
+def _coerce_window_param(value, name, minimum=None):
+    """把窗口参数规范化为整数；非法值抛 ``ValueError``。``minimum=None`` 不限制下界。"""
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"{name} 必须是整数，收到 {value!r}。")
+    if isinstance(value, (int, np.integer)):
+        result = int(value)
+    else:
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"{name} 必须是整数，收到 {value!r}。") from None
+        if not math.isfinite(numeric) or not numeric.is_integer():
+            raise ValueError(f"{name} 必须是整数，收到 {value!r}。")
+        result = int(numeric)
+    if minimum is not None and result < minimum:
+        raise ValueError(f"{name} 必须 >= {minimum}，收到 {value!r}。")
+    return result
+
+
+def _track_frames(source, state):
+    """逐帧转发帧源并把帧源异常记入 ``state["error"]``（不包装、原样重抛）。
+
+    同时保证消费结束或提前关闭时关闭底层迭代器（若支持 ``close``），
+    让上游生成器/Adapter 能及时释放帧源资源。
+    """
+    iterator = None
+    try:
+        iterator = iter(source)
+        while True:
+            try:
+                frame = next(iterator)
+            except StopIteration:
+                return
+            yield frame
+    except GeneratorExit:
+        raise
+    except BaseException as exc:
+        if state["error"] is None:
+            state["error"] = exc
+        raise
+    finally:
+        close = getattr(iterator, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+
+def _close_quietly(generator):
+    close = getattr(generator, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def _fallback_stream_image_payload(
+    first_rgb,
+    video_path,
+    temp_dir,
+    side,
+    token,
+    total,
+    start,
+    fps_float,
+    source_fps,
+    total_frames_exact,
+    exc,
+):
+    """编码侧失败：删除半成品，用首帧缓存保存降级 PNG；PNG 也失败时返回 error payload。"""
+    if isinstance(exc, EncoderUnavailable):
+        code = "encoder_missing"
+        logger.warning("AdaptiveTile video compare encoder unavailable: %s", exc)
+    else:
+        code = "encode_failed"
+        logger.warning("AdaptiveTile video compare encoding failed: %s", exc)
+    _remove_quietly(video_path)
+    try:
+        ref = _save_png(first_rgb, temp_dir, side, token, index=0)
+    except Exception as png_exc:
+        logger.warning("AdaptiveTile video compare fallback PNG failed: %s", png_exc)
+        return {
+            "kind": "error",
+            "code": code,
+            "message": "Video preview unavailable",
+            "start": int(start),
+            "total": int(total),
+            "total_frames_exact": bool(total_frames_exact),
+            "frame_count": 0,
+            "truncated": True,
+        }
+    payload = _image_payload(
+        ref,
+        int(total),
+        fallback={"code": code, "message": "Video preview unavailable"},
+        start=int(start),
+    )
+    payload.update({
+        "fps": fps_float,
+        "source_fps": dict(source_fps),
+        "frame_count": 1,
+        "truncated": bool(start > 0 or start + 1 < total),
+        "total_frames_exact": bool(total_frames_exact),
+    })
+    return payload
+
+
+def build_window_media_stream(
+    frames,
+    side,
+    fps,
+    *,
+    total,
+    total_frames_exact,
+    start,
+    width,
+    height,
+    expected_frame_count,
+    temp_dir=None,
+    crf=DEFAULT_CRF,
+    progress=None,
+):
+    """为 VIDEO 对比节点的一侧构建 payload v2（2.7.0 流式路径，单次遍历）。
+
+    与 :func:`build_window_media` 的区别：
+      - ``frames`` 是**单次遍历**的 uint8 RGB 帧流（已合成/旋转/裁剪），严格
+        ``(height, width, 3)``；不缩放、不重读源、不物化整窗帧缓存；
+      - 首帧用于单帧 PNG 与编码失败降级缓存（``copy``），仅编码期间持有，
+        成功或返回前释放；
+      - **帧源异常原样向上抛出**（不降级 PNG、不改写 code/message）；仅编码侧
+        异常（``EncoderUnavailable`` / ``EncodeError`` 等）降级为首帧 PNG。
+    """
+    fps_rate = coerce_positive_fps(fps)
+    start = _coerce_window_param(start, "start", minimum=0)
+    width = _coerce_window_param(width, "width", minimum=1)
+    height = _coerce_window_param(height, "height", minimum=1)
+    expected_frame_count = _coerce_window_param(
+        expected_frame_count, "expected_frame_count", minimum=0
+    )
+    total = _coerce_window_param(total, "total")
+    if total <= 0:
+        return {"kind": "empty"}
+
+    fps_float = float(fps_rate)
+    source_fps = {
+        "numerator": int(fps_rate.numerator),
+        "denominator": int(fps_rate.denominator),
+    }
+    exact_flag = bool(total_frames_exact)
+
+    frame_state = {"error": None}
+    tracked = _track_frames(frames, frame_state)
+    try:
+        try:
+            first = next(tracked)
+        except StopIteration:
+            return {
+                "kind": "error",
+                "code": "empty_frames",
+                "message": "VIDEO 预览窗口没有可编码帧。",
+                "start": int(start),
+                "total": int(total),
+                "total_frames_exact": exact_flag,
+                "frame_count": 0,
+                "truncated": True,
+            }
+
+        # 首帧契约错误属于内部错误，直接向上抛 EncodeError，不降级 PNG。
+        try:
+            _validate_rgb24_frame(first, width, height)
+        except EncodeError:
+            raise
+
+        try:
+            second = next(tracked)
+        except StopIteration:
+            second = None
+
+        if temp_dir is None:
+            temp_dir = _default_temp_dir()
+        token = uuid.uuid4().hex[:12]
+
+        if second is None:
+            # 单帧：直接 PNG，不启动编码器。
+            try:
+                os.makedirs(temp_dir, exist_ok=True)
+                ref = _save_png(first, temp_dir, side, token)
+            except Exception as exc:
+                logger.warning("AdaptiveTile video compare PNG preview failed: %s", exc)
+                return {
+                    "kind": "error",
+                    "code": "preview_failed",
+                    "message": str(exc),
+                    "start": int(start),
+                    "total": int(total),
+                    "total_frames_exact": exact_flag,
+                    "frame_count": 0,
+                    "truncated": True,
+                }
+            payload = _image_payload(ref, int(total), start=int(start))
+            payload.update({
+                "fps": fps_float,
+                "source_fps": dict(source_fps),
+                "frame_count": 1,
+                "truncated": bool(start > 0 or start + 1 < total),
+                "total_frames_exact": exact_flag,
+            })
+            return payload
+
+        # 连续编码路径：首帧副本仅用于编码失败时的 PNG 降级。
+        first_for_fallback = np.array(first, copy=True)
+        video_filename = f"{TEMP_PREFIX}_{side}_{token}.mp4"
+        video_path = os.path.join(temp_dir, video_filename)
+
+        def _report_progress(written):
+            if not callable(progress):
+                return
+            try:
+                progress(written, int(expected_frame_count))
+            except Exception:
+                pass
+
+        stream_frames = itertools.chain((first, second), tracked)
+        try:
+            os.makedirs(temp_dir, exist_ok=True)
+            encoded = encode_rgb24_sequence(
+                stream_frames,
+                video_path,
+                fps_rate,
+                width,
+                height,
+                crf=crf,
+                progress=_report_progress,
+            )
+        except Exception as exc:
+            source_error = frame_state["error"]
+            if source_error is not None:
+                # 帧源异常：清理已在 encode_rgb24_sequence 内完成，原样重抛。
+                if exc is source_error:
+                    raise
+                raise source_error
+            # 仅编码侧异常进入首帧 PNG 降级。
+            return _fallback_stream_image_payload(
+                first_for_fallback,
+                video_path,
+                temp_dir,
+                side,
+                token,
+                total,
+                start,
+                fps_float,
+                source_fps,
+                exact_flag,
+                exc,
+            )
+
+        # 编码成功：释放首帧缓存与中间引用后再组装 payload。
+        stream_frames = None
+        first_for_fallback = None
+        first = None
+        second = None
+
+        return {
+            "kind": "video",
+            "filename": video_filename,
+            "subfolder": "",
+            "type": "temp",
+            "width": int(width),
+            "height": int(height),
+            "source_width": int(width),
+            "source_height": int(height),
+            "downscaled": False,
+            "fps": fps_float,
+            "source_fps": dict(source_fps),
+            "frame_count": int(encoded),
+            "duration": round(float(Fraction(int(encoded)) / fps_rate), 6),
+            "start": int(start),
+            "total": int(total),
+            "truncated": bool(start > 0 or start + int(encoded) < total),
+            "mixed_sizes": False,
+            "total_frames_exact": exact_flag,
+        }
+    finally:
+        _close_quietly(tracked)

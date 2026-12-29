@@ -4,12 +4,15 @@
   - 输入 ``video_a`` / ``video_b`` 仅接受 ``VIDEO``（每侧单个 VIDEO 对象）；
   - 输出同名槽位原样透传原始 VIDEO 对象（不重新封装、不复制）；未连接侧返回
     ``[None]``；预览解码 / 编码失败不影响透传输出；
-  - 预览按每侧源视频帧率编码，``preview_start`` 为每侧源视频帧序号（从 1 开始，
+  - 预览按每侧源视频帧率流式生成，``preview_start`` 为每侧源视频帧序号（从 1 开始，
     越界夹到最后一帧）；联动播放按预览窗口相对时间同步，不承诺源视频绝对时间对齐；
-  - 解码只走 ``as_trimmed()`` 窗口裁剪，并按 RGB float32 解码张量预算收紧窗口；
-    不使用整段 ``get_components()`` 兜底；
+  - 预览走有效视频 Adapter：``VideoFromFile`` 直接读取有界流、``VideoFromComponents``
+    直接按帧切片（``VideoFromList`` 与其他未注册类型返回 ``streaming_unavailable``）；
+    保留源有效分辨率（旋转 + 裁剪后），逐帧解码 / Alpha 黑底合成 / uint8 持续编码，
+    不物化整窗帧缓存、不再有 768 MiB 整窗预算；
   - 预览 payload 复用 v2 结构（``UI_KEY = "adaptive_video_compare"``），在单侧
-    结构上增加 ``source_fps`` 有理数与实际解码帧数等 VIDEO 元数据。
+    结构上增加 ``source_fps`` 有理数、``total_frames_exact``、实际解码帧数等 VIDEO
+    诊断字段；``truncated`` 保留 2.6.0 兼容语义（基于 metadata 估算 ``total``）。
 """
 
 from __future__ import annotations
@@ -130,9 +133,11 @@ class AdaptiveTileVideoCompare:
     OUTPUT_IS_LIST = (True, True)
     CATEGORY = "Adaptive Tile"
     DESCRIPTION = (
-        "在节点内对比两段原生 VIDEO（滑动 / 左右 / 上下），预览使用每侧源视频帧率，"
-        "preview_start 按各自源视频帧序号定位；输出槽原样透传 A / B 两侧 VIDEO 对象"
-        "（API 名 video_a 与 video_b），支持带音频视频完整透传。"
+        "在节点内对比两段原生 VIDEO（滑动 / 左右 / 上下），预览按每侧源视频帧率流式解码并保留"
+        "源有效分辨率（旋转 / 裁剪后，不缩放）；preview_start 按各自源视频帧序号定位；支持 "
+        "Load Video（VideoFromFile）与 CreateVideo 默认 codec=\"none\" 的 VideoFromComponents，"
+        "VideoFromList 需改用默认 codec 或落盘后 Load Video；输出槽原样透传 A / B 两侧 VIDEO "
+        "对象（API 名 video_a 与 video_b），支持带音频视频完整透传。"
     )
     SEARCH_ALIASES = [
         "video compare", "compare video", "video comparer", "side by side video",
