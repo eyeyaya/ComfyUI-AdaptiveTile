@@ -57,18 +57,21 @@ SEQUENCE_TTL_SECONDS = 86400
 SEQUENCE_CLEANUP_INTERVAL_SECONDS = 3600
 SUPPORTED_CHANNELS = (1, 2, 3, 4)
 
-# 文件名安全模式（完整锚定匹配）：新 PNG 序列 / 历史遗留 MP4 / 历史遗留 PNG。
+# 文件名安全模式（完整锚定匹配）：新 PNG 序列 / VIDEO 当前 MP4 / 历史遗留 PNG。
 _RUN_ID_PATTERN = re.compile(r"^[0-9a-f]{12}$")
 _SEQUENCE_FILENAME_PATTERN = re.compile(
     r"^adaptive_compare_[0-9a-f]{12}_[ab]_[0-9]{4,}\.png$"
 )
-_LEGACY_MP4_FILENAME_PATTERN = re.compile(r"^adaptive_compare_[ab]_[0-9a-f]{12}\.mp4$")
+# 当前 AdaptiveTileVideoCompare 的 build_window_media_stream() 仍生成同名 MP4，
+# 清理时一并覆盖；保留旧名别名以免破坏外部引用。
+_VIDEO_MP4_FILENAME_PATTERN = re.compile(r"^adaptive_compare_[ab]_[0-9a-f]{12}\.mp4$")
+_LEGACY_MP4_FILENAME_PATTERN = _VIDEO_MP4_FILENAME_PATTERN
 _LEGACY_PNG_FILENAME_PATTERN = re.compile(
     r"^adaptive_compare_[ab](_[0-9]{2,})?_[0-9a-f]{12}\.png$"
 )
 
 _ENCODER_STATUS = None
-_SEQUENCE_CLEANUP_LAST = None
+_SEQUENCE_CLEANUP_LAST_BY_DIR = {}
 
 
 class EncoderUnavailable(RuntimeError):
@@ -146,7 +149,7 @@ def coerce_positive_fps(value):
 
 
 def validate_preview_start(value):
-    """校验预览起始帧（从 1 开始的正整数）；None 返回默认值 1。"""
+    """校验预览起始帧（1 到 MAX_PREVIEW_START 的正整数）；None 返回默认值 1。"""
     if value is None:
         return MIN_PREVIEW_START
     if isinstance(value, bool):
@@ -164,9 +167,9 @@ def validate_preview_start(value):
             f"preview_start 必须是 >= {MIN_PREVIEW_START} 的整数，收到 {value!r}。"
         )
     result = int(numeric)
-    if result < MIN_PREVIEW_START:
+    if not (MIN_PREVIEW_START <= result <= MAX_PREVIEW_START):
         raise ValueError(
-            f"preview_start 必须 >= {MIN_PREVIEW_START}，收到 {value!r}。"
+            f"preview_start 必须在 {MIN_PREVIEW_START}–{MAX_PREVIEW_START} 之间，收到 {value!r}。"
         )
     return result
 
@@ -491,11 +494,13 @@ def encode_rgb24_sequence(
                 container.mux(packet)
         except Exception as exc:
             raise EncodeError(f"视频编码刷新失败：{exc}") from exc
+        # 先摘除句柄再 close：close 本身抛错时不会让外层清理路径重复 close 同一容器。
+        closing = container
+        container = None
         try:
-            container.close()
+            closing.close()
         except Exception as exc:
             raise EncodeError(f"编码容器关闭失败：{exc}") from exc
-        container = None
         return written
     except BaseException:
         # 清理异常一律只记 warning，绝不覆盖正在传播的原始异常。
@@ -719,14 +724,13 @@ def build_image_sequence(
 
 def reset_sequence_cleanup_throttle():
     """重置每进程清理节流状态（主要供测试 / 阶段验证使用）。"""
-    global _SEQUENCE_CLEANUP_LAST
-    _SEQUENCE_CLEANUP_LAST = None
+    _SEQUENCE_CLEANUP_LAST_BY_DIR.clear()
 
 
 def _is_sequence_cleanup_candidate(name):
     return bool(
         _SEQUENCE_FILENAME_PATTERN.fullmatch(name)
-        or _LEGACY_MP4_FILENAME_PATTERN.fullmatch(name)
+        or _VIDEO_MP4_FILENAME_PATTERN.fullmatch(name)
         or _LEGACY_PNG_FILENAME_PATTERN.fullmatch(name)
     )
 
@@ -745,12 +749,13 @@ def cleanup_expired_sequences(
     安全边界（规格 §6.3）：``temp_dir`` 只接受调用方传入的、已确认的 ComfyUI
     临时目录；不存在、非目录（含指向目录的符号链接）时不创建、不回退上层，直接
     返回 0；只扫描顶层、只删普通文件（``lstat`` / ``follow_symlinks=False``）、
-    文件名完整匹配新 PNG / 遗留 MP4 / 遗留 PNG（旧序号 ``[0-9]{2,}``）之一、
+    文件名完整匹配新 PNG / VIDEO MP4 / 遗留 PNG（旧序号 ``[0-9]{2,}``）之一、
     仅 ``mtime < now - ttl_seconds``、跳过当前 ``keep_run_id``、删除失败仅
-    warning。每进程最多每 ``SEQUENCE_CLEANUP_INTERVAL_SECONDS`` 扫描一次
-    （``reset_sequence_cleanup_throttle()`` 可重置；``now`` 可注入）。
+    warning。每个 ``temp_dir`` 目录最多每 ``SEQUENCE_CLEANUP_INTERVAL_SECONDS``
+    扫描一次，且只在 ``scandir`` 成功完成后记录节流时间（瞬时 I/O 异常不会
+    让接下来一小时都跳过清理）；``reset_sequence_cleanup_throttle()`` 可重置，
+    ``now`` 可注入。
     """
-    global _SEQUENCE_CLEANUP_LAST
     try:
         if temp_dir is None:
             return 0
@@ -771,7 +776,8 @@ def cleanup_expired_sequences(
             current = time.time() if now is None else float(now)
         except (TypeError, ValueError):
             return 0
-        last = _SEQUENCE_CLEANUP_LAST
+        dir_key = os.path.normcase(os.path.abspath(path))
+        last = _SEQUENCE_CLEANUP_LAST_BY_DIR.get(dir_key)
         if last is not None:
             try:
                 elapsed = current - last
@@ -779,7 +785,6 @@ def cleanup_expired_sequences(
                 elapsed = None
             if elapsed is not None and 0 <= elapsed < SEQUENCE_CLEANUP_INTERVAL_SECONDS:
                 return 0
-        _SEQUENCE_CLEANUP_LAST = current
         try:
             cutoff = current - float(ttl_seconds)
         except (TypeError, ValueError):
@@ -810,6 +815,8 @@ def cleanup_expired_sequences(
                         getattr(entry, "name", "?"),
                         exc,
                     )
+        # 仅在 scandir 成功完成后记录节流时间，避免瞬时 I/O 异常导致一小时跳过清理。
+        _SEQUENCE_CLEANUP_LAST_BY_DIR[dir_key] = current
         return removed
     except Exception as exc:  # 清理永不抛出，绝不影响节点结果。
         logger.warning("AdaptiveTile sequence cleanup failed: %s", exc)

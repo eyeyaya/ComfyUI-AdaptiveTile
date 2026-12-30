@@ -9,7 +9,7 @@ ComfyUI 的 List 机制（execution.py 的 map_node_over_list / merge_result_dat
 
 本文件用一个忠实的轻量执行器模拟上述规则，导入插件真实的 __init__.py
 注册表并跑通 batch / list 两条工作流，覆盖：
-  - 7 个节点注册、显示名、FUNCTION / RETURN_TYPES / List 声明一致性
+  - 8 个节点注册、显示名、FUNCTION / RETURN_TYPES / List 声明一致性
   - Batch / List 完整工作流（含模拟采样节点）：List 链路逐块调用采样器，
     输出与 Batch 链路逐像素一致
   - SplitList 的标量输出（tile_info / info）被包装/解包后仍只向下游提供

@@ -1,6 +1,6 @@
 # Adaptive Tile 使用说明与交互细节
 
-本文档补充 [README](../README.md) 里没有展开的操作细节，重点说明**图像对比查看器的手势 / 快捷键与列表支持**、**2.4 多帧视频预览与同步播放器**、**2.6 原生 VIDEO 对比节点（`AdaptiveTileVideoCompare`）与 2.7 逐帧流式 VIDEO 预览（源分辨率、无整窗预算、单帧资源预检）**、**2.8 IMAGE 原始分辨率 PNG 帧序列预览、按需加载缓存与 1:1 源像素模式**、**两种颜色匹配节点的适用场景与参数含义**、**2.0 迁移指南、2.1 升级、2.2 对比节点列表支持、2.2.1 界面优化、2.3 颜色匹配统一入口、2.3.1 预览生命周期修正、2.4.2 媒体边界修正与 2.5 对比查看器交互升级**，以及常见问题的排查方式。适用于插件 2.8.0 及后续版本（各版本变更见 [README 更新日志](../README.md#更新日志)，接口与工作流迁移见 [§7](#7-20-迁移指南)）。
+本文档补充 [README](../README.md) 里没有展开的操作细节，重点说明**图像对比查看器的手势 / 快捷键与列表支持**、**2.4 多帧视频预览与同步播放器**、**2.6 原生 VIDEO 对比节点（`AdaptiveTileVideoCompare`）与 2.7 逐帧流式 VIDEO 预览（源分辨率、无整窗预算、单帧资源预检）**、**2.8 IMAGE 原始分辨率 PNG 帧序列预览、按需加载缓存与 1:1 源像素模式（2.8.1 补丁修复）**、**两种颜色匹配节点的适用场景与参数含义**、**2.0 迁移指南、2.1 升级、2.2 对比节点列表支持、2.2.1 界面优化、2.3 颜色匹配统一入口、2.3.1 预览生命周期修正、2.4.2 媒体边界修正与 2.5 对比查看器交互升级**，以及常见问题的排查方式。适用于插件 2.8.1 及后续版本（各版本变更见 [README 更新日志](../README.md#更新日志)，接口与工作流迁移见 [§7](#7-20-迁移指南)）。
 
 ## 目录
 
@@ -10,7 +10,7 @@
 - [4. 图像颜色匹配（AdaptiveTileImageColorMatch）](#4-图像颜色匹配adaptivetileimagecolormatch)
 - [5. 示例工作流说明](#5-示例工作流说明)
 - [6. 常见问题（FAQ）](#6-常见问题faq)
-- [7. 迁移指南：2.0 迁移、2.1 升级、2.2 对比节点列表、2.3 颜色匹配统一、2.4 视频预览、2.6 原生 VIDEO 对比、2.7 流式预览与 2.8 PNG 帧序列 / 1:1 模式](#7-20-迁移指南)
+- [7. 迁移指南：2.0 迁移、2.1 升级、2.2 对比节点列表、2.3 颜色匹配统一、2.4 视频预览、2.6 原生 VIDEO 对比、2.7 流式预览与 2.8 PNG 帧序列 / 1:1 模式（2.8.1 补丁）](#7-20-迁移指南)
 
 ## 1. 图像对比查看（AdaptiveTileCompare）交互说明
 
@@ -202,7 +202,7 @@
 | 缩放与平移 | 否 | 仅为当前页面会话内的临时状态，重新加载页面后回到 1× / 居中 |
 | 当前播放位置 / 播放状态 | 否 | 不自动播放；页面重新加载、断线或重新运行后回到起点。同一会话内调参重跑且该侧视频文件未变时保留当前播放器状态；视频文件变化时停止播放并从头开始 |
 | 播放速度 / 循环开关 | 否 | 播放速度档位为 `0.25× / 0.5× / 1× / 2× / 4×`，是当前页面会话内的临时状态，重新加载页面后回到 `1×`；循环开关默认开启，重新加载页面或重新载入工作流后恢复开启 |
-| 当前批次索引（图像翻页型 / v1 兼容 / 2.8.0 PNG 帧序列） | 否 | 重新加载页面后回到第 1 帧；同一会话内调参重跑且该侧帧数未变时保留当前帧（联动状态下任一侧帧数变化则两侧归 0）；PNG 帧序列按帧序号记录，预读缓存不持久化 |
+| 当前批次索引（图像翻页型 / v1 兼容 / 2.8.0 PNG 帧序列） | 否 | 重新加载页面后回到第 1 帧；同一会话内调参重跑且该侧帧数与起点均未变时保留当前帧（2.8.1 起播放条与序列时钟同步到该帧，按新 `fps` 计算；联动状态下任一侧帧数变化或 `preview_start` 变化则两侧归 0）；PNG 帧序列按帧序号记录，预读缓存不持久化 |
 | 联动 / 独立开关（`linked`） | 是，保存在节点 properties | 默认开启，重新打开工作流后恢复；两侧都至少有 2 帧（视频或 PNG 帧序列）时生效 |
 | 独立态主控侧（`masterSide`） | 是，保存在节点 properties | 默认 A 侧；在独立态点击播放条 `A` / `B` 徽标切换，重新打开工作流后恢复 |
 | 显示倍率模式（`scaleMode`，2.8.0） | 是，保存在节点 properties（与对比模式等同一状态键） | `fit`（适应，默认）/ `pixel`（1:1 源像素）；仅 `AdaptiveTileCompare`（`pixelScale=true`）支持并显示切换按钮，VIDEO 节点始终为适应模式；重新打开工作流后恢复，旧工作流缺省为 `fit`；切换时重置 zoom / 平移，不改变当前帧与对比模式 |
@@ -747,3 +747,18 @@ LoadImage
 4. **画布缩放换算（阶段 4 实测修复）**：ComfyUI 0.50.0 页面中节点挂载在带 `transform: matrix3d(...)` 的 `lg-node` 画布容器下（实测 `k = 屏幕宽 / 布局宽` 约 0.75–0.86），`getBoundingClientRect()` 与指针事件为屏幕像素，而内联尺寸与 `translate3d(px)` 为本地 CSS 像素；新增 `clientScale()`（`Stage boundingRect.width / offsetWidth`，无效回退 1），在 `pixelViewMetrics`、`clampView`（fit 伸缩范围）、`zoomAt`（光标锚点）与指针平移位移中统一除以 `k`；无缩放环境 `k = 1` 行为不变。实测 1:1 `zoom = 1`：A 侧 1024² 屏幕宽 `1024 × k`、B 侧 4096² 为 4 倍；光标缩放锚点漂移 ≤ 1 源像素；拖动 80 / 40 屏幕像素图像位移 80 / 40；`zoom = 0.5` 内联 512 / 2048px 且锚点不漂移。
 5. **测试与门禁**：全量单测 **420 项**（`tests/test_compare_viewer.py` 56、`tests/test_media_preview.py` 74、`tests/test_video_compare.py` 85，其余既有文件不变），`scripts/ui_smoke/run.py` + `harness.html` 重写为 v3 PNG 序列 fixtures（中英文各 **138 / 138**，新增 §10.2 第 1–8 项与 §10.3 全用例，含慢帧、缺帧 stale、混合尺寸、RGBA、1024² / 4096² 大尺寸、缓存跨代命中、三后端错误码文案与单侧错误隔离、1:1 尺寸 / 缩放 / 复位 / 混合尺寸切帧 / VIDEO 隐藏按钮）；`scripts/comfyui_smoke_test.py` 断言 v3 PNG 序列（含 `/view` 像素回读与单侧错误隔离，Range 206 移至 VIDEO 段）；`scripts/release_check.py` 全 PASS（`Ran 420 tests ... OK (skipped=7)`，跳过项为 5 项真实 ComfyUI 契约 + 2 项 Windows 无符号链接权限用例；UI 冒烟 zh / en 各 138 / 138）；带 `PYTHONPATH=D:/workspaced/ComfyUI` 运行 `tests/test_video_compare.py` 85 项全过。
 6. **真实验收与性能实测（阶段 4，2026-12-30）**：同步插件副本并重启本机 ComfyUI 0.50.0 后 `comfyui_smoke_test.py` 12/12、`stage2_smoke.py` 15/15、`check_comfyui_extra.py` 2/2；新增 `scripts/real_ui_e2e_2_8_0.py` 真实浏览器 E2E **40/40**（9 帧 1024² + 9 帧 4096² 工作流：预览尺寸、1:1 切换尺寸、锚点、拖动、复位、播放 / 逐帧 / 短侧停末帧、下载 PNG 尺寸与像素 / Alpha、RGBA 半透明、混合尺寸、失效重跑、300 帧长序列拖动平均 9.14 ms / 最大 10.9 ms、缓存驻留 ≤ 4 / 预取 ≤ 2、播放在 1.6 s 前进 37 帧且堆增长 0.23 MiB）；VIDEO 4K 回归 `scripts/real_ui_e2e_2_7_0.py` 32/32 保持通过。后端基准（`scripts/bench_2_8_0/bench_image_sequence.py`，2.8.0 PNG 对比 2.7.1 MP4）：9×1024² RGB 0.85 s / 15.09 MiB vs 0.38 s / 0.21 MiB；9×4096² RGBA 17.07 s / 317.34 MiB vs 10.97 s / 0.38 MiB；60×2048² RGB 22.38 s / 393.88 MiB vs 7.01 s / 0.93 MiB；300×1080p RGB 58.15 s / 982.19 MiB vs 16.87 s / 1.14 MiB；每帧平均 93 / 1889 / 373 / 194 ms；后端峰值内存低于旧 MP4 路径（如 60×2048² +85.3 MiB vs +404.2 MiB）。临时值复核结果：`SEQUENCE_TTL_SECONDS = 86400`、`SEQUENCE_CLEANUP_INTERVAL_SECONDS = 3600`、`SEQUENCE_CACHE_LIMIT = 4`、`SEQUENCE_PREFETCH_LIMIT = 2`、`PIXEL_ZOOM_MIN = 0.25` 保持不变（300×1080p 单侧约 0.96 GiB，TTL 24 小时自动回收）。实测明细见 `artifacts/2.8.0_bench/`（工作区）。
+
+### 7.19 2.8.1 评审批次 A 修复（补丁版本）
+
+2.8.1 只修复 2.8.0 独立代码评审中确认的缺陷与边界细节（批次 A），**节点接口、payload v3 字段、1:1 交互语义与 VIDEO 链路保持不变**；批次 B（`reference` 分支不整图缩放、容量上限、量化口径统一、`seek` 回退、`finishScrub` / `ResizeObserver` 等）留待后续版本。规格基线与 2.8.0 相同（v1.2.2）。
+
+1. **P1-1 序列时钟同步**：`web/compare_viewer.js` 的 `setPayload()` 新增覆盖 a / b 两侧的 `startChanged`；重跑后帧数与起点均未变时保留当前索引，并在 `state.payload` 替换与 `rebuildAdapters()` 之后按「主控侧当前帧 / `timelineFps()`」同步 `clockTime / anchorTime / anchorWall`（`fps` 变化时用新值）；`preview_start` 变化强制归零。修复「重跑后角标 5/10、播放条 1/10、播放或步进跳回开头」。`ui_smoke` 新增 3 项行为用例：「payload replacement syncs sequence clock to retained index with new fps」「preview_start change resets index and sequence clock」「prefetch failure does not occupy sequence cache slot」。
+2. **P1-2 overlap 增益限幅补偿**：`tile_color_match.py` 保留 `gain_raw` / `bias_raw`，`gain_clamped = gain_raw.clamp(1/GAIN_LIMIT, GAIN_LIMIT)`，`bias_adj = (gain_raw − gain_clamped) × tile_mu + bias_raw`（`tile_mu` 为参与校正块均值），再 `gain = 1 + (gain_clamped − 1) × strength`、`bias = bias_adj × strength`；块均值与未钳制解一致，仅标准差受增益限幅影响；触发时 info 追加「增益已限幅并按块均值补偿偏置」。
+3. **P1-4 生命周期竞态**：`onNodeCreated` / `onConfigure` 保存定时器句柄 `__atcCreateTimer` / `__atcConfigureTimer`；`onExecuted` 清 configure 定时器；`onRemoved` 置 `__atcRemoved = true` 并清两个句柄；`onNodeCreated` 复位标志（兼容撤销删除复用节点对象）；回调内检查 `__atcRemoved`。
+4. **P2-6 / P2-7 前端缓存与显隐**：预取 `onerror` 只 `loader.prefetch.delete(request.requestId)`，不再写 `cache` 的 `failed` 占位（失败不占 4 个缓存槽位）；`commitDisplay()` 复用 `applySequenceDisplay()` 的活动布局判定，仅更新当前显示的 `<img>`，删除 `sideImageElements`。
+5. **P2-8 非有限强度拦截**：`image_color_match.py` 双路导入 `node_utils.validate_unit_interval()` 校验 `strength`（拒绝 NaN / inf / bool / 越界；此前 `min(1.0, nan)` 静默变成 `1.0`）；未知 `method` 回退 `mean_std` 不变。
+6. **P2-11 List 截断范围**：`tile_color_match.py` 用 `modified_flags` 记录实际校正块，List 分支的 `aminmax` 与 `clamp(0, 1)` 仅覆盖这些块，跳过块继续复用原视图（仍为同一对象引用）且不被裁掉合法 >1 数值。
+7. **P2-10 / P3-14 媒体与 VIDEO 边界**：`validate_preview_start()` 增加 `MAX_PREVIEW_START = 1000000` 上界（报错「preview_start 必须在 1–1000000 之间」）；`encode_rgb24_sequence()` 在 `close()` 前把 `container` 换到局部变量并置 `None`，`close()` 抛错时外层清理不重复关闭；`video_preview.py` 的 `_read_trim_window` 拒绝 `bool`，`_OrientationReader` 增加 `close()` 并在 `metadata()` 与 `_generate_frames()` 的 `finally` 中调用；不支持类型文案「2.7.0 仅支持…」改为「当前仅支持…」（本批次不动 `container.seek()`，留待批次 B）。
+8. **P2-5 清理节流与覆盖**：`_SEQUENCE_CLEANUP_LAST` 改为按规范化 `temp_dir` 键的字典 `_SEQUENCE_CLEANUP_LAST_BY_DIR`，且仅在 `scandir` 成功完成后记录；`_LEGACY_MP4_FILENAME_PATTERN` 重命名为 `_VIDEO_MP4_FILENAME_PATTERN`（旧名保留为别名），注释更正为该模式同时匹配当前 VIDEO 预览 MP4；`video_compare_viewer.py` 运行后调用 `cleanup_expired_sequences(temp_dir, keep_run_id=None)`。
+9. **P3-15 文档 / 测试细节**：单测注释 7→8 个节点、`comfyui_smoke_test.py` 标签「2.3 节点接口」→「2.8 节点接口」、MP4 顶层 box 顺序解析（逐 4 字节读取 `size`/`type` 与 64 位扩展长度，不再对二进制整体 `find`）、`test_media_preview.py` 动态加载模块名统一。
+10. **验证（2026-12-31）**：`release_check.py` 全 PASS（单测 **426 项** OK skipped=7，UI 冒烟 zh / en 各 **141 / 141**，`node --check`）；带 `PYTHONPATH=D:/workspaced/ComfyUI` 的 `test_video_compare.py` **86 项**全过；真实 ComfyUI 0.50.0（重新同步副本并重启）`comfyui_smoke_test.py` **12 / 12**、`stage2_smoke.py` **15 / 15**、`check_comfyui_extra.py` **2 / 2**；真实浏览器 E2E `scripts/real_ui_e2e_2_8_0.py` **40 / 40**（300 帧跳帧 avg 10.15 ms / max 13.4 ms、缓存 ≤ 4、堆 +0.24 MiB）、VIDEO 4K 回归 `scripts/real_ui_e2e_2_7_0.py` **32 / 32**。证据归档于工作区 `artifacts/2.8.1_bench/`。

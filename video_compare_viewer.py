@@ -162,6 +162,9 @@ class AdaptiveTileVideoCompare:
             "a": _build_side(video_a_obj, "a", start_value, temp_dir, reporter),
             "b": _build_side(video_b_obj, "b", start_value, temp_dir, reporter),
         }
+        # 纯 VIDEO 工作流也顺带清理过期的 adaptive_compare_* 预览（含本节点生成的 MP4）；
+        # 新生成的 MP4 mtime≈now，不会被 24h TTL 误删；清理永不抛出，不影响透传。
+        media_preview.cleanup_expired_sequences(temp_dir, keep_run_id=None)
         return {
             "ui": {UI_KEY: [payload]},
             "result": (

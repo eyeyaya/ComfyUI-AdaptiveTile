@@ -2213,7 +2213,10 @@ class TestPhase21StreamSourceAdapter(unittest.TestCase):
         expect(stub, "metadata_failed", "missing_trim_api")
 
         # trim 非法值 / 调用抛错 → invalid_trim_window
-        for bad_trim in ((1.0,), ("a", 1), (float("nan"), 0), (float("inf"), 0), (-0.1, 0), (0, -1), None, 1.0):
+        for bad_trim in (
+            (1.0,), ("a", 1), (float("nan"), 0), (float("inf"), 0),
+            (-0.1, 0), (0, -1), (True, 0), (0, False), None, 1.0,
+        ):
             stub = _phase21_stream_video(self.base, trim=bad_trim)
             expect(stub, "metadata_failed", "invalid_trim_window")
         stub = _phase21_stream_video(self.base)
@@ -2438,6 +2441,19 @@ class TestPhase21StreamSourceAdapter(unittest.TestCase):
             self.assertTrue(np.array_equal(frames[0].image_rgb, self.base_raw[0]))
         finally:
             vp.ADAPTER_REGISTRY.pop(_Phase21RegisteredStreamVideo, None)
+
+    def test_orientation_reader_close_releases_c_resources(self):
+        reader = vp._OrientationReader()
+        graph, encoder, reformatter = (
+            unittest.mock.Mock(), unittest.mock.Mock(), unittest.mock.Mock()
+        )
+        reader._graph, reader._encoder, reader._reformatter = graph, encoder, reformatter
+        reader.close()
+        for obj in (graph, encoder, reformatter):
+            obj.close.assert_called_once_with()
+        self.assertIsNone(reader._graph)
+        self.assertIsNone(reader._encoder)
+        self.assertIsNone(reader._reformatter)
 
 
 def _phase21_components_images(count, height, width, channels=3, dtype="float32", seed=5):

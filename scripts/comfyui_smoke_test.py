@@ -475,7 +475,7 @@ def main():
                 raise AssertionError(f"{removed_name} 仍被注册")
         return "输入/输出/弃用槽位/resample_method/统一 Merge/统一 ColorMatch/Compare 列表声明/VIDEO Compare 接口"
 
-    check("2.3 节点接口（/object_info）", check_interface)
+    check("节点接口（/object_info，8 节点）", check_interface)
 
     def check_registration():
         missing = []
@@ -813,7 +813,30 @@ def main():
             raise AssertionError(f"/view 未声明 Accept-Ranges: bytes：{accept_ranges}")
         with urllib.request.urlopen(view_url, timeout=30) as response:
             full = response.read()
-        if full.find(b"moov") < 0 or full.find(b"mdat") < 0 or full.find(b"moov") > full.find(b"mdat"):
+        # 解析顶层 MP4 box header（避免 payload 中出现 "moov"/"mdat" 字节造成误判）。
+        def _top_level_boxes(data):
+            pos = 0
+            total = len(data)
+            while pos + 8 <= total:
+                box_size = int.from_bytes(data[pos:pos + 4], "big")
+                box_type = data[pos + 4:pos + 8]
+                header = 8
+                if box_size == 1:
+                    if pos + 16 > total:
+                        break
+                    box_size = int.from_bytes(data[pos + 8:pos + 16], "big")
+                    header = 16
+                elif box_size == 0:
+                    box_size = total - pos
+                if box_size < header or pos + box_size > total:
+                    break
+                yield box_type, pos
+                pos += box_size
+
+        boxes = list(_top_level_boxes(full))
+        moov_at = next((pos for kind, pos in boxes if kind == b"moov"), None)
+        mdat_at = next((pos for kind, pos in boxes if kind == b"mdat"), None)
+        if moov_at is None or mdat_at is None or moov_at > mdat_at:
             raise AssertionError("VIDEO 预览 MP4 的 moov 不在 mdat 之前（faststart 未生效）")
         if not partial:
             raise AssertionError("/view Range 请求返回空数据")

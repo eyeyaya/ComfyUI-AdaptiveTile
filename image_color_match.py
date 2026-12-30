@@ -17,9 +17,11 @@ import torch
 
 try:  # 作为包模块（ComfyUI 加载）时
     from .adaptive_tile import _as_image_tensor, _scale_image
+    from .node_utils import validate_unit_interval
     from .tile_color_match import _format_ranges, _match_frame
 except ImportError:  # 独立脚本 / 单文件测试时
     from adaptive_tile import _as_image_tensor, _scale_image
+    from node_utils import validate_unit_interval
     from tile_color_match import _format_ranges, _match_frame
 
 IMAGE_COLOR_MATCH_METHODS = ["mean_std", "histogram"]
@@ -84,7 +86,7 @@ def _image_color_match_core(image, reference, method="mean_std", strength=1.0):
     batch_size, height, width, channels = (int(v) for v in source.shape)
     ref_h, ref_w = int(ref.shape[1]), int(ref.shape[2])
 
-    strength = max(0.0, min(1.0, float(strength)))
+    strength = validate_unit_interval(strength, "strength")
     resolved = method if method in IMAGE_COLOR_MATCH_METHODS else "mean_std"
     notes = []
     if resolved != method:

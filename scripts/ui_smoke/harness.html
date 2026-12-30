@@ -1189,6 +1189,50 @@ try {
       && viewer.loading.a === false,
     `cache1=${viewer.loaders.a.cache.get(1)?.state} idx=${viewer.loaders.a.displayedIndex} src=${activeImg("a").dataset.src}`);
 
+  // ---- 2.8.1 行为回归：保留当前帧时播放条时钟同步（含 fps 变化）、start 变化强制归零 ----
+  const syncA = seqSide({ runId: "111111111111", side: "a", count: 9, fps: 24 });
+  const syncB = seqSide({ runId: "222222222222", side: "b", count: 9, fps: 24 });
+  viewer.setPayload({ version: 3, run_id: "111111111111", a: syncA, b: syncB }, { resetIndex: true });
+  seekTimeline(4);
+  const syncJumped = await waitFor(() => viewer.indexA === 4
+    && viewer.loaders.a.displayedIndex === 4
+    && viewer.loaders.b.displayedIndex === 4
+    && viewer.loaders.a.foreground === null, 6000);
+  const fpsChangedA = seqSide({ runId: "111111111111", side: "a", count: 9, fps: 12 });
+  const fpsChangedB = seqSide({ runId: "222222222222", side: "b", count: 9, fps: 12 });
+  viewer.setPayload({ version: 3, run_id: "111111111111", a: fpsChangedA, b: fpsChangedB }, { resetIndex: false });
+  check("payload replacement syncs sequence clock to retained index with new fps",
+    syncJumped && viewer.indexA === 4 && viewer.indexB === 4
+      && Math.abs(viewer.playback.clockTime - 4 / 12) < 1e-6
+      && Math.abs(viewer.playback.anchorTime - 4 / 12) < 1e-6
+      && frameButton.textContent.trim() === "5/9"
+      && viewer.timeline.value === "4"
+      && viewer.playback.playing === false,
+    `index=${viewer.indexA} clock=${viewer.playback.clockTime} bar=${frameButton.textContent.trim()} slider=${viewer.timeline.value}`);
+  const startedA = seqSide({ runId: "111111111111", side: "a", count: 9, fps: 12, start: 1, total: 10 });
+  const startedB = seqSide({ runId: "222222222222", side: "b", count: 9, fps: 12, start: 1, total: 10 });
+  viewer.setPayload({ version: 3, run_id: "111111111111", a: startedA, b: startedB }, { resetIndex: false });
+  check("preview_start change resets index and sequence clock",
+    viewer.indexA === 0 && viewer.indexB === 0
+      && viewer.playback.clockTime === 0 && viewer.playback.anchorTime === 0,
+    `index=${viewer.indexA}/${viewer.indexB} clock=${viewer.playback.clockTime}`);
+
+  // ---- 2.8.1 行为回归：预取失败（404）不占用有限缓存槽位 ----
+  const missA = seqSide({ runId: "bbbbbbbbbbbb", side: "a", count: 3 });
+  const missB = seqSide({ runId: "cccccccccccc", side: "b", count: 3 });
+  execImage(missA, missB);
+  const missFirst = await waitFor(() => viewer.loaders.a.displayedIndex === 0
+    && viewer.loaders.a.cache.has(0)
+    && viewer.loaders.a.foreground === null
+    && viewer.loading.a === false, 6000);
+  // 暂停态目标 0 的预取为索引 1（A 第 2 帧不存在 → 404）；给请求完成时间后检查缓存。
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  check("prefetch failure does not occupy sequence cache slot",
+    missFirst && viewer.loaders.a.prefetch.size === 0
+      && viewer.loaders.a.cache.size === 1
+      && !viewer.loaders.a.cache.has(1),
+    `cache=[${Array.from(viewer.loaders.a.cache.keys())}] prefetch=${viewer.loaders.a.prefetch.size}`);
+
   // ---- 单侧错误 payload（preview_frame_invalid）：错误码文案映射，另一侧正常 ----
   const errorSide = {
     kind: "error",

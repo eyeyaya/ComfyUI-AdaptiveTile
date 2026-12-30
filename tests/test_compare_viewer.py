@@ -1284,7 +1284,7 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
             self.assertIn(token, cache_hit)
         self.assertNotIn("new Image()", cache_hit)
         # 预取：Map 键 requestId、最多 2 个；仅 generation + prefetch.get(requestId) 两项校验；
-        # 成功 / 失败只写缓存，不触 DOM / dataset.src / 加载态，也不直接提交显示。
+        # 成功只入缓存，失败仅移除在途请求（不占缓存槽位），均不触 DOM / dataset.src / 加载态。
         prefetch = self._slice(
             "const startPrefetchRequest = (side, index) => {",
             "const schedulePrefetch = (side) => {",
@@ -1298,10 +1298,11 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
             "if (current.prefetch.get(request.requestId) !== request) return;",
             "current.prefetch.delete(request.requestId);",
             'cacheSetEntry(side, request.index, img, "ready");',
-            'cacheSetEntry(side, request.index, null, "failed");',
             "img.src = mediaUrl(adapter.refFor(index));",
         ):
             self.assertIn(token, prefetch)
+        self.assertNotIn('cacheSetEntry(side, request.index, null, "failed");', prefetch)
+        self.assertEqual(prefetch.count("current.prefetch.delete(request.requestId);"), 2)
         self.assertEqual(prefetch.count("if (current.prefetch.get(request.requestId) !== request) return;"), 2)
         self.assertEqual(prefetch.count("if (request.generation !== current.targetGeneration) return;"), 2)
         for token in ("commitDisplay", "active.dataset.src", "image.dataset.src", "setSideLoading", "renderChrome", "foreground"):
@@ -1360,17 +1361,29 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
             "const splitFromPointer = ",
         )
         for token in (
+            "const startChanged = [\"a\", \"b\"].some(",
+            "if (resetIndex || startChanged) {",
             'const sequencePayload = ["a", "b"].some((side) => (',
             "if (videoReplaced || sequencePayload) {",
             'for (const side of ["a", "b"]) clearSequenceLoader(side);',
             "state.playback.clockTime = 0;",
             "state.playback.anchorTime = 0;",
             "state.playback.anchorWall = 0;",
+            "state.payload = nextPayload;",
+            "rebuildAdapters();",
+            "if (sequencePayload) {",
+            "const time = index / timelineFps();",
+            "state.playback.clockTime = time;",
+            "state.playback.anchorTime = time;",
             "state.loading = { a: false, b: false };",
             'requestSequenceFrame("a", state.indexA);',
             'requestSequenceFrame("b", state.indexB);',
         ):
             self.assertIn(token, set_payload)
+        self.assertLess(
+            set_payload.index("rebuildAdapters();"),
+            set_payload.index("const time = index / timelineFps();"),
+        )
         restore = self._slice("const restoreFromProperties = () => {", "Object.assign(state, {")
         for token in (
             "state.playback.clockTime = 0;",
@@ -1403,7 +1416,7 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
             self.assertIn(token, self.source)
         loading_fn = self._slice(
             "const setSideLoading = (side, loading) => {",
-            "const sideImageElements = (side) => (",
+            "// 只有通过前台三项校验或缓存命中时才更新 DOM；预取不调用本函数。",
         )
         for token in (
             "state.loading[side] = Boolean(loading);",
@@ -1413,7 +1426,8 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
             'state.captions[side].el.setAttribute("aria-busy", state.loading[side] ? "true" : "false");',
         ):
             self.assertIn(token, loading_fn)
-        # 显示提交：只在通过校验 / 缓存命中时写入 DOM；保留当前显示画面直到新帧就绪。
+        # 显示提交：只在通过校验 / 缓存命中时写入 DOM；复用 applySequenceDisplay 的显隐判定，
+        # 不覆盖非活动 <img> 的 hidden 状态。
         commit = self._slice(
             "const commitDisplay = (side, index, img) => {",
             "const handleSequenceFrameError = (side) => {",
@@ -1421,17 +1435,19 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
         for token in (
             "loader.displayedIndex = index;",
             "loader.displayedImage = img || null;",
-            "image.dataset.src = url;",
-            "image.src = url;",
-            "image.hidden = false;",
+            'const canCompare = Boolean(currentRef("a") && currentRef("b"));',
+            'const isSplitMode = state.mode === "side_by_side" || state.mode === "top_bottom";',
+            "applySequenceDisplay(side, !canCompare || !isSplitMode);",
             "setSideLoading(side, false);",
         ):
             self.assertIn(token, commit)
+        self.assertNotIn("image.hidden = false;", commit)
         display = self._slice(
             "const applySequenceDisplay = (side, overlayMode) => {",
             "const resetSideDownload = (side) => {",
         )
         for token in (
+            "inactive.hidden = true;",
             "const img = loader?.displayedImage;",
             "active.hidden = true;",
             'active.removeAttribute("src");',
@@ -2017,6 +2033,49 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
         self.assertNotIn("显示为 image-a", python_source)
         self.assertNotIn("显示为 image-b", python_source)
         self.assertEqual(cv.AdaptiveTileCompare.RETURN_NAMES, ("image_a", "image_b"))
+
+
+    def test_node_lifecycle_timer_cleanup_contract(self):
+        """快速创建/删除与 onConfigure 竞态：定时器句柄可取消，删除后不再挂载全局监听器。"""
+        lifecycle = self._slice(
+            "const created = nodeType.prototype.onNodeCreated;",
+            "const connectionsChanged = nodeType.prototype.onConnectionsChange;",
+        )
+        for token in (
+            "this.__atcRemoved = false;",
+            "if (this.__atcCreateTimer) clearTimeout(this.__atcCreateTimer);",
+            "this.__atcCreateTimer = window.setTimeout(() => {",
+            "if (this.__atcRemoved) return;",
+            "if (this.__atcConfigureTimer) clearTimeout(this.__atcConfigureTimer);",
+            "this.__atcConfigureTimer = window.setTimeout(() => {",
+            "viewer?.restoreFromProperties?.();",
+        ):
+            self.assertIn(token, lifecycle)
+        executed = self._slice(
+            "const executed = nodeType.prototype.onExecuted;",
+            "const removed = nodeType.prototype.onRemoved;",
+        )
+        for token in (
+            "if (this.__atcRemoved) return result;",
+            "if (this.__atcConfigureTimer) {",
+            "clearTimeout(this.__atcConfigureTimer);",
+            "this.__atcConfigureTimer = 0;",
+        ):
+            self.assertIn(token, executed)
+        removed = self._slice(
+            "const removed = nodeType.prototype.onRemoved;",
+            "});\n",
+        )
+        for token in (
+            "this.__atcRemoved = true;",
+            "if (this.__atcCreateTimer) {",
+            "clearTimeout(this.__atcCreateTimer);",
+            "if (this.__atcConfigureTimer) {",
+            "clearTimeout(this.__atcConfigureTimer);",
+            "STATES.delete(viewer);",
+            "viewer.dispose?.();",
+        ):
+            self.assertIn(token, removed)
 
 
 class TestVideoCompareFrontendContract(unittest.TestCase):

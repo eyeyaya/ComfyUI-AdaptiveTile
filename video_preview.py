@@ -282,7 +282,7 @@ def open_video_adapter(video):
     if adapter_cls is _ADAPTER_UNREGISTERED:
         raise VideoPreviewError(
             "streaming_unavailable",
-            f"VIDEO 类型 {type_name} 未注册流式适配器；2.7.0 仅支持 VideoFromFile 与 "
+            f"VIDEO 类型 {type_name} 未注册流式适配器；当前仅支持 VideoFromFile 与 "
             f"VideoFromComponents（VideoFromList 及其他类型暂不支持）。",
             details={"video_type": type_name},
         )
@@ -348,6 +348,18 @@ class _OrientationReader:
             if tag == 274:
                 return _rotation_quadrant(frame), value in (2, 4, 5, 7)
         return 0, False
+
+    def close(self):
+        """显式释放 FFmpeg 滤镜图 / 编码器上下文 / reformatter，不依赖 GC 回收 C 层资源。"""
+        for name in ("_graph", "_encoder", "_reformatter"):
+            obj = getattr(self, name, None)
+            setattr(self, name, None)
+            closer = getattr(obj, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    logger.warning("AdaptiveTile failed to close _OrientationReader.%s", name, exc_info=True)
 
 
 def composite_on_black(rgb_u8, alpha_u8):
@@ -732,6 +744,10 @@ class StreamSourceAdapter(VideoFrameAdapter):
                 "invalid_trim_window",
                 f"get_active_trim_window() 必须返回 (start_time, duration)，收到 {raw!r}",
             )
+        if isinstance(raw[0], bool) or isinstance(raw[1], bool):
+            raise _meta_failed(
+                "invalid_trim_window", f"get_active_trim_window() 返回值不是数值：{raw!r}"
+            )
         try:
             start = float(raw[0])
             duration = float(raw[1])
@@ -850,8 +866,9 @@ class StreamSourceAdapter(VideoFrameAdapter):
                     ) from exc
                 if first_frame is None:
                     raise _invalid_video("视频没有可解码帧。")
+                orientation_reader = _OrientationReader()
                 try:
-                    rotation_quadrant, mirrored = _OrientationReader().read(first_frame)
+                    rotation_quadrant, mirrored = orientation_reader.read(first_frame)
                     has_alpha = any(
                         bool(getattr(comp, "is_alpha", False))
                         for comp in first_frame.format.components
@@ -860,6 +877,8 @@ class StreamSourceAdapter(VideoFrameAdapter):
                     raise _meta_failed(
                         "orientation_failed", f"读取显示方向失败：{exc}"
                     ) from exc
+                finally:
+                    orientation_reader.close()
             except VideoPreviewError:
                 raise
             except Exception as exc:
@@ -1076,6 +1095,8 @@ class StreamSourceAdapter(VideoFrameAdapter):
                 raw_iter.close()
             except Exception:
                 pass
+            if reader is not None:
+                reader.close()
 
 
 def _shape_of(value):

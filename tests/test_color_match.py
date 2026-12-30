@@ -867,6 +867,53 @@ class TestTileColorMatch(unittest.TestCase):
         self.assertIn('"AdaptiveTileColorMatch": "分块颜色匹配', source)
         self.assertNotIn("AdaptiveTileColorMatchList", source)
 
+    def test_overlap_gain_clamp_compensates_bias_to_preserve_mean(self):
+        """P1-2：高增益 + 负偏置被限幅后按块均值补偿 bias，避免整块骤暗 / 截黑。"""
+        tiles = torch.full((4, 96, 96, 3), 0.5, dtype=torch.float32)
+        gain_raw = torch.full((4, 3), 2.5, dtype=torch.float32)
+        bias_raw = torch.full((4, 3), -0.75, dtype=torch.float32)
+        with mock.patch.object(cm, "_overlap_transform", return_value=(
+            gain_raw, bias_raw, 4, 4, False,
+        )):
+            corrected, info = cm._color_match_core(
+                tiles, self.tile_info, method="overlap", strength=1.0, as_list=True,
+            )
+        self.assertIn("增益已限幅并按块均值补偿偏置", info)
+        for item in corrected:
+            # 未补偿时 1.6 * 0.5 - 0.75 = 0.05；补偿后应仍等于 2.5 * 0.5 - 0.75 = 0.5。
+            self.assertAlmostEqual(item.mean().item(), 0.5, places=4)
+
+    def test_list_clamp_only_touches_modified_blocks(self):
+        """P2-11：List 分支仅对实际校正块做 [0,1] 截断，跳过块复用原视图且保留原值。"""
+        batch2, info2 = _split(torch.cat([self.base, self.base], dim=0))
+        tiles = torch.cat([
+            torch.full_like(batch2[:4], 0.8),
+            torch.full_like(batch2[4:], 1.4),
+        ], dim=0)
+        gain = torch.full((4, 3), 2.0)
+        bias = torch.zeros((4, 3))
+        ident = torch.ones((4, 3))
+        zero = torch.zeros((4, 3))
+        calls = []
+
+        def fake_overlap(tiles_b, coords):
+            calls.append(len(tiles_b))
+            if len(calls) == 1:
+                return gain, bias, 4, 4, False
+            return ident, zero, 0, 0, True
+
+        frames = [tiles[i:i + 1] for i in range(tiles.shape[0])]
+        with mock.patch.object(cm, "_overlap_transform", side_effect=fake_overlap):
+            results, info = cm._color_match_core(
+                frames, info2, method="overlap", strength=1.0, as_list=True,
+            )
+        self.assertIn("超出 [0,1] 的数值已截断", info)
+        self.assertAlmostEqual(results[0].max().item(), 1.0, places=5)
+        for index in (4, 5, 6, 7):
+            # 跳过块复用原视图（共享 storage，不分配新张量），且合法 >1 值不被裁掉。
+            self.assertEqual(results[index].data_ptr(), frames[index].data_ptr())
+            self.assertAlmostEqual(results[index].max().item(), 1.4, places=5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

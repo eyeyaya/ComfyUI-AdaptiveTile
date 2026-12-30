@@ -18,8 +18,10 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 path = os.path.join(ROOT, "media_preview.py")
-spec = importlib.util.spec_from_file_location("media_preview_under_test", path)
+# 统一模块名并注册到 sys.modules，使 video_preview 的 import media_preview 复用同一实例。
+spec = importlib.util.spec_from_file_location("media_preview", path)
 mp = importlib.util.module_from_spec(spec)
+sys.modules["media_preview"] = mp
 spec.loader.exec_module(mp)
 
 try:
@@ -99,7 +101,8 @@ class TestMediaPreviewHelpers(unittest.TestCase):
         self.assertEqual(mp.validate_preview_start(1), 1)
         self.assertEqual(mp.validate_preview_start(300), 300)
         self.assertEqual(mp.validate_preview_start(3.0), 3)
-        for bad in (0, -1, 1.5, True, "abc", float("nan"), float("inf")):
+        self.assertEqual(mp.validate_preview_start(mp.MAX_PREVIEW_START), mp.MAX_PREVIEW_START)
+        for bad in (0, -1, 1.5, True, "abc", float("nan"), float("inf"), mp.MAX_PREVIEW_START + 1):
             with self.assertRaisesRegex(ValueError, "preview_start"):
                 mp.validate_preview_start(bad)
 
@@ -839,6 +842,22 @@ class TestCleanupExpiredSequences(unittest.TestCase):
         self.assertEqual(mp.cleanup_expired_sequences(self.temp_dir, now=later + 2), 1)
         self.assertEqual(self._names(), set())
 
+    def test_throttle_per_temp_dir_and_scandir_failure(self):
+        other = tempfile.mkdtemp(prefix="atc_cleanup_other_")
+        try:
+            mp.reset_sequence_cleanup_throttle()
+            self._touch(f"adaptive_compare_{self.RUN}_a_0001.png", self.old)
+            self.assertEqual(mp.cleanup_expired_sequences(self.temp_dir, now=self.NOW), 1)
+            other_file = os.path.join(other, f"adaptive_compare_{self.RUN}_b_0001.png")
+            with open(other_file, "wb") as handle:
+                handle.write(b"x")
+            os.utime(other_file, (self.old, self.old))
+            # 第一个目录已进入节流窗口，但另一目录按自身节流独立扫描。
+            self.assertEqual(mp.cleanup_expired_sequences(other, now=self.NOW), 1)
+            self.assertFalse(os.path.exists(other_file))
+        finally:
+            shutil.rmtree(other, ignore_errors=True)
+
     def test_delete_failure_logs_warning_and_continues(self):
         first = self._touch(f"adaptive_compare_{self.RUN}_a_0001.png", self.old)
         second = self._touch(f"adaptive_compare_{self.RUN}_a_0002.png", self.old)
@@ -863,6 +882,11 @@ class TestCleanupExpiredSequences(unittest.TestCase):
             self.assertEqual(
                 mp.cleanup_expired_sequences(self.temp_dir, now=self.NOW), 0
             )
+        # scandir 失败不得写入节流时间戳，下一次调用仍应正常扫描。
+        self._touch(f"adaptive_compare_{self.RUN}_a_0001.png", self.old)
+        self.assertEqual(
+            mp.cleanup_expired_sequences(self.temp_dir, now=self.NOW + 1), 1
+        )
 
 
 class _RecordingStream:
@@ -1222,16 +1246,22 @@ class TestEncodeRgb24Sequence(unittest.TestCase):
     def test_close_failure_without_prior_error_wrapped(self):
         output = os.path.join(self.temp_dir, "close_fail.mp4")
 
+        created = []
+
         def container_wrapper(real):
             def on_close(stats):
                 raise RuntimeError("close boom")
 
-            return _RecordingContainer(real, on_close=on_close)
+            wrapper = _RecordingContainer(real, on_close=on_close)
+            created.append(wrapper)
+            return wrapper
 
         with _patch_av_open(container_wrapper):
-            with self.assertLogs(mp.logger, level="WARNING"):
-                with self.assertRaises(mp.EncodeError) as ctx:
-                    mp.encode_rgb24_sequence(iter(self._frames(2)), output, 12, 6, 4)
+            with self.assertRaises(mp.EncodeError) as ctx:
+                mp.encode_rgb24_sequence(iter(self._frames(2)), output, 12, 6, 4)
+        # P3-14：close 前已摘除句柄，失败清理路径不得对同一容器重复 close。
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].stats["close_calls"], 1)
         self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
         self.assertIn("close boom", str(ctx.exception.__cause__))
         self.assertFalse(os.path.exists(output))

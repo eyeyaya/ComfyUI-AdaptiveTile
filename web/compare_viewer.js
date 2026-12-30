@@ -1990,29 +1990,16 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     state.captions[side].el.setAttribute("aria-busy", state.loading[side] ? "true" : "false");
   };
 
-  const sideImageElements = (side) => (
-    side === "a"
-      ? [state.overlayImgA, state.splitImgA]
-      : [state.overlayImgB, state.splitImgB]
-  );
-
   // 只有通过前台三项校验或缓存命中时才更新 DOM；预取不调用本函数。
+  // 显隐与活动布局判定复用 applySequenceDisplay，不覆盖非活动 <img> 的 hidden 状态。
   const commitDisplay = (side, index, img) => {
     const loader = state.loaders[side];
     if (!loader) return;
     loader.displayedIndex = index;
     loader.displayedImage = img || null;
-    const url = img?.src || "";
-    for (const image of sideImageElements(side)) {
-      if (!url) continue;
-      if (image.dataset.src !== url) {
-        image.dataset.src = url;
-        image.src = url;
-      }
-      image.alt = side.toUpperCase();
-      // 首帧 / 新目标帧就绪后取消占位隐藏；非当前布局的容器由 renderImages 控制显隐。
-      image.hidden = false;
-    }
+    const canCompare = Boolean(currentRef("a") && currentRef("b"));
+    const isSplitMode = state.mode === "side_by_side" || state.mode === "top_bottom";
+    applySequenceDisplay(side, !canCompare || !isSplitMode);
     setSideLoading(side, false);
   };
 
@@ -2059,7 +2046,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       if (request.generation !== current.targetGeneration) return;
       if (current.prefetch.get(request.requestId) !== request) return;
       current.prefetch.delete(request.requestId);
-      cacheSetEntry(side, request.index, null, "failed");
+      // 预取失败不写入 loader.cache：临时网络抖动不应永久占用有限的 4 个缓存槽位。
     };
     img.src = mediaUrl(adapter.refFor(index));
   };
@@ -4313,6 +4300,9 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   const setPayload = (raw, { resetIndex = false } = {}) => {
     const nextPayload = normalizePayload(raw);
     const previous = state.payload;
+    const startChanged = ["a", "b"].some(
+      (side) => (Number(previous[side].start) || 0) !== (Number(nextPayload[side].start) || 0),
+    );
     const videoReplaced = ["a", "b"].some((side) => {
       const before = previous[side];
       const after = nextPayload[side];
@@ -4320,7 +4310,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       if (before.kind !== after.kind) return true;
       return before.kind === "video" && before.ref?.filename !== after.ref?.filename;
     });
-    if (resetIndex) {
+    if (resetIndex || startChanged) {
       state.indexA = 0;
       state.indexB = 0;
     } else {
@@ -4336,13 +4326,14 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
         if (bChanged) state.indexB = 0;
       }
     }
-    // PNG 序列：payload 替换（重新执行）是新一次运行的开始，回到第 1 帧并暂停。
+    // PNG 序列：payload 替换是新一次运行的开始，暂停播放并重置时钟 / 缓存；
+    // 帧数与起点均未变时保留当前索引（见上文），并把时钟同步到该索引。
     const sequencePayload = ["a", "b"].some((side) => (
       adapterFor(side).isSequence()
       || resolveSideMedia(nextPayload[side]) === "image_sequence"
     ));
     if (videoReplaced || sequencePayload) {
-      // 新生成的预览媒体替换旧媒体：停止播放并从起点重新开始（不延续上一次播放位置）。
+      // 新生成的预览媒体替换旧媒体：停止播放（不延续上一次播放位置）。
       state.playback.playing = false;
       state.scrubbing = false;
       state.playback.wasPlaying = false;
@@ -4364,6 +4355,24 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     state.runFailed = false;
     state.indexA = clamp(state.indexA, 0, Math.max(0, state.payload.a.images.length - 1));
     state.indexB = clamp(state.indexB, 0, Math.max(0, state.payload.b.images.length - 1));
+    // 序列时钟同步：索引保留时播放条必须停在角标所示帧，否则重跑后会出现角标 5/10、播放条 1/10。
+    // 必须在 state.payload 与 rebuildAdapters() 之后计算，确保 fps 取新 payload 的值（如 24→12）。
+    if (sequencePayload) {
+      const sides = playableSides();
+      const master = barMaster(sides);
+      const count = master === "b"
+        ? state.payload.b.images.length
+        : state.payload.a.images.length;
+      const index = clamp(
+        master === "b" ? state.indexB : state.indexA,
+        0,
+        Math.max(0, count - 1),
+      );
+      const time = index / timelineFps();
+      state.playback.clockTime = time;
+      state.playback.anchorTime = time;
+      state.playback.anchorWall = nowMs();
+    }
     renderChrome();
     renderImages();
     // 序列侧按当前索引请求目标帧（legacy 单图与视频不经过序列加载器）。
@@ -5177,19 +5186,30 @@ app.registerExtension({
     const created = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function (...args) {
       const result = created?.apply(this, args);
+      // 撤销删除可能复用节点对象，因此重建时复位删除标志并清理旧定时器句柄。
+      this.__atcRemoved = false;
+      if (this.__atcCreateTimer) clearTimeout(this.__atcCreateTimer);
       applySocketLabels(this, config);
       const width = Math.max(this.size?.[0] ?? DEFAULT_NODE_SIZE[0], MIN_NODE_WIDTH, DEFAULT_NODE_SIZE[0]);
       const height = Math.max(this.size?.[1] ?? DEFAULT_NODE_SIZE[1], MIN_NODE_HEIGHT, DEFAULT_NODE_SIZE[1]);
       this.setSize?.([width, height]);
-      window.setTimeout(() => ensureViewer(this, config), 0);
+      this.__atcCreateTimer = window.setTimeout(() => {
+        this.__atcCreateTimer = 0;
+        if (this.__atcRemoved) return;
+        ensureViewer(this, config);
+      }, 0);
       return result;
     };
 
     const configured = nodeType.prototype.onConfigure;
     nodeType.prototype.onConfigure = function (...args) {
       const result = configured?.apply(this, args);
+      if (this.__atcRemoved) return result;
+      if (this.__atcConfigureTimer) clearTimeout(this.__atcConfigureTimer);
       applySocketLabels(this, config);
-      window.setTimeout(() => {
+      this.__atcConfigureTimer = window.setTimeout(() => {
+        this.__atcConfigureTimer = 0;
+        if (this.__atcRemoved) return;
         const viewer = ensureViewer(this, config);
         viewer?.restoreFromProperties?.();
       }, 0);
@@ -5217,6 +5237,12 @@ app.registerExtension({
     const executed = nodeType.prototype.onExecuted;
     nodeType.prototype.onExecuted = function (message) {
       const result = executed?.apply(this, arguments);
+      if (this.__atcRemoved) return result;
+      // 预览先于 onConfigure 的定时器到达时取消 restoreFromProperties，避免清空刚收到的 payload。
+      if (this.__atcConfigureTimer) {
+        clearTimeout(this.__atcConfigureTimer);
+        this.__atcConfigureTimer = 0;
+      }
       const raw = Array.isArray(message?.[config.uiKey])
         ? message[config.uiKey][0]
         : message?.[config.uiKey];
@@ -5230,6 +5256,15 @@ app.registerExtension({
 
     const removed = nodeType.prototype.onRemoved;
     nodeType.prototype.onRemoved = function (...args) {
+      this.__atcRemoved = true;
+      if (this.__atcCreateTimer) {
+        clearTimeout(this.__atcCreateTimer);
+        this.__atcCreateTimer = 0;
+      }
+      if (this.__atcConfigureTimer) {
+        clearTimeout(this.__atcConfigureTimer);
+        this.__atcConfigureTimer = 0;
+      }
       const viewer = this[viewerKey];
       if (viewer) {
         STATES.delete(viewer);

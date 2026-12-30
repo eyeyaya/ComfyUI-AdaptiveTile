@@ -352,6 +352,7 @@ def _color_match_core(
         return _passthrough(), info
 
     results = list(frames) if as_list else None
+    modified_flags = [False] * count
     out_tiles = None
     changed = False
     gains = []
@@ -398,6 +399,7 @@ def _color_match_core(
                     corrected = corrected.to(dtype)
                     if as_list:
                         results[index] = corrected
+                        modified_flags[index] = True
                     else:
                         out_tiles[index:index + 1] = corrected
                     gains.append(gain)
@@ -423,8 +425,21 @@ def _color_match_core(
                     continue
                 any_pairs = True
                 skipped += positions - used
-                gain = 1.0 + (gain.clamp(1.0 / GAIN_LIMIT, GAIN_LIMIT) - 1.0) * strength
-                bias = bias * strength
+                gain_raw = gain
+                gain_clamped = gain_raw.clamp(1.0 / GAIN_LIMIT, GAIN_LIMIT)
+                if bool((gain_raw != gain_clamped).any()):
+                    notes.append("增益已限幅并按块均值补偿偏置")
+                # 最小二乘解可能出现「高增益 + 负偏置」，只钳 gain 会使块均值骤降甚至截黑。
+                # 按块自身均值补偿 bias：gain_clamped * tile_mu + bias_adj == gain_raw * tile_mu + bias_raw，
+                # 再乘 strength 混合后均值与未钳制解一致（仅标准差受增益限幅影响）。
+                tile_mu = torch.stack([
+                    _region_stats(frames[b * positions + p][0])[0].to(
+                        device=gain.device, dtype=gain.dtype
+                    )
+                    for p in range(positions)
+                ], dim=0)
+                gain = 1.0 + (gain_clamped - 1.0) * strength
+                bias = ((gain_raw - gain_clamped) * tile_mu + bias) * strength
                 solutions.append((gain, bias))
                 gains.append(gain)
                 biases.append(bias)
@@ -450,19 +465,26 @@ def _color_match_core(
                         ).to(dtype)
                         if as_list:
                             results[index] = corrected
+                            modified_flags[index] = True
                         else:
                             out_tiles[index:index + 1] = corrected
 
         if changed:
             if as_list:
-                # 逐个收集 min/max（不立刻和 CPU 同步），最后只同步一次判断是否截断。
+                # 逐个收集 min/max（不立刻和 CPU 同步），最后只同步一次判断是否截断；
+                # 仅统计并截断实际校正过的块，跳过块继续复用原视图且不被裁掉合法值。
                 lo = hi = None
-                for item in results:
+                modified = []
+                for index, item in enumerate(results):
+                    if not modified_flags[index]:
+                        continue
                     item_min, item_max = item.detach().aminmax()
                     lo = item_min if lo is None else torch.minimum(lo, item_min)
                     hi = item_max if hi is None else torch.maximum(hi, item_max)
+                    modified.append(index)
                 if lo is not None and bool((lo < 0.0) | (hi > 1.0)):
-                    results = [item.clamp(0.0, 1.0) for item in results]
+                    for index in modified:
+                        results[index] = results[index].clamp(0.0, 1.0)
                     notes.append("超出 [0,1] 的数值已截断")
             else:
                 lo, hi = out_tiles.aminmax()

@@ -230,6 +230,14 @@ class TestImageColorMatch(unittest.TestCase):
         )
         self.assertIn('"AdaptiveTileImageColorMatch": "图像颜色匹配', source)
 
+    def test_strength_rejects_non_finite_and_out_of_range(self):
+        """P2-8：NaN / inf / bool / 越界 strength 必须报错，不能静默变成 1.0。"""
+        image = _make_gradient()
+        ref = _make_gradient(offset=0.05)
+        for bad in (float("nan"), float("inf"), float("-inf"), True, -0.1, 1.1, "abc"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "strength"):
+                icm._image_color_match_core(image, ref, "mean_std", bad)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
