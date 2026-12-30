@@ -36,16 +36,18 @@ ComfyUI 需正在运行并已加载本插件目录。脚本会检查节点注册
 ### 2.3 真实浏览器端到端与资源基准（2.7.0 起涉及媒体预览改动时执行）
 
 - 真实浏览器：用无头 Chrome（或手工打开本机 ComfyUI）加载 `examples/07_video_compare.json` 与高分辨率 / 长帧数工作流，验证双路 4K 预览全交互（播放同步、逐帧步进、时间轴、缩放 / 平移 / 重置、下载命名）、单侧损坏隔离、不支持类型（`VideoFromList`）提示文案、长视频（300 帧）与重复运行后的内存观察；
-- 资源基准：在独立子进程中记录解码 / 编码耗时、RSS 与子进程峰值工作集、`tracemalloc`、临时文件大小与清理，验收数据与报告放入工作区 `docs/reports/` 与 `artifacts/`（不进入仓库）；
+- 2.8.0 起图像节点新增真实浏览器 E2E：`scripts/real_ui_e2e_2_8_0.py`（工作区，工作流为 9 帧 1024² + 9 帧 4096² PNG 序列、6 帧 512² 失效重跑、RGBA 半透明、混合尺寸、300 帧 320×180 长序列），覆盖预览尺寸与 1:1 源像素切换 / 缩放锚点 / 拖拽 / 复位（含 ComfyUI 画布缩放 `k` 换算）、播放 / 逐帧 / 短侧停末帧、下载 PNG 尺寸与像素 / Alpha 校验、失效重跑、缓存驻留 ≤ 4 与预取 ≤ 2；`scripts/real_ui_e2e_2_7_0.py`（VIDEO 4K 回归 32 项）需保持通过；
+- 资源基准：在独立子进程中记录解码 / 编码耗时、RSS 与子进程峰值工作集、`tracemalloc`、临时文件大小与清理，验收数据与报告放入工作区 `docs/reports/` 与 `artifacts/`（不进入仓库）；2.8.0 图像 PNG 序列基准脚本 `scripts/bench_2_8_0/bench_image_sequence.py`（9×1024² RGB、9×4096² RGBA、60×2048² RGB、300×1080p RGB，与 `v2.7.1` 旧 MP4 路径同机对照，输出写入 `artifacts/2.8.0_bench/`）；
+- 2.8.0 临时常量（`SEQUENCE_TTL_SECONDS` / `SEQUENCE_CLEANUP_INTERVAL_SECONDS` / `SEQUENCE_CACHE_LIMIT` / `SEQUENCE_PREFETCH_LIMIT` / `PIXEL_ZOOM_MIN`）在阶段 4 实测后复核；调整时只改常量与对应测试，不改接口与 payload 契约；
 - 单帧资源预检常量（`MAX_FRAME_PIXELS` / `MAX_FRAME_WORKING_SET_BYTES`）的阈值调整必须附 4K 与 8K 实测数据，并在 README / `docs/USAGE.md` 中说明其为解码前预检门槛而非 RSS 上限。
 
 ### 2.4 CI
 
 `Tests` 工作流包含三个作业，**三者全部通过才允许发布**：
 
-- `unittest` 作业：同样检出上述固定提交的 ComfyUI 并加入 `PYTHONPATH`，运行全量单测（含 5 项真实 ComfyUI 契约测试，共 84 项 `test_video_compare.py` 全部真实执行）+ 前端语法检查；任何用例被跳过（输出含 `skipped=`）即失败。
+- `unittest` 作业：同样检出上述固定提交的 ComfyUI 并加入 `PYTHONPATH`，运行全量单测（2.8.0 起 **420 项**，含 5 项真实 ComfyUI 契约测试，共 85 项 `test_video_compare.py` 全部真实执行）+ 前端语法检查；任何用例被跳过（输出含 `skipped=`）即失败。
 - `comfy-contract` 作业：只运行真实 ComfyUI 契约测试（`TestPhase21RealComfyContract` 3 项 + `TestPhase23RealComfyBackend` 2 项，共 5 项）；要求输出为 `Ran 5 tests` 且不含 `skipped=`，跳过任何一项或选择性收集失效即失败。该作业不改变普通单测的零跳过门禁。
-- `ui-smoke` 作业：无头 Chrome 界面冒烟（`scripts/ui_smoke/`，中英文各一遍）。
+- `ui-smoke` 作业：无头 Chrome 界面冒烟（`scripts/ui_smoke/`，中英文各一遍；2.8.0 起各 138 项检查，fixtures 为 v3 PNG 序列 + 1:1 契约）。
 
 本地没有 ComfyUI 时，`unittest discover` 中这 5 项真实契约测试会显示为跳过（`skipped=5`，属本地无 ComfyUI 环境的预期）；发布前请用 `PYTHONPATH=<ComfyUI 根目录> python -m unittest discover -s tests -p "test_video_compare.py"` 确认它们真实执行，CI 的两个作业会强制覆盖。
 
@@ -70,7 +72,7 @@ ComfyUI 需正在运行并已加载本插件目录。脚本会检查节点注册
 `scripts/ui_smoke/` 不依赖 ComfyUI 实例：
 
 - `harness.html` + `scripts/app.js` + `scripts/api.js`：最小 app/api 模拟，直接加载真实的 `web/compare_viewer.js`；
-- `run.py`：用 `media_preview.encode_sequence` 现场生成两段真实 MP4 与 PNG，启动本地 HTTP 服务（支持 Range 请求以便视频定位），驱动无头 Chrome 执行检查并汇总结果；
-- 覆盖：`AdaptiveTileCompare`（IMAGE）A/B 标签与下载命名、联动态同步逐帧、独立态主控侧 A↔B 切换与偏移保持、重新联动、帧号越界提示 / 失焦不生效 / Enter 改起点并 `queuePrompt(0, 1)`、下载文件名保持 `image-a*` / `image-b*`；`AdaptiveTileVideoCompare`（VIDEO）配置表 / 独立 DOM widget 与状态键、A/B socket 标签、隐藏 fps 控件、时间轴与时长只跟随主控侧（联动态 A / 独立态 `masterSide`）、独立态只动主控侧、单侧 error payload（角标「预览失败」+ 提示条原因）且另一侧可继续操作。
+- `run.py`：2.8.0 起现场生成 v3 PNG 帧序列 fixtures（含慢帧、缺帧 stale、混合尺寸、RGBA、1024² / 4096² 大尺寸、5 vs 9 帧）与视频（仅测试 VIDEO 序列的 MP4 用 `encode_rgb24_sequence` 生成），启动本地 HTTP 服务（支持 Range 请求以便视频定位），驱动无头 Chrome 执行检查并汇总结果；
+- 覆盖（中英文各 138 项）：`AdaptiveTileCompare`（IMAGE）v3 PNG 序列适配器与缓存（慢帧加载态、旧前台取消、迟到结果丢弃、缓存跨代命中、预取不触 DOM、stale 清缓存）、序列时钟、播放 / 逐帧 / 时间轴 / 帧号 / 速度 / 循环、A/B 标签与下载命名（单帧 `image-a.png` / 多帧 `image-a_01.png`，下载原始 PNG `fetch`）、三后端错误码文案与单侧失败隔离、1:1 源像素模式（尺寸、zoom 锚点、复位、平移约束、混合尺寸切帧、VIDEO 隐藏按钮）与 `scaleMode` 持久化；`AdaptiveTileVideoCompare`（VIDEO）配置表 / 独立 DOM widget 与状态键、A/B socket 标签、隐藏 fps 控件、时间轴与时长只跟随主控侧（联动态 A / 独立态 `masterSide`）、独立态只动主控侧、单侧 error payload（角标「预览失败」+ 提示条原因）且另一侧可继续操作。
 
 需要本机有 Chrome / Chromium（自动探测，或 `--chrome` / `CHROME_PATH` 指定）与 `numpy`、`pillow`、`av`。

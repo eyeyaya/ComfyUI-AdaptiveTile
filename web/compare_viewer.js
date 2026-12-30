@@ -2,7 +2,7 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
 // 图像与视频对比节点共享同一套查看器 / 播放器实现，通过节点配置表区分节点接口与时间语义：
-// - IMAGE：使用节点 fps 控件，时间轴沿用两侧较长一侧（longest）；
+// - IMAGE：使用节点 fps 控件，时间轴沿用两侧较长一侧（longest），PNG 帧序列由序列时钟驱动；
 // - VIDEO：无 fps 控件，预览按各自源帧率，时间轴 / 时长只跟随主控侧
 //   （联动态 A 为主控，独立态 masterSide），不取两侧最大帧数。
 const COMPARE_NODE_CONFIGS = {
@@ -17,6 +17,9 @@ const COMPARE_NODE_CONFIGS = {
     inputNames: { a: "image_a", b: "image_b" },
     hasFpsWidget: true,
     timelineMode: "longest",
+    sequencePlayback: true,
+    pixelScale: true,
+    downloadFromSequenceFile: true,
     stringOverrides: null,
   },
   AdaptiveTileVideoCompare: {
@@ -30,6 +33,9 @@ const COMPARE_NODE_CONFIGS = {
     inputNames: { a: "video_a", b: "video_b" },
     hasFpsWidget: false,
     timelineMode: "master",
+    sequencePlayback: false,
+    pixelScale: false,
+    downloadFromSequenceFile: false,
     stringOverrides: {
       zh: {
         runFailed: "上次运行未生成预览，请检查上游节点（如 Load Video）。",
@@ -44,7 +50,12 @@ const MODES = ["slide", "side_by_side", "top_bottom"];
 const PLAYBACK_SPEEDS = [0.25, 0.5, 1, 2, 4];
 const SYNC_CHECK_INTERVAL_MS = 150;
 const MAX_ZOOM = 16;
+// 1:1 源像素模式的最小倍率（CSS px / 源像素）；fit 模式最小倍率仍为 1。
+const PIXEL_ZOOM_MIN = 0.25;
 const ZOOM_WHEEL_FACTOR = 0.0015;
+// PNG 帧序列每侧最多驻留的解码图片数 / 最多并发预取请求数（临时值，阶段 4 实测可调）。
+const SEQUENCE_CACHE_LIMIT = 4;
+const SEQUENCE_PREFETCH_LIMIT = 2;
 const MIN_NODE_WIDTH = 460;
 const MIN_NODE_HEIGHT = 380;
 const DEFAULT_NODE_SIZE = [520, 480];
@@ -80,8 +91,9 @@ const STRINGS = {
     pendingRun: "已接线，运行工作流后显示预览。",
     stale: "预览已失效，请重新运行工作流。",
     runFailed: "上次运行未生成预览，请检查上游节点（如 Load Image）。",
+    loading: "加载中…",
     download: (side) => `下载 ${side.toUpperCase()}`,
-    downloadTitle: (side) => `下载 ${side.toUpperCase()} 当前帧（PNG）`,
+    downloadTitle: (side) => `下载 ${side.toUpperCase()} 当前帧（PNG，原始分辨率）`,
     downloading: "下载中…",
     downloadFailed: "下载失败",
     empty: "连接 A 和 B 后运行工作流即可对比；只连接一侧也可以单独查看。",
@@ -94,7 +106,10 @@ const STRINGS = {
     ),
     reset: "复位",
     resetTitle: "恢复当前模式的初始状态（缩放、平移与分割线）",
-    fpsTitle: "多帧预览帧率（1–60），仅影响预览视频的播放速度；修改后需重新运行工作流",
+    scaleModeFit: "适应",
+    scaleModePixel: "1:1",
+    scaleModeHint: "切换显示方式：适应视口 / 1:1 源像素（两侧使用同一源像素倍率）",
+    fpsTitle: "多帧预览帧率（1–60），仅影响多帧预览的播放速度；修改后需重新运行工作流",
     startLabel: "起点",
     startTitle: "预览起始帧（从 1 开始），仅影响预览窗口；修改后需重新运行工作流",
     linkTitleOn: "当前联动：点击任一侧帧翻页按钮会同步切换两侧（点击改为独立切换）",
@@ -140,10 +155,6 @@ const STRINGS = {
     ),
     mediaError: "视频预览无法解码或播放，请重新运行工作流。",
     mediaErrorShort: "视频无法播放",
-    downscaled: (side, sourceW, sourceH, width, height) => (
-      `${side.toUpperCase()} 侧视频预览已缩小：${sourceW} × ${sourceH} → ${width} × ${height}`
-    ),
-    mixedSizes: (side) => `${side.toUpperCase()} 侧含不同尺寸帧，已按黑底居中`,
     truncated: (side, count, total) => `${side.toUpperCase()} 侧仅预览前 ${count}/${total} 帧`,
     truncatedRange: (side, first, last, total) => (
       `${side.toUpperCase()} 侧仅预览${last > first ? `第 ${first}–${last} 帧` : `第 ${first} 帧`}（共 ${total} 帧）`
@@ -154,10 +165,12 @@ const STRINGS = {
     previewRangeTitle: (first, last, total) => (
       last > first ? `预览第 ${first}–${last} 帧（共 ${total} 帧）` : `预览第 ${first} 帧（共 ${total} 帧）`
     ),
-    downscaledTitle: (width, height) => `原始画布 ${width} × ${height}`,
-    mixedTitle: "含不同尺寸帧（黑底居中）",
+    mixedTitle: "帧尺寸不一致",
     sideErrorShort: "预览失败",
     sideError: (message) => (message ? `预览失败：${message}` : "预览失败"),
+    sideErrorWriteFailed: (message) => (message ? `预览 PNG 写入失败：${message}` : "预览 PNG 写入失败"),
+    sideErrorFrameInvalid: (message) => (message ? `预览帧无效：${message}` : "预览帧无效"),
+    sideErrorPreviewFailed: (message) => (message ? `预览生成失败：${message}` : "预览生成失败"),
     durationMismatchMaster: "两侧时长不一致，时间轴以主控侧为准",
   },
   en: {
@@ -166,8 +179,9 @@ const STRINGS = {
     pendingRun: "Inputs wired. Run the workflow to show the preview.",
     stale: "Preview expired. Please run the workflow again.",
     runFailed: "The last run produced no preview. Check the upstream nodes (for example, Load Image).",
+    loading: "Loading…",
     download: (side) => `Download ${side.toUpperCase()}`,
-    downloadTitle: (side) => `Download the current ${side.toUpperCase()} frame as PNG`,
+    downloadTitle: (side) => `Download the current ${side.toUpperCase()} frame as PNG (original resolution)`,
     downloading: "Downloading…",
     downloadFailed: "Download failed",
     empty: "Connect A and B, then run the workflow to compare. One side can also be viewed alone.",
@@ -180,7 +194,10 @@ const STRINGS = {
     ),
     reset: "Reset",
     resetTitle: "Reset the current mode to its initial state (zoom, pan and divider)",
-    fpsTitle: "Preview frame rate for multi-frame videos (1–60); affects preview playback speed only. Re-run the workflow after changing it.",
+    scaleModeFit: "Fit",
+    scaleModePixel: "1:1",
+    scaleModeHint: "Toggle display: fit to viewport / 1:1 source pixels (same source-pixel scale on both sides)",
+    fpsTitle: "Playback fps for multi-frame preview (1–60); only affects preview playback speed; re-run after changing",
     startLabel: "start",
     startTitle: "Preview start frame (1-based). Affects the preview window only; re-run the workflow after changing it.",
     linkTitleOn: "Linked: stepping either side changes both (click to switch to independent stepping)",
@@ -226,10 +243,6 @@ const STRINGS = {
     ),
     mediaError: "The video preview could not be decoded or played. Please run the workflow again.",
     mediaErrorShort: "Video unavailable",
-    downscaled: (side, sourceW, sourceH, width, height) => (
-      `${side.toUpperCase()} preview downscaled: ${sourceW} × ${sourceH} → ${width} × ${height}`
-    ),
-    mixedSizes: (side) => `${side.toUpperCase()} contains mixed frame sizes (centered on black)`,
     truncated: (side, count, total) => `${side.toUpperCase()} shows the first ${count}/${total} frames`,
     truncatedRange: (side, first, last, total) => (
       `${side.toUpperCase()} shows ${last > first ? `frames ${first}–${last}` : `frame ${first}`} of ${total}`
@@ -240,10 +253,12 @@ const STRINGS = {
     previewRangeTitle: (first, last, total) => (
       last > first ? `Preview frames ${first}–${last} of ${total}` : `Preview frame ${first} of ${total}`
     ),
-    downscaledTitle: (width, height) => `Source canvas ${width} × ${height}`,
-    mixedTitle: "Mixed frame sizes (centered on black)",
+    mixedTitle: "Mixed frame sizes",
     sideErrorShort: "Preview failed",
     sideError: (message) => (message ? `Preview failed: ${message}` : "Preview failed"),
+    sideErrorWriteFailed: (message) => (message ? `Failed to write preview PNG: ${message}` : "Failed to write preview PNG"),
+    sideErrorFrameInvalid: (message) => (message ? `Invalid preview frame: ${message}` : "Invalid preview frame"),
+    sideErrorPreviewFailed: (message) => (message ? `Preview generation failed: ${message}` : "Preview generation failed"),
     durationMismatchMaster: "Durations differ; the timeline follows the master side",
   },
 };
@@ -505,7 +520,42 @@ function installStyle() {
       background: var(--atc-active-bg);
       border-color: var(--atc-focus);
     }
+    /* 视图模式切换：适应 / 1:1（仅 pixelScale=true 的节点显示，结构类似模式分段控件）。 */
+    .atc-scale {
+      flex: 0 0 auto;
+      display: flex;
+      gap: 2px;
+      padding: 2px;
+      border: 1px solid var(--atc-border);
+      border-radius: 8px;
+      background: transparent;
+    }
+    .atc-scale-btn {
+      min-width: 34px;
+      height: 24px;
+      padding: 0 7px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      opacity: 0.68;
+      cursor: pointer;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .atc-scale-btn:hover { opacity: 1; background: var(--atc-hover-bg); }
+    .atc-scale-btn.is-active {
+      opacity: 1;
+      font-weight: 600;
+      color: inherit;
+      background: var(--atc-active-bg);
+      box-shadow: inset 0 0 0 1px var(--atc-border);
+    }
     .atc-mode:focus-visible,
+    .atc-scale-btn:focus-visible,
     .atc-reset:focus-visible,
     .atc-link:focus-visible,
     .atc-batch-btn:focus-visible,
@@ -640,6 +690,17 @@ function installStyle() {
       transform-origin: center center;
       will-change: transform;
     }
+    /* 1:1 源像素模式（规格 §7.8）：不使用 contain 各自适配；元素 CSS 尺寸 = 源尺寸 × zoom
+       （由 JS 写入内联宽高），元素中心位于视口中心 + (panX, panY)。1:1 以 CSS 像素计，
+       与 DPR 无关；设备像素倍率 = zoom × DPR（仅文档 / 契约口径，不参与尺寸计算）。 */
+    .atc-stage.is-pixel-scale .atc-img {
+      inset: auto;
+      left: 50%;
+      top: 50%;
+      max-width: none;
+      max-height: none;
+      object-fit: fill;
+    }
 
     .atc-video {
       object-fit: contain;
@@ -746,6 +807,13 @@ function installStyle() {
       opacity: 0.72;
     }
     .atc-caption.is-empty .atc-caption-meta { opacity: 0.45; }
+    .atc-loading {
+      flex: none;
+      margin-left: 4px;
+      font-size: 11px;
+      opacity: 0.85;
+    }
+    .atc-loading[hidden] { display: none; }
 
     .atc-batch {
       display: none;
@@ -1132,12 +1200,21 @@ function ensureExecutionWatcher() {
 function emptySide() {
   return {
     kind: "empty",
+    format: "",
     ref: null,
     images: [],
     start: 0,
     total: 0,
     shown: 0,
+    frame_count: 0,
+    fps: 24,
+    duration: 0,
+    truncated: false,
+    mixed_sizes: false,
     fallback: null,
+    run_id: "",
+    code: "",
+    message: "",
   };
 }
 
@@ -1152,8 +1229,8 @@ function normalizeImageRef(item, index) {
   };
 }
 
-// payload v2 单侧结构：empty / image（PNG，可带 fallback）/ video（MP4）/ error。
-// 同时向后兼容 v1（只有 images 数组的多帧 PNG 序列）。
+// payload v3 单侧结构：empty / image（PNG 帧序列或旧单帧）/ video（MP4）/ error。
+// 兼容 v2 / v1：旧单帧 image payload 无 format 字段，按 legacy single image 处理。
 function normalizeSide(side) {
   if (!side || typeof side !== "object") return emptySide();
   const rawKind = typeof side.kind === "string"
@@ -1168,6 +1245,8 @@ function normalizeSide(side) {
       message: typeof side.message === "string" ? side.message : "",
       start,
       total: Math.max(start, Math.floor(Number(side.total) || 0)),
+      truncated: true,
+      run_id: typeof side.run_id === "string" ? side.run_id : "",
     };
   }
   if (rawKind === "video") {
@@ -1188,6 +1267,7 @@ function normalizeSide(side) {
     const type = typeof side.type === "string" && side.type ? side.type : "temp";
     return {
       kind: "video",
+      format: "",
       ref: { filename: side.filename, subfolder, type, width, height, index: 0 },
       images: [],
       filename: side.filename,
@@ -1203,9 +1283,10 @@ function normalizeSide(side) {
       duration,
       start,
       total,
-      truncated: Boolean(side.truncated),
+      truncated: Boolean(side.truncated) || start > 0 || total > start + frameCount,
       mixed_sizes: Boolean(side.mixed_sizes),
       fallback: null,
+      run_id: typeof side.run_id === "string" ? side.run_id : "",
       shown: 0,
     };
   }
@@ -1226,8 +1307,16 @@ function normalizeSide(side) {
     });
   }
   if (!images.length) return emptySide();
+  const format = typeof side.format === "string" ? side.format : "";
+  const explicitCount = Number(side.frame_count);
+  const frameCount = Number.isFinite(explicitCount) && explicitCount > 0
+    ? Math.floor(explicitCount)
+    : images.length;
+  const fpsRaw = Number(side.fps);
+  const fps = Number.isFinite(fpsRaw) && fpsRaw > 0 ? fpsRaw : 24;
   const start = Math.max(0, Math.floor(Number(side.start) || 0));
   const total = Math.max(start + images.length, Number(side.total) || images.length);
+  const truncated = Boolean(side.truncated) || start > 0 || total > start + frameCount;
   const fallback = side.fallback && typeof side.fallback === "object"
     ? {
       code: String(side.fallback.code || "encode_failed"),
@@ -1236,6 +1325,7 @@ function normalizeSide(side) {
     : null;
   return {
     kind: "image",
+    format,
     ref: images[0],
     images,
     start,
@@ -1243,13 +1333,40 @@ function normalizeSide(side) {
     shown: images.length,
     width: images[0].width,
     height: images[0].height,
+    frame_count: frameCount,
+    fps,
+    duration: frameCount / fps,
+    truncated,
+    mixed_sizes: Boolean(side.mixed_sizes),
     fallback,
+    run_id: typeof side.run_id === "string" ? side.run_id : "",
   };
 }
 
 function normalizePayload(raw) {
   const payload = raw && typeof raw === "object" ? raw : {};
   return { a: normalizeSide(payload.a), b: normalizeSide(payload.b) };
+}
+
+// 适配器四级判别优先级（规格 §5.5 / §7.2）：
+// 1) kind=video -> video；2) kind=image + format=png_sequence -> image_sequence；
+// 3) kind=image 无 format -> legacy single image；4) error / empty / 未知 -> empty。
+function resolveSideMedia(payload) {
+  if (!payload || typeof payload !== "object") return "empty";
+  if (payload.kind === "video") return payload.ref ? "video" : "empty";
+  if (payload.kind === "error") return "error";
+  if (payload.kind === "image") {
+    if (!payload.images.length) return "empty";
+    return payload.format === "png_sequence" ? "image_sequence" : "legacy_image";
+  }
+  return "empty";
+}
+
+function sideErrorText(strings, sideData) {
+  if (sideData.code === "preview_write_failed") return strings.sideErrorWriteFailed(sideData.message);
+  if (sideData.code === "preview_frame_invalid") return strings.sideErrorFrameInvalid(sideData.message);
+  if (sideData.code === "preview_failed") return strings.sideErrorPreviewFailed(sideData.message);
+  return strings.sideError(sideData.message);
 }
 
 function mediaUrl(ref) {
@@ -1271,6 +1388,9 @@ function buildCaption(side) {
   el.dataset.side = side;
   const name = createEl("span", "atc-caption-name", side.toUpperCase());
   const meta = createEl("span", "atc-caption-meta");
+  const loading = createEl("span", "atc-loading");
+  loading.hidden = true;
+  loading.setAttribute("aria-live", "polite");
   const batch = createEl("span", "atc-batch");
   const prev = createEl("button", "atc-batch-btn", "‹");
   prev.type = "button";
@@ -1278,8 +1398,8 @@ function buildCaption(side) {
   const next = createEl("button", "atc-batch-btn", "›");
   next.type = "button";
   batch.append(prev, count, next);
-  el.append(name, meta, batch);
-  return { el, meta, batch, prev, count, next };
+  el.append(name, meta, loading, batch);
+  return { el, meta, loading, batch, prev, count, next };
 }
 
 function buildDownloadButton(side) {
@@ -1343,8 +1463,8 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     event.stopPropagation();
     state.linked = !state.linked;
     if (state.linked && canLinkFrames()) {
-      // 重新联动时两侧对齐：视频以当前主帧为准重新定位，PNG 序列以 A 侧帧号对齐 B 侧。
-      if (videoSides().length) {
+      // 重新联动时两侧对齐：以当前主帧为准重新定位（视频 seek 同步两侧，序列按帧索引同步两侧）。
+      if (playableSides().length) {
         if (!state.playback.playing) seekToFrame(currentPlaybackFrame());
       } else {
         state.indexB = clamp(state.indexA, 0, Math.max(0, state.payload.b.images.length - 1));
@@ -1357,6 +1477,22 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     updatePlaybackUI();
     linkButton.blur();
   });
+  // 视图模式切换：适应（fit，默认）/ 1:1 源像素（pixel）；仅 config.pixelScale 为真的节点启用。
+  const scaleControl = createEl("div", "atc-scale");
+  scaleControl.hidden = !config.pixelScale;
+  const scaleButtons = {};
+  for (const mode of ["fit", "pixel"]) {
+    const button = createEl("button", "atc-scale-btn");
+    button.type = "button";
+    button.dataset.scaleMode = mode;
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      setScaleMode(mode);
+      button.blur();
+    });
+    scaleControl.append(button);
+    scaleButtons[mode] = button;
+  }
   const fpsControl = createEl("label", "atc-fps");
   fpsControl.hidden = true;
   const fpsLabel = createEl("span", "atc-fps-label", "fps");
@@ -1378,7 +1514,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   startInput.autocomplete = "off";
   startInput.spellcheck = false;
   startControl.append(startLabel, startInput);
-  toolbar.append(modes, linkButton, fpsControl, startControl, resetButton);
+  toolbar.append(modes, scaleControl, linkButton, fpsControl, startControl, resetButton);
   root.append(toolbar);
 
   // 下载按钮不再独占一行：滑动/分屏模式内联在各自角标末尾，仅单侧模式内联在底部 caption 末尾。
@@ -1552,6 +1688,8 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     emptyCaptionBar,
     modeButtons,
     resetButton,
+    scaleControl,
+    scaleButtons,
     linkButton,
     fpsControl,
     fpsInput,
@@ -1584,6 +1722,12 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       raf: 0,
       lastSyncAt: 0,
       wasPlaying: false,
+      // PNG 帧序列时钟（单位：秒；仅用于换算，帧边界由整数帧判定）。
+      clockTime: 0,
+      anchorTime: 0,
+      anchorWall: 0,
+      // 页面隐藏期间冻结序列时钟，恢复可见后重新锚定（hiddenResume 标记需恢复 rAF）。
+      hiddenResume: false,
       masterSide: (savedState.masterSide === "a" || savedState.masterSide === "b")
         ? savedState.masterSide
         : null,
@@ -1594,6 +1738,8 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     noticeParts: [],
     noticeExpanded: false,
     mode: MODES.includes(savedState.mode) ? savedState.mode : "slide",
+    // 1:1 源像素模式（规格 §7.8）：旧工作流缺省 "fit"；仅 pixelScale=true 的节点允许 "pixel"。
+    scaleMode: config.pixelScale && savedState.scaleMode === "pixel" ? "pixel" : "fit",
     linked: savedState.linked !== false,
     views: {
       slide: { zoom: 1, panX: 0, panY: 0 },
@@ -1618,7 +1764,445 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     downloadTimers: { a: 0, b: 0 },
     stale: { a: false, b: false },
     mediaError: { a: false, b: false },
+    loading: { a: false, b: false },
     runFailed: false,
+    // 媒体适配器（每侧一个）与 PNG 序列加载器（每侧独立缓存 / 请求槽位）。
+    adapters: { a: null, b: null },
+    loaders: { a: null, b: null },
+  };
+
+  // ---- 媒体适配层（规格 §7.2） ----
+  // 四级判别：video / image_sequence / legacy_image / error / empty；
+  // 单帧 PNG 是合法 image 适配器（可帧访问 / 下载 / 比较显示），只是 isPlayable() 为 false。
+  function createSideAdapter(side, payload) {
+    const media = resolveSideMedia(payload);
+    const isSequence = media === "image_sequence";
+    const isVideo = media === "video";
+    const isImage = isSequence || media === "legacy_image";
+    const fps = () => {
+      const raw = Number(payload.fps);
+      return Number.isFinite(raw) && raw > 0 ? raw : 24;
+    };
+    const frameCount = () => {
+      if (isVideo) return Math.max(0, Number(payload.frame_count) || 0);
+      if (isImage) return payload.images.length;
+      return 0;
+    };
+    const start = () => Math.max(0, Math.floor(Number(payload.start) || 0));
+    const total = () => {
+      const count = frameCount();
+      return Math.max(start() + count, Math.floor(Number(payload.total) || count));
+    };
+    const duration = () => {
+      if (isImage) return frameCount() / fps();
+      const raw = Number(payload.duration);
+      if (Number.isFinite(raw) && raw > 0) return raw;
+      const video = state.videos[side];
+      const mediaDuration = Number(video?.duration);
+      return Number.isFinite(mediaDuration) && mediaDuration > 0 ? mediaDuration : 0;
+    };
+    const currentIndex = () => {
+      if (isVideo) {
+        const count = Math.max(1, frameCount());
+        const video = state.videos[side];
+        const time = Number.isFinite(video?.currentTime) ? video.currentTime : 0;
+        return clamp(Math.floor(time * fps() + 1e-3), 0, count - 1);
+      }
+      if (isImage) {
+        const count = frameCount();
+        if (!count) return 0;
+        const index = side === "a" ? state.indexA : state.indexB;
+        return clamp(index, 0, count - 1);
+      }
+      return 0;
+    };
+    const refFor = (index) => {
+      if (isVideo) return payload.ref || null;
+      if (!isImage) return null;
+      if (!payload.images.length) return null;
+      const target = clamp(Math.round(Number(index) || 0), 0, payload.images.length - 1);
+      return payload.images[target] || null;
+    };
+    const seekToIndex = (index) => {
+      const count = frameCount();
+      if (!count) return;
+      const target = clamp(Math.round(Number(index) || 0), 0, count - 1);
+      if (isVideo) {
+        seekSideTime(side, frameSeekTime(target, fps()));
+      } else if (isSequence) {
+        setSequenceFrameIndex(side, target);
+      } else {
+        setLegacyImageIndex(side, target);
+      }
+    };
+    const kind = () => {
+      if (isImage) return "image";
+      if (isVideo) return "video";
+      return media === "error" ? "error" : "empty";
+    };
+    const isPlayable = () => {
+      if (!(isVideo || isSequence)) return false;
+      if (state.stale[side] || state.mediaError[side]) return false;
+      if (!(frameCount() > 1)) return false;
+      if (isVideo) return Boolean(payload.ref);
+      return true;
+    };
+    return {
+      side,
+      media,
+      isSequence: () => isSequence,
+      isVideo: () => isVideo,
+      isImage,
+      kind,
+      frameCount,
+      fps,
+      duration,
+      start,
+      total,
+      currentIndex,
+      seekToIndex,
+      isPlayable,
+      refFor,
+    };
+  }
+
+  const adapterFor = (side) => state.adapters[side] || createSideAdapter(side, state.payload[side]);
+  const rebuildAdapters = () => {
+    state.adapters.a = createSideAdapter("a", state.payload.a);
+    state.adapters.b = createSideAdapter("b", state.payload.b);
+  };
+  // 先占位，state.payload 初始为 normalizePayload(null)。
+  state.adapters.a = createSideAdapter("a", state.payload.a);
+  state.adapters.b = createSideAdapter("b", state.payload.b);
+
+  const nowMs = () => (
+    typeof performance !== "undefined" && performance.now ? performance.now() : Date.now()
+  );
+
+  // ---- PNG 序列加载器（规格 §7.5） ----
+  // 每侧独立状态：targetIndex / targetGeneration / nextRequestId / foreground（最多 1）/
+  // prefetch（requestId -> 请求，最多 2）/ cache（index -> {img, state}，不保存 targetGeneration）。
+  const createSequenceLoader = (side) => ({
+    side,
+    targetIndex: -1,
+    targetGeneration: 0,
+    nextRequestId: 0,
+    foreground: null,
+    prefetch: new Map(),
+    cache: new Map(),
+    displayedIndex: -1,
+    displayedImage: null,
+  });
+  state.loaders.a = createSequenceLoader("a");
+  state.loaders.b = createSequenceLoader("b");
+
+  const releaseImage = (img) => {
+    if (!img) return;
+    img.onload = null;
+    img.onerror = null;
+    try {
+      img.src = "";
+    } catch (error) {
+      // 忽略释放失败
+    }
+  };
+
+  const cancelForegroundRequest = (loader) => {
+    const request = loader.foreground;
+    if (!request) return;
+    loader.foreground = null;
+    releaseImage(request.img);
+  };
+
+  const cancelPrefetchRequest = (loader, request) => {
+    if (!request) return;
+    loader.prefetch.delete(request.requestId);
+    releaseImage(request.img);
+  };
+
+  const cancelAllPrefetches = (loader) => {
+    for (const request of Array.from(loader.prefetch.values())) {
+      cancelPrefetchRequest(loader, request);
+    }
+    loader.prefetch.clear();
+  };
+
+  const cacheGetReady = (loader, index) => {
+    const entry = loader.cache.get(index);
+    if (!entry || entry.state !== "ready" || !entry.img) return null;
+    return entry;
+  };
+
+  // 淘汰最远且非当前目标 / 非当前显示帧的缓存项；共享引用的显示图像不置空 src。
+  const evictSequenceCache = (loader) => {
+    while (loader.cache.size > SEQUENCE_CACHE_LIMIT) {
+      let victim = null;
+      let bestDistance = -1;
+      for (const index of loader.cache.keys()) {
+        if (index === loader.targetIndex || index === loader.displayedIndex) continue;
+        const distance = Math.abs(index - loader.targetIndex);
+        if (distance > bestDistance) {
+          bestDistance = distance;
+          victim = index;
+        }
+      }
+      if (victim === null) break;
+      const entry = loader.cache.get(victim);
+      loader.cache.delete(victim);
+      if (entry?.img && entry.img !== loader.displayedImage) {
+        releaseImage(entry.img);
+      }
+    }
+  };
+
+  const cacheSetEntry = (side, index, img, entryState = "ready") => {
+    const loader = state.loaders[side];
+    const adapter = adapterFor(side);
+    if (!loader || !adapter.isSequence()) return;
+    if (index < 0 || index >= adapter.frameCount()) return;
+    loader.cache.set(index, { img, state: entryState });
+    evictSequenceCache(loader);
+  };
+
+  const clearSequenceLoader = (side) => {
+    const loader = state.loaders[side];
+    if (!loader) return;
+    cancelForegroundRequest(loader);
+    cancelAllPrefetches(loader);
+    for (const entry of loader.cache.values()) {
+      if (entry?.img) releaseImage(entry.img);
+    }
+    loader.cache.clear();
+    loader.displayedIndex = -1;
+    loader.displayedImage = null;
+    loader.targetIndex = -1;
+    loader.targetGeneration += 1;
+    state.loading[side] = false;
+  };
+
+  const setSideLoading = (side, loading) => {
+    state.loading[side] = Boolean(loading);
+    const badge = state.captions[side].loading;
+    if (!badge) return;
+    badge.textContent = state.loading[side] ? getStrings().loading : "";
+    badge.hidden = !state.loading[side];
+    state.captions[side].el.classList.toggle("is-loading", state.loading[side]);
+    state.captions[side].el.setAttribute("aria-busy", state.loading[side] ? "true" : "false");
+  };
+
+  const sideImageElements = (side) => (
+    side === "a"
+      ? [state.overlayImgA, state.splitImgA]
+      : [state.overlayImgB, state.splitImgB]
+  );
+
+  // 只有通过前台三项校验或缓存命中时才更新 DOM；预取不调用本函数。
+  const commitDisplay = (side, index, img) => {
+    const loader = state.loaders[side];
+    if (!loader) return;
+    loader.displayedIndex = index;
+    loader.displayedImage = img || null;
+    const url = img?.src || "";
+    for (const image of sideImageElements(side)) {
+      if (!url) continue;
+      if (image.dataset.src !== url) {
+        image.dataset.src = url;
+        image.src = url;
+      }
+      image.alt = side.toUpperCase();
+      // 首帧 / 新目标帧就绪后取消占位隐藏；非当前布局的容器由 renderImages 控制显隐。
+      image.hidden = false;
+    }
+    setSideLoading(side, false);
+  };
+
+  const handleSequenceFrameError = (side) => {
+    // 当前目标帧加载失败（404 / 解码失败）：该侧按 stale 失效处理并清空缓存。
+    clearSide(side, { stale: true });
+  };
+
+  const desiredPrefetchIndexes = (side, target) => {
+    const adapter = adapterFor(side);
+    if (!adapter || !adapter.isPlayable()) return [];
+    const count = adapter.frameCount();
+    const offsets = state.playback.playing ? [target + 1, target + 2] : [target - 1, target + 1];
+    const indexes = [];
+    for (const index of offsets) {
+      if (index < 0 || index >= count) continue;
+      if (index === target) continue;
+      if (!indexes.includes(index)) indexes.push(index);
+    }
+    return indexes;
+  };
+
+  const startPrefetchRequest = (side, index) => {
+    const loader = state.loaders[side];
+    const adapter = adapterFor(side);
+    const requestId = ++loader.nextRequestId;
+    const img = new Image();
+    img.decoding = "async";
+    const request = { generation: loader.targetGeneration, requestId, index, img };
+    const payloadToken = state.payload[side];
+    loader.prefetch.set(requestId, request);
+    img.onload = () => {
+      const current = state.loaders[side];
+      if (!current || state.payload[side] !== payloadToken) return;
+      if (request.generation !== current.targetGeneration) return;
+      if (current.prefetch.get(request.requestId) !== request) return;
+      current.prefetch.delete(request.requestId);
+      // 预取只入缓存：不触碰显示元素 / dataset.src / 加载态，也不直接提交显示。
+      cacheSetEntry(side, request.index, img, "ready");
+    };
+    img.onerror = () => {
+      const current = state.loaders[side];
+      if (!current || state.payload[side] !== payloadToken) return;
+      if (request.generation !== current.targetGeneration) return;
+      if (current.prefetch.get(request.requestId) !== request) return;
+      current.prefetch.delete(request.requestId);
+      cacheSetEntry(side, request.index, null, "failed");
+    };
+    img.src = mediaUrl(adapter.refFor(index));
+  };
+
+  const schedulePrefetch = (side) => {
+    const adapter = adapterFor(side);
+    const loader = state.loaders[side];
+    if (!adapter || !adapter.isSequence()) return;
+    if (state.stale[side] || state.mediaError[side]) {
+      cancelAllPrefetches(loader);
+      return;
+    }
+    if (!adapter.isPlayable() || loader.targetIndex < 0) {
+      cancelAllPrefetches(loader);
+      return;
+    }
+    const target = loader.targetIndex;
+    const desired = desiredPrefetchIndexes(side, target);
+    for (const request of Array.from(loader.prefetch.values())) {
+      if (!desired.includes(request.index)) cancelPrefetchRequest(loader, request);
+    }
+    for (const index of desired) {
+      if (loader.prefetch.size >= SEQUENCE_PREFETCH_LIMIT) break;
+      if (loader.foreground && loader.foreground.index === index) continue;
+      if (loader.cache.has(index)) continue;
+      let already = false;
+      for (const request of loader.prefetch.values()) {
+        if (request.index === index) already = true;
+      }
+      if (already) continue;
+      startPrefetchRequest(side, index);
+    }
+  };
+
+  const refreshSequencePrefetch = () => {
+    for (const side of ["a", "b"]) {
+      const adapter = adapterFor(side);
+      if (adapter.isSequence()) schedulePrefetch(side);
+    }
+  };
+
+  // 请求目标帧：目标变化时先递增 targetGeneration、取消旧前台与全部旧预取，
+  // 命中当前 payload 缓存时直接提交显示并完整结束加载状态（不再发起前台请求）。
+  const requestSequenceFrame = (side, index) => {
+    const adapter = adapterFor(side);
+    if (!adapter || !adapter.isSequence()) return;
+    const loader = state.loaders[side];
+    const count = adapter.frameCount();
+    if (!count || state.stale[side] || state.mediaError[side]) return;
+    const target = clamp(Math.round(Number(index) || 0), 0, count - 1);
+    const changed = loader.targetIndex !== target;
+    if (!changed) {
+      if (loader.displayedIndex === target && !loader.foreground) {
+        setSideLoading(side, false);
+        schedulePrefetch(side);
+        return;
+      }
+      if (
+        loader.foreground
+        && loader.foreground.generation === loader.targetGeneration
+        && loader.foreground.index === target
+      ) {
+        setSideLoading(side, true);
+        return;
+      }
+    }
+    if (changed) {
+      loader.targetIndex = target;
+      loader.targetGeneration += 1;
+      cancelForegroundRequest(loader);
+      cancelAllPrefetches(loader);
+    }
+    // 缓存命中：缓存项不比较 targetGeneration，跨目标代次复用。
+    const cached = cacheGetReady(loader, target);
+    if (cached) {
+      cancelForegroundRequest(loader);
+      commitDisplay(side, target, cached.img);
+      setSideLoading(side, false);
+      renderChrome();
+      schedulePrefetch(side);
+      return;
+    }
+    if (loader.displayedIndex === target && !loader.foreground) {
+      setSideLoading(side, false);
+      schedulePrefetch(side);
+      return;
+    }
+    if (
+      loader.foreground
+      && loader.foreground.index === target
+      && loader.foreground.generation === loader.targetGeneration
+    ) {
+      setSideLoading(side, true);
+      return;
+    }
+    cancelForegroundRequest(loader);
+    const requestId = ++loader.nextRequestId;
+    const img = new Image();
+    img.decoding = "async";
+    const request = { generation: loader.targetGeneration, requestId, index: target, img };
+    const payloadToken = state.payload[side];
+    loader.foreground = request;
+    setSideLoading(side, true);
+    img.onload = () => {
+      const current = state.loaders[side];
+      if (!current || state.payload[side] !== payloadToken) return;
+      // 前台回调三项校验：generation + foreground.requestId + targetIndex。
+      if (request.generation !== current.targetGeneration) return;
+      if (!current.foreground || request.requestId !== current.foreground.requestId) return;
+      if (request.index !== current.targetIndex) return;
+      current.foreground = null;
+      cacheSetEntry(side, request.index, img, "ready");
+      commitDisplay(side, request.index, img);
+      setSideLoading(side, false);
+      renderChrome();
+      schedulePrefetch(side);
+    };
+    img.onerror = () => {
+      const current = state.loaders[side];
+      if (!current || state.payload[side] !== payloadToken) return;
+      if (request.generation !== current.targetGeneration) return;
+      if (!current.foreground || request.requestId !== current.foreground.requestId) return;
+      if (request.index !== current.targetIndex) return;
+      current.foreground = null;
+      setSideLoading(side, false);
+      handleSequenceFrameError(side);
+    };
+    img.src = mediaUrl(adapter.refFor(target));
+  };
+
+  // 从时间换算窗口内帧索引：min(floor(t * fps + 1e-6), count - 1)。
+  const sequenceFrameIndex = (t, fps, count) => {
+    if (!(count > 0)) return 0;
+    return Math.min(Math.max(0, Math.floor(t * fps + 1e-6)), count - 1);
+  };
+
+  // 序列时钟：基于 performance.now() 的单调时间推进；暂停时返回 clockTime。
+  const sequenceClockTime = () => {
+    const p = state.playback;
+    if (!p.playing) return p.clockTime;
+    const now = nowMs();
+    const elapsed = Math.max(0, now - p.anchorWall) / 1000;
+    return p.anchorTime + elapsed * p.speed;
   };
 
   // ---- 原生参数行隐藏与工具栏紧凑控件（fps / preview_start） ----
@@ -1799,11 +2383,10 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   }
 
   const currentRef = (side) => {
-    const sideData = state.payload[side];
-    if (sideData.kind === "video") return sideData.ref || null;
-    if (sideData.kind !== "image") return null;
+    const adapter = adapterFor(side);
+    if (!adapter) return null;
     const index = side === "a" ? state.indexA : state.indexB;
-    return sideData.images[index] || null;
+    return adapter.refFor(index);
   };
 
   const persistState = () => {
@@ -1813,17 +2396,13 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       split: Number(state.restingSplit.toFixed(4)),
       linked: state.linked,
       masterSide: state.playback.masterSide,
+      scaleMode: state.scaleMode,
     };
   };
 
-  // 单侧可切换的帧数：视频取编码帧数，PNG 序列取图片数。
+  // 单侧可切换的帧数：统一走媒体适配器（视频取 frame_count，PNG 序列取 images.length）。
   // 两侧都至少有 2 帧时，联动开关才有意义（视频与 PNG 序列都适用）。
-  const sidePreviewFrameCount = (side) => {
-    const sideData = state.payload[side];
-    if (sideData.kind === "video") return Math.max(0, Number(sideData.frame_count) || 0);
-    if (sideData.kind === "image") return sideData.images.length;
-    return 0;
-  };
+  const sidePreviewFrameCount = (side) => adapterFor(side).frameCount();
 
   const canLinkFrames = () => (
     sidePreviewFrameCount("a") > 1 && sidePreviewFrameCount("b") > 1
@@ -1835,10 +2414,27 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
 
   const currentView = () => state.views[state.mode] || state.views.slide;
 
+  // 1:1 源像素模式：仅 pixelScale=true 的节点且 scaleMode === "pixel" 时生效。
+  const isPixelScale = () => Boolean(config.pixelScale) && state.scaleMode === "pixel";
+
+  // ComfyUI 新版前端把节点 DOM 挂在按画布缩放（祖先 transform: scale(k)）的容器里：
+  // getBoundingClientRect / 指针 clientX 是屏幕像素，而元素内联宽高、transform 平移是本地 CSS 像素。
+  // 用舞台的 屏幕宽 / 布局宽（offsetWidth）得到换算系数 k；无缩放环境（含测试 harness）为 1。
+  const clientScale = () => {
+    const el = state.stage;
+    if (!el) return 1;
+    const rect = el.getBoundingClientRect();
+    const width = el.offsetWidth;
+    if (!(width > 0) || !(rect.width > 0)) return 1;
+    const scale = rect.width / width;
+    return Number.isFinite(scale) && scale > 0.05 ? scale : 1;
+  };
+
   // 只有存在可复位的改动（缩放/平移/滑动分割线偏离中点）时才点亮复位按钮。
+  // 1:1 模式 zoom 可小于 1（最小 PIXEL_ZOOM_MIN），因此按 |zoom - 1| 判断。
   const canReset = () => {
     const view = currentView();
-    if (view.zoom > 1.0001 || Math.abs(view.panX) > 0.01 || Math.abs(view.panY) > 0.01) return true;
+    if (Math.abs(view.zoom - 1) > 0.0001 || Math.abs(view.panX) > 0.01 || Math.abs(view.panY) > 0.01) return true;
     if (state.mode === "slide") {
       const split = state.dragging ? state.split : state.restingSplit;
       if (Math.abs(split - 0.5) > 0.001) return true;
@@ -1899,8 +2495,45 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     return { sides, anchorRect };
   };
 
+  // 1:1 模式几何（规格 §7.8）：extent_i = dim_i * zoom；extent = max_i(extent_i)；
+  // V = 视口宽 / 高（分屏模式取各 pane 宽 / 高的最小值）；range = max(0, (extent - V) / 2)。
+  const pixelViewMetrics = () => {
+    const { sides } = getViewGeometry(null);
+    const zoom = currentView().zoom;
+    const scale = clientScale();
+    let extentX = 0;
+    let extentY = 0;
+    let minW = Infinity;
+    let minH = Infinity;
+    for (const { rect, ref } of sides) {
+      if (ref.width > 0 && ref.height > 0) {
+        extentX = Math.max(extentX, ref.width * zoom);
+        extentY = Math.max(extentY, ref.height * zoom);
+      }
+      if (rect.width > 0 && rect.height > 0) {
+        // 视口尺寸换算到与 extent 相同的本地 CSS 像素。
+        minW = Math.min(minW, rect.width / scale);
+        minH = Math.min(minH, rect.height / scale);
+      }
+    }
+    if (!sides.length || !Number.isFinite(minW) || !Number.isFinite(minH)) {
+      return { rangeX: 0, rangeY: 0 };
+    }
+    return {
+      rangeX: Math.max(0, (extentX - minW) / 2),
+      rangeY: Math.max(0, (extentY - minH) / 2),
+    };
+  };
+
   const clampView = () => {
     const view = currentView();
+    if (isPixelScale()) {
+      view.zoom = clamp(view.zoom, PIXEL_ZOOM_MIN, MAX_ZOOM);
+      const { rangeX, rangeY } = pixelViewMetrics();
+      view.panX = clamp(view.panX, -rangeX, rangeX);
+      view.panY = clamp(view.panY, -rangeY, rangeY);
+      return;
+    }
     if (!(view.zoom > 1.0001)) {
       view.zoom = 1;
       view.panX = 0;
@@ -1918,13 +2551,15 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     let maxX = Infinity;
     let minY = -Infinity;
     let maxY = Infinity;
+    const scale = clientScale();
     for (const { rect, ref } of sides) {
       if (!(ref.width > 0 && ref.height > 0)) continue;
       const fit = Math.min(rect.width / ref.width, rect.height / ref.height);
       const width = ref.width * fit * view.zoom;
       const height = ref.height * fit * view.zoom;
-      const rangeX = Math.max(0, (width - rect.width) / 2);
-      const rangeY = Math.max(0, (height - rect.height) / 2);
+      // 平移量是本地 CSS 像素，range 需由屏幕像素除以缩放系数。
+      const rangeX = Math.max(0, (width - rect.width) / 2) / scale;
+      const rangeY = Math.max(0, (height - rect.height) / 2) / scale;
       minX = Math.max(minX, -rangeX);
       maxX = Math.min(maxX, rangeX);
       minY = Math.max(minY, -rangeY);
@@ -1936,38 +2571,86 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     else view.panY = clamp(view.panY, minY, maxY);
   };
 
+  // 1:1 模式下可拖动平移的条件：当前帧显示尺寸超出视口（任一轴 range > 0）；
+  // fit 模式保持“仅放大后可拖动”。
+  const canPanView = (view = currentView()) => {
+    if (isPixelScale()) {
+      const { rangeX, rangeY } = pixelViewMetrics();
+      return rangeX > 0.01 || rangeY > 0.01;
+    }
+    return view.zoom > 1.0001;
+  };
+
   const applyView = () => {
     const view = currentView();
-    const transform = `translate3d(${view.panX}px, ${view.panY}px, 0) scale(${view.zoom})`;
-    for (const element of [
-      state.overlayImgA, state.overlayImgB, state.splitImgA, state.splitImgB,
-      state.videos.a, state.videos.b,
-    ]) {
-      element.style.transform = transform;
+    const pixel = isPixelScale();
+    state.stage.classList.toggle("is-pixel-scale", pixel);
+    // fit：共享屏幕空间 transform（translate3d + scale），object-fit: contain 适配；
+    // 1:1：元素 CSS 尺寸 = 源尺寸 × zoom（s_A = s_B = zoom，CSS px / 源像素），
+    //      元素中心位于所在视口中心 + (panX, panY)，不再用 scale 变换。
+    const transform = pixel
+      ? `translate(-50%, -50%) translate3d(${view.panX}px, ${view.panY}px, 0)`
+      : `translate3d(${view.panX}px, ${view.panY}px, 0) scale(${view.zoom})`;
+    const sides = [
+      ["a", [state.overlayImgA, state.splitImgA]],
+      ["b", [state.overlayImgB, state.splitImgB]],
+    ];
+    for (const [side, images] of sides) {
+      const ref = currentRef(side);
+      for (const element of images) {
+        if (pixel && ref && ref.width > 0 && ref.height > 0) {
+          element.style.width = `${ref.width * view.zoom}px`;
+          element.style.height = `${ref.height * view.zoom}px`;
+        } else {
+          element.style.width = "";
+          element.style.height = "";
+        }
+        element.style.transform = transform;
+      }
     }
-    const zoomed = view.zoom > 1.0001;
-    state.stage.classList.toggle("is-zoomed", zoomed && !state.panning);
+    for (const element of [state.videos.a, state.videos.b]) {
+      element.style.transform = pixel
+        ? `translate3d(${view.panX}px, ${view.panY}px, 0)`
+        : `translate3d(${view.panX}px, ${view.panY}px, 0) scale(${view.zoom})`;
+    }
+    const pannable = pixel ? canPanView(view) : view.zoom > 1.0001;
+    state.stage.classList.toggle("is-zoomed", pannable && !state.panning);
     state.stage.classList.toggle("is-panning", state.panning);
     updateResetState();
   };
 
   // Alt+滚轮：以鼠标位置为锚点缩放图像显示窗口，不改变画布缩放。
+  // 1:1 模式缩放范围 [PIXEL_ZOOM_MIN, MAX_ZOOM]，fit 模式 [1, MAX_ZOOM]；
+  // 锚点换算相同：panX' = centerX * (1 - ratio) + panX * ratio，保证指针下的源位置不漂移。
   const zoomAt = (event) => {
     const view = currentView();
     const delta = Number(event.deltaY) || 0;
     if (!delta) return;
     const oldZoom = view.zoom;
-    const nextZoom = clamp(oldZoom * Math.exp(-delta * ZOOM_WHEEL_FACTOR), 1, MAX_ZOOM);
+    const minZoom = isPixelScale() ? PIXEL_ZOOM_MIN : 1;
+    const nextZoom = clamp(oldZoom * Math.exp(-delta * ZOOM_WHEEL_FACTOR), minZoom, MAX_ZOOM);
     if (Math.abs(nextZoom - oldZoom) < 0.0001) return;
     const { anchorRect, sides } = getViewGeometry(event);
     if (sides.length && anchorRect && anchorRect.width > 0 && anchorRect.height > 0) {
-      const centerX = event.clientX - anchorRect.left - anchorRect.width / 2;
-      const centerY = event.clientY - anchorRect.top - anchorRect.height / 2;
+      // 指针与 rect 是屏幕像素，pan 是本地 CSS 像素：先除以舞台缩放系数。
+      const scale = clientScale();
+      const centerX = (event.clientX - anchorRect.left - anchorRect.width / 2) / scale;
+      const centerY = (event.clientY - anchorRect.top - anchorRect.height / 2) / scale;
       const ratio = nextZoom / oldZoom;
       view.panX = centerX * (1 - ratio) + view.panX * ratio;
       view.panY = centerY * (1 - ratio) + view.panY * ratio;
     }
     view.zoom = nextZoom;
+    clampView();
+    applyView();
+  };
+
+  // 1:1 模式下切到尺寸不同的帧：保持 zoom，重新居中并按新尺寸约束 pan（规格 §7.8 混合尺寸帧）。
+  const recenterPixelViewOnFrameChange = () => {
+    if (!isPixelScale()) return;
+    const view = currentView();
+    view.panX = 0;
+    view.panY = 0;
     clampView();
     applyView();
   };
@@ -2005,6 +2688,33 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     image.hidden = false;
   };
 
+  // PNG 序列显示：只展示已提交显示的 Image（前台三项校验或缓存命中），
+  // 新目标加载中保留上一帧画面（不提前切 src），首帧未就绪时隐藏元素显示占位。
+  const applySequenceDisplay = (side, overlayMode) => {
+    const loader = state.loaders[side];
+    const active = side === "a"
+      ? (overlayMode ? state.overlayImgA : state.splitImgA)
+      : (overlayMode ? state.overlayImgB : state.splitImgB);
+    const inactive = side === "a"
+      ? (overlayMode ? state.splitImgA : state.overlayImgA)
+      : (overlayMode ? state.splitImgB : state.overlayImgB);
+    inactive.hidden = true;
+    const img = loader?.displayedImage;
+    if (img && img.src) {
+      if (active.dataset.src !== img.src) {
+        active.dataset.src = img.src;
+        active.src = img.src;
+      }
+      active.alt = side.toUpperCase();
+      active.hidden = false;
+    } else {
+      active.hidden = true;
+      active.removeAttribute("src");
+      delete active.dataset.src;
+      active.alt = "";
+    }
+  };
+
   const resetSideDownload = (side) => {
     state.downloading[side] = false;
     state.downloadError[side] = false;
@@ -2014,23 +2724,24 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     }
   };
 
-  // ---- 视频媒体层与播放同步 ----
-  const sideKind = (side) => state.payload[side].kind;
+  // ---- 媒体适配层与播放同步 ----
+  const sideKind = (side) => adapterFor(side).kind();
   const hasPlayableVideo = (side) => {
-    const sideData = state.payload[side];
-    return sideData.kind === "video"
-      && Boolean(sideData.ref)
-      && !state.stale[side]
-      && !state.mediaError[side];
+    const adapter = adapterFor(side);
+    return adapter.isVideo() && adapter.isPlayable();
   };
-  const videoSides = () => ["a", "b"].filter(hasPlayableVideo);
+  // 任一侧适配器 isPlayable() 即进入播放条 / 序列时钟（不依赖 kind === "video"）。
+  const playableSides = () => ["a", "b"].filter((side) => adapterFor(side).isPlayable());
 
   const sideFps = (side) => {
-    const fps = Number(state.payload[side].fps);
+    const adapter = adapterFor(side);
+    const fps = adapter ? Number(adapter.fps()) : 24;
     return Number.isFinite(fps) && fps > 0 ? fps : 24;
   };
 
   const sideDuration = (side) => {
+    const adapter = adapterFor(side);
+    if (adapter && adapter.isImage) return adapter.duration();
     const sideData = state.payload[side];
     const duration = Number(sideData.duration);
     if (Number.isFinite(duration) && duration > 0) return duration;
@@ -2039,9 +2750,22 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     return Number.isFinite(mediaDuration) && mediaDuration > 0 ? mediaDuration : 0;
   };
 
+  const usesSequenceClock = () => playableSides().some((side) => adapterFor(side).isSequence());
+
+  const timelineFps = () => {
+    const sides = playableSides();
+    if (!sides.length) return 24;
+    return sideFps(barMaster(sides));
+  };
+
   const playbackDuration = () => {
-    const sides = videoSides();
+    const sides = playableSides();
     if (!sides.length) return 0;
+    // PNG 序列：显示时长 = maxFrameCount / fps，仅用于展示，不作为帧边界依据。
+    if (usesSequenceClock()) {
+      const frames = independentPlayback() ? barFrameCount(sides) : playbackFrameCount(sides);
+      return frames / timelineFps();
+    }
     // VIDEO 节点：时间轴与播放时长只跟随主控侧（联动态 A 为主控 / 独立态 masterSide），
     // 不取两侧最大时长；IMAGE 节点保留原有「较长一侧」语义。
     if (followsMasterTimeline) return sideDuration(barMaster(sides));
@@ -2081,8 +2805,18 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   };
 
   const masterTime = () => {
-    const sides = videoSides();
+    const sides = playableSides();
     if (!sides.length) return 0;
+    // PNG 序列由序列时钟提供时间（秒）；独立态暂停时直接取主控侧当前帧索引，
+    // 使切换主控侧或单侧翻页后播放条帧号与主控侧角标保持一致；VIDEO 仍以 <video>.currentTime 为时钟。
+    if (usesSequenceClock()) {
+      if (independentPlayback() && !state.playback.playing) {
+        const master = barMaster(sides);
+        const adapter = adapterFor(master);
+        if (adapter.isSequence()) return adapter.currentIndex() / sideFps(master);
+      }
+      return sequenceClockTime();
+    }
     if (sides.length === 1) {
       const video = state.videos[sides[0]];
       return Number.isFinite(video?.currentTime) ? video.currentTime : 0;
@@ -2131,12 +2865,12 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   };
 
   const seekAll = (time) => {
-    for (const side of videoSides()) seekSideTime(side, time);
+    for (const side of playableSides()) seekSideTime(side, time);
     return time;
   };
 
   const syncTolerance = () => {
-    const sides = videoSides();
+    const sides = playableSides();
     let fps = Infinity;
     for (const side of sides) fps = Math.min(fps, sideFps(side));
     return 0.5 / (Number.isFinite(fps) ? fps : 24);
@@ -2145,7 +2879,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   // 播放中以 A 为主时钟按时间同步 B；只有偏差超过半帧阈值才 seek，避免高频抖动。
   // 独立模式（两侧多帧且联动关闭）不做强制同步，保留两侧各自的帧偏移。
   const syncVideos = () => {
-    const sides = videoSides();
+    const sides = playableSides();
     if (sides.length < 2 || state.scrubbing) return;
     if (!state.linked && canLinkFrames()) return;
     const time = masterTime();
@@ -2242,14 +2976,28 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       if (sideData.kind === "error") {
         // 单侧预览失败：只在另一侧有可用媒体时进入提示条；两侧都没有可用媒体时
         // 由空态正文显示错误，避免重复。
-        if (anyMedia) parts.push(`${prefix(side)}${strings.sideError(sideData.message)}`);
+        if (anyMedia) parts.push(`${prefix(side)}${sideErrorText(strings, sideData)}`);
         continue;
       }
+      // VIDEO 编码降级产生的单帧 PNG（kind=image + fallback）：保留 VIDEO 降级提示。
       if (sideData.kind === "image" && sideData.fallback) {
         parts.push(`${prefix(side)}${strings.videoUnavailable(sideData.total, sideData.start || 0)}`);
       }
-      // 起点落在末尾等场景下预览窗口只剩 1 帧，按 PNG 展示，仍提示全局区间。
-      if (sideData.kind === "image" && !sideData.fallback && (sideData.start || 0) > 0) {
+      if (sideData.kind === "image" && sideData.format === "png_sequence") {
+        // PNG 帧序列：截断 / 起点非 1 时提示全局区间。
+        if (sideData.truncated) {
+          const startOffset = Math.max(0, Math.floor(Number(sideData.start) || 0));
+          parts.push(startOffset > 0
+            ? strings.truncatedRange(
+              side,
+              startOffset + 1,
+              startOffset + sideData.images.length,
+              sideData.total,
+            )
+            : strings.truncated(side, sideData.images.length, sideData.total));
+        }
+      } else if (sideData.kind === "image" && !sideData.fallback && (sideData.start || 0) > 0) {
+        // 旧单帧 PNG 起点非 1 时仍提示全局区间。
         parts.push(strings.truncatedRange(
           side,
           sideData.start + 1,
@@ -2262,12 +3010,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
         parts.push(`${prefix(side)}${strings.mediaError}`);
       }
       if (sideData.kind === "video") {
-        if (sideData.downscaled) {
-          parts.push(strings.downscaled(
-            side, sideData.source_width, sideData.source_height, sideData.width, sideData.height,
-          ));
-        }
-        if (sideData.mixed_sizes) parts.push(strings.mixedSizes(side));
+        if (sideData.mixed_sizes) parts.push(`${prefix(side)}${strings.mixedTitle}`);
         if (sideData.truncated) {
           const startOffset = Math.max(0, Math.floor(Number(sideData.start) || 0));
           parts.push(startOffset > 0
@@ -2295,10 +3038,10 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     renderNoticeText();
   };
 
-  const playbackMaster = (sides = videoSides()) => (sides.includes("a") ? "a" : "b");
+  const playbackMaster = (sides = playableSides()) => (sides.includes("a") ? "a" : "b");
 
   // 独立态播放条的主控侧：默认 A 优先，可由播放条侧别徽标在 A / B 间切换；联动态始终 A 优先。
-  const preferredMasterSide = (sides = videoSides()) => {
+  const preferredMasterSide = (sides = playableSides()) => {
     if (independentPlayback()) {
       const chosen = state.playback.masterSide;
       if ((chosen === "a" || chosen === "b") && sides.includes(chosen)) return chosen;
@@ -2306,9 +3049,10 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     return playbackMaster(sides);
   };
 
-  // 单侧预览帧数：优先用后端编码帧数，缺失时按 时长 × fps 估算。
+  // 单侧预览帧数：统一走媒体适配器（PNG 序列取 images.length，视频取 frame_count）。
   const sideFrameCount = (side) => {
-    const count = Number(state.payload[side].frame_count);
+    const adapter = adapterFor(side);
+    const count = adapter ? adapter.frameCount() : 0;
     if (count > 0) return count;
     return Math.max(1, Math.round(sideDuration(side) * sideFps(side)) || 1);
   };
@@ -2321,8 +3065,8 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
 
   // 播放条作用范围：联动开启时覆盖全部视频侧（游标 / 范围取两侧最大帧数）；
   // 独立模式只覆盖主控侧（A 优先，可切换），帧数上限按该侧自己的 frame_count 计算。
-  const barMaster = (sides = videoSides()) => preferredMasterSide(sides);
-  const barFrameCount = (sides = videoSides()) => {
+  const barMaster = (sides = playableSides()) => preferredMasterSide(sides);
+  const barFrameCount = (sides = playableSides()) => {
     if (!sides.length) return 1;
     if (independentPlayback()) return sideFrameCount(barMaster(sides));
     return playbackFrameCount(sides);
@@ -2332,8 +3076,8 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   // 独立态播放条只控制主时钟侧，帧号与分母也按主时钟侧自己的 start / total 计算。
   // 显示帧号 = 起始偏移 + 当前预览帧索引 + 1；
   // 旧 payload / 起点为 0 且未截断时与原先的“本地帧号 / 预览帧数”完全一致。
-  const playbackFrameMeta = (sides = videoSides()) => {
-    const active = sides.length ? sides : videoSides();
+  const playbackFrameMeta = (sides = playableSides()) => {
+    const active = sides.length ? sides : playableSides();
     if (!active.length) return { start: 0, count: 1, total: 1 };
     // 独立态播放条只反映当前主控侧（可切换）；联动态取预览帧数更多的一侧（并列取 A）。
     let primary = independentPlayback() ? barMaster(active) : playbackMaster(active);
@@ -2341,8 +3085,8 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       // IMAGE 节点联动态取预览帧数最多的一侧；VIDEO（master 时间语义）固定主控侧。
       if (!followsMasterTimeline) {
         for (const side of active) {
-          const count = Number(state.payload[side].frame_count) || 0;
-          if (count > (Number(state.payload[primary].frame_count) || 0)) primary = side;
+          const count = adapterFor(side).frameCount() || 0;
+          if (count > (adapterFor(primary).frameCount() || 0)) primary = side;
         }
       }
     }
@@ -2353,48 +3097,24 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     return { start, count, total };
   };
 
-  // 单侧当前本地帧索引（视频由 currentTime 换算，PNG 序列取翻页索引）。
-  const sideLocalFrame = (side) => {
-    const sideData = state.payload[side];
-    if (sideData.kind === "video") {
-      const count = Math.max(1, Number(sideData.frame_count) || 1);
-      const video = state.videos[side];
-      const time = Number.isFinite(video?.currentTime) ? video.currentTime : 0;
-      return clamp(Math.floor(time * sideFps(side) + 1e-3), 0, count - 1);
-    }
-    if (sideData.kind === "image") {
-      const index = side === "a" ? state.indexA : state.indexB;
-      return clamp(index, 0, Math.max(0, sideData.images.length - 1));
-    }
-    return 0;
-  };
+  // 单侧当前本地帧索引：统一由媒体适配器提供（视频由 currentTime 换算，PNG 序列取索引）。
+  const sideLocalFrame = (side) => adapterFor(side).currentIndex();
 
-  // 角标翻页器信息：视频按全局帧号显示（start + 本地帧 + 1 / 全局总数），PNG 序列沿用原序号。
+  // 角标翻页器信息：统一按全局帧号显示（start + 本地帧 + 1 / 全局总数）。
   const sidePagerInfo = (side) => {
+    const adapter = adapterFor(side);
     const sideData = state.payload[side];
-    const count = sidePreviewFrameCount(side);
-    const local = sideLocalFrame(side);
-    if (sideData.kind === "video") {
-      const start = Math.max(0, Math.floor(Number(sideData.start) || 0));
-      const total = Math.max(start + count, Math.floor(Number(sideData.total) || count));
-      return {
-        show: count > 1,
-        local,
-        count,
-        current: start + local + 1,
-        total,
-        previewCount: total,
-        hintedTotal: total,
-      };
-    }
-    const total = Math.floor(Number(sideData.total) || count);
+    const count = adapter.frameCount();
+    const local = adapter.currentIndex();
+    const start = adapter.start();
+    const total = Math.max(start + count, Math.floor(Number(sideData.total) || count));
     return {
       show: count > 1,
       local,
       count,
-      current: local + 1,
-      total: count,
-      previewCount: count,
+      current: start + local + 1,
+      total,
+      previewCount: total,
       hintedTotal: total,
     };
   };
@@ -2420,25 +3140,89 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     }
   };
 
+  // 设置 PNG 序列单侧帧索引并触发按需加载（索引变化时刷新角标 / 元信息）。
+  const setSequenceFrameIndex = (side, index) => {
+    const adapter = adapterFor(side);
+    if (!adapter || !adapter.isSequence()) return;
+    const count = adapter.frameCount();
+    if (!count) return;
+    const target = clamp(Math.round(Number(index) || 0), 0, count - 1);
+    const key = side === "a" ? "indexA" : "indexB";
+    if (state[key] !== target) {
+      const previousRef = adapter.refFor(state[key]);
+      const nextRef = adapter.refFor(target);
+      state[key] = target;
+      renderChrome();
+      const sizeChanged = previousRef && nextRef
+        && (previousRef.width !== nextRef.width || previousRef.height !== nextRef.height);
+      if (sizeChanged) recenterPixelViewOnFrameChange();
+    }
+    requestSequenceFrame(side, target);
+  };
+
+  // 旧单帧 / v1 多图 image payload 的索引切换（不进入 PNG 序列时钟）。
+  const setLegacyImageIndex = (side, index) => {
+    const adapter = adapterFor(side);
+    const count = adapter ? adapter.frameCount() : 0;
+    if (!count) return;
+    const target = clamp(Math.round(Number(index) || 0), 0, count - 1);
+    const key = side === "a" ? "indexA" : "indexB";
+    if (state[key] === target) return;
+    const previousRef = adapter.refFor(state[key]);
+    const nextRef = adapter.refFor(target);
+    state[key] = target;
+    renderChrome();
+    renderImages();
+    const sizeChanged = previousRef && nextRef
+      && (previousRef.width !== nextRef.width || previousRef.height !== nextRef.height);
+    if (sizeChanged) recenterPixelViewOnFrameChange();
+  };
+
+  // 按联动 / 独立作用范围把时间轴整数帧映射到序列侧：
+  // 联动：index(side) = min(raw, frameCount - 1)（短侧停末帧）；独立：只驱动主控侧。
+  const applySequenceTimelineFrame = (frame) => {
+    const sides = playableSides();
+    if (!sides.length) return;
+    const independent = independentPlayback();
+    const master = barMaster(sides);
+    for (const side of sides) {
+      const adapter = adapterFor(side);
+      if (!adapter.isSequence()) continue;
+      if (independent && side !== master) continue;
+      const count = adapter.frameCount();
+      setSequenceFrameIndex(side, Math.min(Math.max(0, Math.round(frame)), count - 1));
+    }
+  };
+
   const currentPlaybackFrame = () => {
-    const sides = videoSides();
+    const sides = playableSides();
     if (!sides.length) return 0;
     const master = barMaster(sides);
     const fps = sideFps(master);
     const frameCount = barFrameCount(sides);
     const time = masterTime();
+    if (usesSequenceClock()) return sequenceFrameIndex(time, fps, frameCount);
     return clamp(Math.floor(time * fps + 1e-3), 0, frameCount - 1);
   };
 
-  // 播放条按帧定位（帧中点）：联动开启时定位全部视频侧；独立态只定位主时钟侧，
-  // 不触碰另一侧当前帧。所有逐帧 / 跳转 / 时间轴拖动都落到整帧。
+  // 播放条按帧定位：序列时钟按整数帧驱动，VIDEO 用帧中点 seek。
+  // 联动开启时定位全部可播放侧；独立态只定位主时钟侧，不触碰另一侧当前帧。
   const seekBarFrame = (frameIndex) => {
-    const sides = videoSides();
+    const sides = playableSides();
     if (!sides.length) return { frame: 0, time: 0 };
     const master = barMaster(sides);
     const fps = sideFps(master);
     const frameCount = barFrameCount(sides);
     const frame = clamp(Math.round(Number(frameIndex) || 0), 0, Math.max(0, frameCount - 1));
+    if (usesSequenceClock()) {
+      // 序列时钟按整数帧定位：time 仅用于显示与锚点换算，不参与边界判定。
+      const sequenceTime = frame / fps;
+      state.playback.clockTime = sequenceTime;
+      state.playback.anchorTime = sequenceTime;
+      state.playback.anchorWall = nowMs();
+      applySequenceTimelineFrame(frame);
+      return { frame, time: sequenceTime };
+    }
     const time = frameSeekTime(frame, fps);
     if (independentPlayback()) {
       seekSideTime(master, time);
@@ -2448,10 +3232,26 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     return { frame, time };
   };
 
-  // 单侧按帧定位（帧中点）：独立态角标翻页只移动该侧，与播放条共用同一套逐帧定位。
+  // 单侧按帧定位：序列侧走索引加载，视频侧用帧中点 seek。
   const seekSideFrame = (side, frameIndex) => {
     const count = sideFrameCount(side);
     const target = clamp(Math.round(Number(frameIndex) || 0), 0, Math.max(0, count - 1));
+    if (adapterFor(side).isSequence()) {
+      setSequenceFrameIndex(side, target);
+      // 该侧若正驱动播放条（联动态或独立态主控侧），把序列时钟同步到目标帧；
+      // 独立态下操作非主控侧翻页器不改变播放条位置。
+      const sides = playableSides();
+      const drivesBar = !sides.length
+        || !independentPlayback()
+        || barMaster(sides) === side;
+      if (drivesBar) {
+        const time = target / timelineFps();
+        state.playback.clockTime = time;
+        state.playback.anchorTime = time;
+        state.playback.anchorWall = nowMs();
+      }
+      return target;
+    }
     const time = frameSeekTime(target, sideFps(side));
     seekSideTime(side, time);
     return target;
@@ -2459,7 +3259,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
 
   // 按帧定位：所有逐帧 / 跳转 / 时间轴拖动都落到整帧，时间取帧中点 = (frame + 0.5) / fps。
   const seekToFrame = (frameIndex) => {
-    const sides = videoSides();
+    const sides = playableSides();
     if (!sides.length) return 0;
     if (state.playback.playing) pauseAll({ quiet: true });
     const { frame, time } = seekBarFrame(frameIndex);
@@ -2468,7 +3268,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   };
 
   const updateHoverTip = (event) => {
-    const sides = videoSides();
+    const sides = playableSides();
     if (!sides.length || !event || !Number.isFinite(event.clientX)) {
       state.hoverTip.hidden = true;
       return;
@@ -2519,7 +3319,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   };
 
   const updatePlaybackUI = (forcedTime) => {
-    const sides = videoSides();
+    const sides = playableSides();
     const showBar = sides.length > 0;
     state.playbackBar.hidden = !showBar;
     // fps 仅对多帧视频预览有意义：单张 / 无视频时隐藏工具栏 fps 控件，避免无效占位。
@@ -2555,7 +3355,10 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     else if (state.scrubbing) time = Number(state.timeline.value) / fps;
     else time = masterTime();
     const shownTime = clamp(Number.isFinite(time) ? time : 0, 0, Math.max(duration, 0));
-    const frame = clamp(Math.floor(shownTime * fps + 1e-3), 0, lastFrame);
+    // 序列时钟按整数帧边界判定（min(floor(t*fps + 1e-6), count - 1)）；视频沿用 1e-3 容差。
+    const frame = usesSequenceClock()
+      ? sequenceFrameIndex(shownTime, fps, frameCount)
+      : clamp(Math.floor(shownTime * fps + 1e-3), 0, lastFrame);
     state.timeline.min = "0";
     state.timeline.max = String(lastFrame);
     state.timeline.step = "1";
@@ -2626,8 +3429,30 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   };
 
   const playAll = () => {
-    const sides = videoSides();
+    const sides = playableSides();
     if (!sides.length) return;
+    if (usesSequenceClock()) {
+      const frameCount = barFrameCount(sides);
+      if (frameCount <= 1) return;
+      const fps = timelineFps();
+      // 从当前整数帧继续（独立态以主控侧当前帧为准；停在末帧则回到第 0 帧重播）。
+      let current = clamp(currentPlaybackFrame(), 0, frameCount - 1);
+      // 已停在最后一帧：从头（第 0 帧）重新播放（独立态只重启主控侧映射）。
+      if (current >= frameCount - 1) {
+        current = 0;
+        state.playback.clockTime = 0;
+        applySequenceTimelineFrame(0);
+        updatePlaybackUI(0);
+      }
+      state.playback.playing = true;
+      state.playback.hiddenResume = false;
+      state.playback.anchorTime = current / fps;
+      state.playback.anchorWall = nowMs();
+      refreshSequencePrefetch();
+      startTicking();
+      updatePlaybackUI();
+      return;
+    }
     const independent = independentPlayback();
     const duration = playbackDuration();
     const time = masterTime();
@@ -2688,8 +3513,27 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   };
 
   const pauseAll = ({ quiet = false } = {}) => {
+    if (usesSequenceClock() && state.playback.playing) {
+      const frozen = sequenceClockTime();
+      state.playback.clockTime = frozen;
+      state.playback.anchorTime = frozen;
+      state.playback.anchorWall = nowMs();
+      // 暂停时按冻结时间对齐整数帧目标，保证帧号显示与当前目标帧一致。
+      const sides = playableSides();
+      if (sides.length) {
+        const maxFrames = barFrameCount(sides);
+        const frozenFrame = clamp(
+          sequenceFrameIndex(frozen, timelineFps(), maxFrames),
+          0,
+          Math.max(0, maxFrames - 1),
+        );
+        applySequenceTimelineFrame(frozenFrame);
+      }
+    }
     state.playback.playing = false;
-    for (const side of videoSides()) {
+    state.playback.hiddenResume = false;
+    for (const side of playableSides()) {
+      if (!adapterFor(side).isVideo()) continue;
       try {
         state.videos[side].pause();
       } catch (error) {
@@ -2697,7 +3541,47 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       }
     }
     stopTicking();
+    if (usesSequenceClock()) refreshSequencePrefetch();
     if (!quiet) updatePlaybackUI();
+  };
+
+  // 序列时钟 tick：基于 performance.now() 锚点推进（anchorTime + elapsed * speed），
+  // 末尾 / 循环边界按整数帧判定（raw >= maxFrameCount），不读取 duration 作边界。
+  const tickSequence = (sides) => {
+    const fps = timelineFps();
+    const maxFrames = barFrameCount(sides);
+    if (!(maxFrames > 1)) {
+      state.playback.playing = false;
+      return false;
+    }
+    const now = nowMs();
+    const elapsed = Math.max(0, now - state.playback.anchorWall) / 1000;
+    const t = state.playback.anchorTime + elapsed * state.playback.speed;
+    let raw = Math.floor(t * fps + 1e-6);
+    if (raw >= maxFrames) {
+      if (state.playback.loop) {
+        const loopSeconds = maxFrames / fps;
+        const wrapped = ((t % loopSeconds) + loopSeconds) % loopSeconds;
+        state.playback.anchorTime = wrapped;
+        state.playback.anchorWall = now;
+        state.playback.clockTime = wrapped;
+        raw = Math.floor(wrapped * fps + 1e-6);
+      } else {
+        const lastFrame = maxFrames - 1;
+        state.playback.clockTime = lastFrame / fps;
+        state.playback.anchorTime = state.playback.clockTime;
+        state.playback.anchorWall = now;
+        state.playback.playing = false;
+        applySequenceTimelineFrame(lastFrame);
+        updatePlaybackUI(lastFrame / fps);
+        renderChrome();
+        return false;
+      }
+    }
+    const frame = clamp(raw, 0, maxFrames - 1);
+    applySequenceTimelineFrame(frame);
+    updatePlaybackUI(t);
+    return true;
   };
 
   const tick = () => {
@@ -2709,11 +3593,20 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       state.playback.raf = requestAnimationFrame(tick);
       return;
     }
-    const sides = videoSides();
+    const sides = playableSides();
     if (!sides.length) {
       state.playback.playing = false;
       state.playback.raf = 0;
       updatePlaybackUI();
+      return;
+    }
+    if (usesSequenceClock()) {
+      const keepGoing = tickSequence(sides);
+      if (state.playback.playing && keepGoing) {
+        state.playback.raf = requestAnimationFrame(tick);
+      } else {
+        state.playback.raf = 0;
+      }
       return;
     }
     const now = typeof performance !== "undefined" && performance.now
@@ -2767,7 +3660,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   };
 
   const stepFrame = (delta) => {
-    const sides = videoSides();
+    const sides = playableSides();
     if (!sides.length) return;
     const currentFrame = currentPlaybackFrame();
     seekToFrame(currentFrame + delta);
@@ -2779,17 +3672,23 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     const hadContent = sideData.kind !== "empty"
       || state.stale[side]
       || state.mediaError[side]
+      || state.loading[side]
       || state.downloading[side]
       || state.downloadError[side];
+    // 失效 / 断线：释放在途请求与该侧缓存（缓存失效边界之一）。
+    clearSequenceLoader(side);
     resetVideo(side);
     state.payload[side] = emptySide();
+    state.adapters[side] = createSideAdapter(side, state.payload[side]);
     if (side === "a") state.indexA = 0;
     else state.indexB = 0;
     state.stale[side] = stale;
     state.mediaError[side] = mediaError;
+    setSideLoading(side, false);
     resetSideDownload(side);
-    if (state.playback.playing && !videoSides().length) {
+    if (state.playback.playing && !playableSides().length) {
       state.playback.playing = false;
+      state.playback.clockTime = state.playback.anchorTime;
       stopTicking();
     }
     if (render && hadContent) {
@@ -2886,8 +3785,15 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     });
     image.addEventListener("error", () => {
       if (image.hidden) return;
-      if (sideKind(side) !== "image") return;
-      if (!state.payload[side].images.length) return;
+      const adapter = adapterFor(side);
+      if (adapter.kind() !== "image") return;
+      if (!adapter.frameCount()) return;
+      if (adapter.isSequence()) {
+        // PNG 序列：显示帧文件失效（被 TTL / ComfyUI 清理或解码失败）同样按 stale 处理。
+        if (state.stale[side]) return;
+        handleSequenceFrameError(side);
+        return;
+      }
       // 预览临时文件失效：丢弃该侧元数据，避免继续显示假帧数/可点下载，也不遮挡另一侧。
       clearSide(side, { stale: true });
     });
@@ -3046,6 +3952,17 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     }
     state.resetButton.title = strings.resetTitle;
     state.resetButton.setAttribute("aria-label", strings.resetTitle);
+    // 视图模式切换按钮：仅 config.pixelScale 的节点显示，标题 / aria-label 双语。
+    state.scaleControl.hidden = !config.pixelScale;
+    for (const mode of ["fit", "pixel"]) {
+      const button = state.scaleButtons[mode];
+      button.textContent = mode === "fit" ? strings.scaleModeFit : strings.scaleModePixel;
+      button.title = strings.scaleModeHint;
+      button.setAttribute("aria-label", strings.scaleModeHint);
+      const active = state.scaleMode === mode;
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+      button.classList.toggle("is-active", active);
+    }
     state.fpsControl.title = strings.fpsTitle;
     state.fpsInput.setAttribute("aria-label", strings.fpsTitle);
     syncFpsControl();
@@ -3056,7 +3973,9 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     // 仅当预览窗口被截断（序列超过编码上限）或起点非 1 时显示“起点”输入框，短序列保持工具栏干净。
     const previewWindowTrimmed = ["a", "b"].some((side) => {
       const sideData = state.payload[side];
-      return sideData.kind === "video"
+      const supportsWindow = sideData.kind === "video"
+        || (sideData.kind === "image" && sideData.format === "png_sequence");
+      return supportsWindow
         ? (Boolean(sideData.truncated) || (Number(sideData.start) || 0) > 0)
         : (Number(sideData.start) || 0) > 0;
     });
@@ -3070,7 +3989,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     state.linkButton.setAttribute("aria-pressed", linkedActive ? "true" : "false");
     const linkTitle = state.linked
       ? strings.linkTitleOn
-      : strings.linkTitleOff(videoSides().length ? barMaster() : null);
+      : strings.linkTitleOff(playableSides().length ? barMaster() : null);
     state.linkButton.title = linkTitle;
     state.linkButton.setAttribute("aria-label", linkTitle);
 
@@ -3088,7 +4007,36 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       // 独立态翻页器略降明度作为弱提示，几何样式与联动态完全一致。
       caption.batch.classList.toggle("is-dim", showBatch && !linkedActive);
       const startOffset = Math.max(0, Math.floor(Number(sideData.start) || 0));
-      if (sideData.kind === "video" && ref) {
+      const frameDetails = (count, total) => {
+        const details = [];
+        if (ref && ref.width > 0 && ref.height > 0) details.push(`${ref.width} × ${ref.height}`);
+        details.push(strings.framesTitle(count));
+        if (sideData.truncated) {
+          details.push(startOffset > 0
+            ? strings.previewRangeTitle(startOffset + 1, startOffset + count, total)
+            : strings.truncatedTitle(count, total));
+        }
+        if (sideData.mixed_sizes) details.push(strings.mixedTitle);
+        return details;
+      };
+      if (sideData.kind === "image" && sideData.format === "png_sequence" && ref) {
+        const parts = [];
+        if (ref.width > 0 && ref.height > 0) parts.push(`${ref.width} × ${ref.height}`);
+        // 单帧 PNG 只显示尺寸；多帧显示 N 帧 / 截断 / 起点区间。
+        if (sideData.frame_count > 1 || startOffset > 0) {
+          if (startOffset > 0) {
+            parts.push(strings.framesMetaRange(
+              startOffset + 1, startOffset + sideData.frame_count, sideData.total,
+            ));
+          } else {
+            parts.push(sideData.truncated
+              ? strings.framesMetaTruncated(sideData.frame_count, sideData.total)
+              : strings.framesMeta(sideData.frame_count));
+          }
+        }
+        caption.meta.textContent = parts.join(" · ");
+        caption.el.title = frameDetails(sideData.frame_count, sideData.total).join(" · ");
+      } else if (sideData.kind === "video" && ref) {
         const parts = [];
         if (ref.width > 0 && ref.height > 0) parts.push(`${ref.width} × ${ref.height}`);
         if (sideData.frame_count > 0) {
@@ -3103,21 +4051,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
           }
         }
         caption.meta.textContent = parts.join(" · ");
-        const details = [];
-        if (ref.width > 0 && ref.height > 0) details.push(`${ref.width} × ${ref.height}`);
-        details.push(strings.framesTitle(sideData.frame_count));
-        if (sideData.truncated) {
-          details.push(startOffset > 0
-            ? strings.previewRangeTitle(
-              startOffset + 1, startOffset + sideData.frame_count, sideData.total,
-            )
-            : strings.truncatedTitle(sideData.frame_count, sideData.total));
-        }
-        if (sideData.downscaled) {
-          details.push(strings.downscaledTitle(sideData.source_width, sideData.source_height));
-        }
-        if (sideData.mixed_sizes) details.push(strings.mixedTitle);
-        caption.el.title = details.join(" · ");
+        caption.el.title = frameDetails(sideData.frame_count, sideData.total).join(" · ");
       } else {
         const imageStart = hasImage && sideData.kind === "image" ? startOffset : 0;
         const imageCount = hasImage && sideData.kind === "image" ? Math.max(1, sideData.images.length) : 0;
@@ -3137,13 +4071,18 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
                 ? strings.stale
                 : (state.connected[side] ? strings.connected : strings.notConnected))));
         if (sideFailed) {
-          caption.el.title = sideData.message || strings.sideErrorShort;
+          caption.el.title = sideErrorText(strings, sideData) || strings.sideErrorShort;
         } else if (imageStart > 0) {
           caption.el.title = strings.previewRangeTitle(imageStart + 1, imageStart + imageCount, sideData.total);
         } else {
           caption.el.removeAttribute("title");
         }
       }
+      const loadingOn = Boolean(state.loading[side]);
+      caption.loading.textContent = loadingOn ? strings.loading : "";
+      caption.loading.hidden = !loadingOn;
+      caption.el.classList.toggle("is-loading", loadingOn);
+      caption.el.setAttribute("aria-busy", loadingOn ? "true" : "false");
 
       const isDownloading = state.downloading[side];
       const hasError = state.downloadError[side];
@@ -3175,7 +4114,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     else if (state.mediaError.a || state.mediaError.b) emptyLabel = strings.mediaError;
     else if (state.payload.a.kind === "error" || state.payload.b.kind === "error") {
       const failed = state.payload.a.kind === "error" ? state.payload.a : state.payload.b;
-      emptyLabel = strings.sideError(failed.message);
+      emptyLabel = sideErrorText(strings, failed);
     }
     else if (state.runFailed && anyConnected && !hasAnyImage) emptyLabel = strings.runFailed;
     else if (anyConnected) emptyLabel = strings.pendingRun;
@@ -3184,6 +4123,9 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       state.stage.setAttribute("aria-label", strings.stageLabel);
     }
     updateNotice();
+    // 刷新视图映射：1:1 模式下切帧 / 换 payload 后按当前帧尺寸同步元素宽高，
+    // fit 模式保持既有 transform（内部仅更新 transform / 复位按钮状态）。
+    applyView();
     updatePlaybackUI();
   };
 
@@ -3220,21 +4162,27 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       return;
     }
 
-    // 图像与视频共用同一舞台：图像用 <img>，视频用复用的 <video>；截图/视频不混在同一侧。
-    const imgRefA = sideKind("a") === "image" ? refA : null;
-    const imgRefB = sideKind("b") === "image" ? refB : null;
-    if (overlayMode) {
-      setImage(state.overlayImgA, imgRefA, "A");
-      setImage(state.overlayImgB, imgRefB, "B");
-      state.splitImgA.hidden = true;
-      state.splitImgB.hidden = true;
-    } else {
-      setImage(state.splitImgA, imgRefA, "A");
-      setImage(state.splitImgB, imgRefB, "B");
+    // 图像与视频共用同一舞台：图像用 <img>（PNG 序列只显示已提交帧），视频用复用的 <video>。
+    const placeSideImage = (side, ref, overlayEl, splitEl) => {
+      const adapter = adapterFor(side);
+      if (adapter && adapter.isSequence()) {
+        applySequenceDisplay(side, overlayMode);
+        return;
+      }
+      const imageRef = adapter && adapter.kind() === "image" ? ref : null;
+      if (overlayMode) {
+        setImage(overlayEl, imageRef, side.toUpperCase());
+        splitEl.hidden = true;
+      } else {
+        setImage(splitEl, imageRef, side.toUpperCase());
+        overlayEl.hidden = true;
+      }
+    };
+    if (!overlayMode) {
       state.splitView.classList.toggle("is-vertical", state.mode === "top_bottom");
-      state.overlayImgA.hidden = true;
-      state.overlayImgB.hidden = true;
     }
+    placeSideImage("a", refA, state.overlayImgA, state.splitImgA);
+    placeSideImage("b", refB, state.overlayImgB, state.splitImgB);
     placeVideo("a", overlayMode);
     placeVideo("b", overlayMode);
 
@@ -3269,14 +4217,38 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     renderImages();
   };
 
+  // 视图模式切换（规格 §7.8）：适应 ↔ 1:1 源像素。切换时重置 zoom = 1、pan = 0，
+  // 保持当前帧与对比模式（滑动 / 左右 / 上下）不变；scaleMode 写入节点状态。
+  const setScaleMode = (mode) => {
+    if (!config.pixelScale) return;
+    if (mode !== "fit" && mode !== "pixel") return;
+    state.scaleMode = mode;
+    const view = currentView();
+    view.zoom = 1;
+    view.panX = 0;
+    view.panY = 0;
+    state.panning = false;
+    persistState();
+    renderChrome();
+    renderImages();
+  };
+
+  // 逐帧切换（角标翻页 / legacy 多图）：联动时两侧共享逻辑游标，独立时各走各的；
+  // PNG 序列侧切索引后按需请求目标帧（legacy 单图 / 多图直接刷新显示）。
   const setIndex = (side, delta) => {
     const sideData = state.payload[side];
-    if (!sideData.images.length) return;
+    const adapter = adapterFor(side);
+    if (!sideData.images.length && !adapter.frameCount()) return;
+    const previousRefs = {
+      a: adapterFor("a").refFor(state.indexA),
+      b: adapterFor("b").refFor(state.indexB),
+    };
     if (state.linked && canLinkFrames()) {
       // 联动：两侧共享一个逻辑游标，进度以较长一侧为准（游标 = max(indexA, indexB)）。
       // 短边进度越界时停在末尾，回翻时只有当游标回到短边范围内，短边才会跟着后退。
-      const maxA = state.payload.a.images.length - 1;
-      const maxB = state.payload.b.images.length - 1;
+      const maxA = adapterFor("a").frameCount() - 1;
+      const maxB = adapterFor("b").frameCount() - 1;
+      if (maxA < 0 || maxB < 0) return;
       const cursor = clamp(Math.max(state.indexA, state.indexB) + delta, 0, Math.max(maxA, maxB));
       const nextA = Math.min(cursor, maxA);
       const nextB = Math.min(cursor, maxB);
@@ -3285,22 +4257,33 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       state.indexB = nextB;
     } else {
       const key = side === "a" ? "indexA" : "indexB";
-      const next = clamp(state[key] + delta, 0, sideData.images.length - 1);
+      const maxIndex = Math.max(0, adapter.frameCount() - 1);
+      const next = clamp(state[key] + delta, 0, maxIndex);
       if (next === state[key]) return;
       state[key] = next;
     }
     renderChrome();
+    for (const item of ["a", "b"]) {
+      if (adapterFor(item).isSequence()) requestSequenceFrame(item, item === "a" ? state.indexA : state.indexB);
+    }
     renderImages();
+    const sizeChanged = ["a", "b"].some((item) => {
+      const before = previousRefs[item];
+      const after = adapterFor(item).refFor(item === "a" ? state.indexA : state.indexB);
+      return Boolean(before && after)
+        && (before.width !== after.width || before.height !== after.height);
+    });
+    if (sizeChanged) recenterPixelViewOnFrameChange();
   };
 
-  // 角标翻页按钮：视频侧在联动时共享逐帧定位（与底部播放条一致），独立时只定位该侧视频；
-  // PNG 序列沿用 setIndex（联动共享游标 / 独立各走各的）。
+  // 角标翻页按钮：视频 / PNG 序列侧在联动时共享逐帧定位（与底部播放条一致），
+  // 独立时只定位该侧；legacy 单图 / 多图走 setIndex。
   const stepSide = (side, delta) => {
-    const sideData = state.payload[side];
+    const adapter = adapterFor(side);
     const count = sidePreviewFrameCount(side);
     if (count <= 1) return;
-    if (sideData.kind === "video") {
-      if (state.linked && canLinkFrames() && videoSides().length) {
+    if (adapter.isVideo() || adapter.isSequence()) {
+      if (state.linked && canLinkFrames() && playableSides().length) {
         stepFrame(delta);
         return;
       }
@@ -3353,15 +4336,29 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
         if (bChanged) state.indexB = 0;
       }
     }
-    if (videoReplaced) {
-      // 新生成的预览视频替换旧视频：停止播放并从起点重新开始（不延续上一次播放位置）。
+    // PNG 序列：payload 替换（重新执行）是新一次运行的开始，回到第 1 帧并暂停。
+    const sequencePayload = ["a", "b"].some((side) => (
+      adapterFor(side).isSequence()
+      || resolveSideMedia(nextPayload[side]) === "image_sequence"
+    ));
+    if (videoReplaced || sequencePayload) {
+      // 新生成的预览媒体替换旧媒体：停止播放并从起点重新开始（不延续上一次播放位置）。
       state.playback.playing = false;
       state.scrubbing = false;
       state.playback.wasPlaying = false;
       stopTicking();
+    }
+    if (videoReplaced) {
       for (const side of ["a", "b"]) resetVideo(side);
     }
+    // payload 替换是序列缓存 / 在途请求的失效边界：释放两侧全部缓存与在途请求。
+    for (const side of ["a", "b"]) clearSequenceLoader(side);
+    state.playback.clockTime = 0;
+    state.playback.anchorTime = 0;
+    state.playback.anchorWall = 0;
     state.payload = nextPayload;
+    rebuildAdapters();
+    state.loading = { a: false, b: false };
     state.stale = { a: false, b: false };
     state.mediaError = { a: false, b: false };
     state.runFailed = false;
@@ -3369,6 +4366,9 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     state.indexB = clamp(state.indexB, 0, Math.max(0, state.payload.b.images.length - 1));
     renderChrome();
     renderImages();
+    // 序列侧按当前索引请求目标帧（legacy 单图与视频不经过序列加载器）。
+    requestSequenceFrame("a", state.indexA);
+    requestSequenceFrame("b", state.indexB);
   };
 
   const splitFromPointer = (event) => {
@@ -3419,7 +4419,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     target?.closest?.("button, input, select, textarea, a, .atc-chip, .atc-caption-bar")
   );
   const togglePlayback = () => {
-    if (!videoSides().length) return;
+    if (!playableSides().length) return;
     if (state.playback.playing) pauseAll();
     else playAll();
   };
@@ -3428,7 +4428,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     if (isStageControlTarget(event.target)) return;
     if (event.button !== undefined && event.button !== 0) return;
     if (!state.hasAnyImage) return;
-    stageClickCandidate = videoSides().length
+    stageClickCandidate = playableSides().length
       ? {
         pointerId: event.pointerId ?? null,
         x: event.clientX,
@@ -3437,8 +4437,8 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       }
       : null;
     const view = currentView();
-    // 已放大：按住左键拖动平移图像（同步作用于两侧），不移动画布。
-    if (view.zoom > 1.0001) {
+    // 可平移（fit 放大后 / 1:1 图像超出视口）：按住左键拖动平移图像（同步作用于两侧），不移动画布。
+    if (canPanView(view)) {
       event.preventDefault();
       event.stopPropagation();
       state.panning = true;
@@ -3489,8 +4489,10 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       if (!state.panStart) return;
       event.preventDefault();
       const view = currentView();
-      view.panX = state.panStart.panX + (event.clientX - state.panStart.x);
-      view.panY = state.panStart.panY + (event.clientY - state.panStart.y);
+      // 指针位移是屏幕像素，pan 是本地 CSS 像素：按舞台缩放系数换算，保证图像跟随指针 1:1。
+      const scale = clientScale();
+      view.panX = state.panStart.panX + (event.clientX - state.panStart.x) / scale;
+      view.panY = state.panStart.panY + (event.clientY - state.panStart.y) / scale;
       clampView();
       applyView();
       return;
@@ -3537,7 +4539,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   // 滑动对比模式下舞台焦点时方向键 / Home / End 已由舞台 keydown 优先用于分割线；
   // 播放条聚焦时方向键仍用于逐帧。
   const handlePlaybackKey = (event) => {
-    const sides = videoSides();
+    const sides = playableSides();
     if (!sides.length) return false;
     if (event.key === " " || event.key === "Spacebar") {
       event.preventDefault();
@@ -3628,6 +4630,29 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   window.addEventListener("wheel", captureAltWheel, { capture: true, passive: false });
   window.addEventListener("keydown", captureAltKey, true);
 
+  // 页面不可见（visibilitychange）：序列时钟停止推进并冻结当前时间，恢复可见后重新锚定
+  // anchorWall（不把后台时间计入播放进度，避免恢复后跳帧）；VIDEO 侧保持既有 <video> 行为。
+  const handleVisibilityChange = () => {
+    if (!usesSequenceClock()) return;
+    if (document.hidden) {
+      if (state.playback.playing) {
+        const frozen = sequenceClockTime();
+        state.playback.clockTime = frozen;
+        state.playback.anchorTime = frozen;
+        state.playback.anchorWall = nowMs();
+        state.playback.hiddenResume = true;
+      }
+      stopTicking();
+      return;
+    }
+    if (state.playback.hiddenResume) {
+      state.playback.hiddenResume = false;
+      state.playback.anchorWall = nowMs();
+      if (state.playback.playing) startTicking();
+    }
+  };
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+
   const downloadCurrentFrame = async (side) => {
     if (state.downloading[side]) return;
     const ref = currentRef(side);
@@ -3676,12 +4701,18 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
         // 帧号使用全局序号（起始偏移 + 本地帧索引 + 1）。
         filename = `image-${side}_frame_${String(startOffset + frameIndex + 1).padStart(4, "0")}.png`;
       } else {
+        // IMAGE（PNG 序列 / legacy 单图）：直接 fetch 当前索引对应的原始 PNG 临时文件并原样保存
+        // （Blob 不经 Canvas、不重绘、不缩放，保留 Alpha 与原分辨率）。
         const response = await fetch(mediaUrl(ref), { cache: "no-store" });
         if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
         blob = await response.blob();
         const index = side === "a" ? state.indexA : state.indexB;
         const startOffset = Math.max(0, Math.floor(Number(sideData.start) || 0));
-        const multiple = sideData.images.length > 1 || sideData.total > 1;
+        const frameCount = Math.max(
+          Array.isArray(sideData.images) ? sideData.images.length : 0,
+          Number(sideData.frame_count) || 0,
+        );
+        const multiple = frameCount > 1 || sideData.total > 1;
         filename = multiple
           ? `image-${side}_${String(startOffset + index + 1).padStart(2, "0")}.png`
           : `image-${side}.png`;
@@ -3726,7 +4757,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     if (state.scrubbing) return;
     state.scrubbing = true;
     state.playback.wasPlaying = state.playback.playing;
-    for (const side of videoSides()) {
+    for (const side of playableSides()) {
       try {
         state.videos[side].pause();
       } catch (error) {
@@ -3738,7 +4769,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   const finishScrub = () => {
     if (!state.scrubbing) return;
     state.scrubbing = false;
-    const sides = videoSides();
+    const sides = playableSides();
     if (!sides.length) {
       state.playback.wasPlaying = false;
       updatePlaybackUI();
@@ -3775,7 +4806,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   };
 
   const outOfWindowTarget = (raw) => {
-    const sides = videoSides();
+    const sides = playableSides();
     if (!sides.length) return null;
     const meta = playbackFrameMeta(sides);
     const parsed = parseFrameInputTarget(raw, meta);
@@ -3785,7 +4816,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   };
 
   const beginFrameEdit = () => {
-    const sides = videoSides();
+    const sides = playableSides();
     if (!sides.length) return;
     const frameCount = barFrameCount(sides);
     if (frameCount <= 1) return;
@@ -3810,7 +4841,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     const raw = state.frameInput.value.trim();
     state.frameInput.hidden = true;
     state.frameButton.hidden = false;
-    const sides = videoSides();
+    const sides = playableSides();
     if (!commit || !sides.length) {
       showFrameHint("", 0);
       updatePlaybackUI();
@@ -3866,7 +4897,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   });
   state.controlSideButton.addEventListener("click", (event) => {
     event.stopPropagation();
-    const sides = videoSides();
+    const sides = playableSides();
     if (sides.length < 2) return;
     const current = barMaster(sides);
     const next = sides.find((side) => side !== current) || current;
@@ -3921,7 +4952,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   });
   state.timeline.addEventListener("input", () => {
     if (!state.scrubbing) beginScrub();
-    const sides = videoSides();
+    const sides = playableSides();
     if (!sides.length) return;
     const frame = clamp(
       Number(state.timeline.value) || 0, 0, Math.max(0, barFrameCount(sides) - 1),
@@ -3936,8 +4967,15 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     event.stopPropagation();
     const index = PLAYBACK_SPEEDS.indexOf(state.playback.speed);
     const next = PLAYBACK_SPEEDS[index < 0 ? 0 : (index + 1) % PLAYBACK_SPEEDS.length];
+    // 序列时钟变速前先冻结当前时间并重新锚定，避免已流逝时间按新速度回溯计算。
+    if (usesSequenceClock() && state.playback.playing) {
+      const frozen = sequenceClockTime();
+      state.playback.clockTime = frozen;
+      state.playback.anchorTime = frozen;
+      state.playback.anchorWall = nowMs();
+    }
     state.playback.speed = next;
-    for (const side of videoSides()) {
+    for (const side of playableSides()) {
       try {
         state.videos[side].playbackRate = next;
       } catch (error) {
@@ -3997,6 +5035,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     state.split = state.restingSplit;
     state.dragging = false;
     state.linked = saved.linked !== false;
+    state.scaleMode = config.pixelScale && saved.scaleMode === "pixel" ? "pixel" : "fit";
     state.playback.masterSide = (saved.masterSide === "a" || saved.masterSide === "b")
       ? saved.masterSide
       : null;
@@ -4014,8 +5053,17 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     showFrameHint("", 0);
     state.noticeExpanded = false;
     stopTicking();
-    for (const side of ["a", "b"]) resetVideo(side);
+    state.playback.clockTime = 0;
+    state.playback.anchorTime = 0;
+    state.playback.anchorWall = 0;
+    state.playback.hiddenResume = false;
+    for (const side of ["a", "b"]) {
+      resetVideo(side);
+      clearSequenceLoader(side);
+    }
+    state.loading = { a: false, b: false };
     state.payload = normalizePayload(null);
+    rebuildAdapters();
     state.stale = { a: false, b: false };
     state.mediaError = { a: false, b: false };
     state.runFailed = false;
@@ -4030,6 +5078,7 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   Object.assign(state, {
     setPayload,
     setMode,
+    setScaleMode,
     restoreFromProperties,
     renderChrome,
     renderImages,
@@ -4053,12 +5102,16 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     dispose: () => {
       window.removeEventListener("wheel", captureAltWheel, true);
       window.removeEventListener("keydown", captureAltKey, true);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       state.playback.playing = false;
+      state.playback.hiddenResume = false;
       state.scrubbing = false;
       stopTicking();
       for (const side of ["a", "b"]) {
         if (state.downloadTimers[side]) clearTimeout(state.downloadTimers[side]);
         resetVideo(side);
+        // 组件销毁：释放全部缓存引用与在途序列请求。
+        clearSequenceLoader(side);
       }
     },
   });

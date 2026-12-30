@@ -1,22 +1,24 @@
-"""媒体预览生成：PNG 单帧与 H.264 MP4 序列预览。
+"""媒体预览生成：IMAGE 原始分辨率 PNG 帧序列与 VIDEO H.264 流式预览。
 
 本模块与 ComfyUI 输入解析解耦：调用方负责把原始输入规范化为帧容器列表
 （每个元素是 3D 单帧 ``[H, W, C]`` 或 4D 批次 ``[B, H, W, C]`` 的张量 /
 ndarray），本模块只负责：
 
-- 统计总帧数，按预览起点偏移（``start``）取预览窗口，并按
-  ``MAX_PREVIEW_FRAMES`` / ``MAX_PREVIEW_SECONDS`` 截断；
-- 1 帧输出 PNG（``kind=image``），2 帧及以上输出 H.264 MP4（``kind=video``）；
-- 编码器缺失或编码失败时降级为首帧 PNG（``kind=image`` + ``fallback``）；
-- 尺寸不同的帧统一到最大画布：黑色背景、整数像素居中补齐，不缩放、不裁切；
-- 带 Alpha 的帧（RGBA 或「灰度 + Alpha」）在视频预览链路按黑底预乘合成，
-  单帧 / 降级 PNG 则保留原始 Alpha（2 通道存为 LA）；
-- 超大画布（长边超过 ``MAX_PREVIEW_EDGE``）仅在**视频预览**链路按长边等比缩小
-  编码（透传输出与单帧 / 降级 PNG 仍保持原始分辨率），并记录 ``downscaled``、
-  ``source_width`` / ``source_height``；
-- 奇数画布在编码侧用 1px 边缘补齐到偶数（yuv420p 要求），元数据保留可见尺寸。
+- IMAGE 对比（2.8.0）：按预览起点偏移（``start``）取预览窗口（``MAX_PREVIEW_FRAMES``
+  / ``MAX_PREVIEW_SECONDS`` 截断），窗口内逐帧经 ``frame_to_uint8()`` 转为 uint8
+  后以 PNG 无损写出——**原始分辨率**，不缩放、不重采样、不裁剪、不补画布、
+  不黑底合成；通道规则 1/2/3/4 → L / LA / RGB / RGBA，通道数为 0 或 >4 抛
+  ``PreviewFrameError`` 并映射单侧 ``preview_frame_invalid``（不截断）；
+  临时文件按执行独立文件组 ``adaptive_compare_<run_id>_<side>_<frame:04d>.png``
+  命名，失败只回滚本组本侧，另提供 best-effort TTL 过期清理
+  （``cleanup_expired_sequences``）。
+- VIDEO 对比（保持 2.7.1）：持续编码严格 ``(H, W, 3)`` uint8 RGB 帧流为
+  H.264 / yuv420p / faststart MP4（``encode_rgb24_sequence`` /
+  ``build_window_media_stream``）；奇数边长仅在编码侧 1px 边缘补齐到偶数；
+  编码器缺失或编码失败时降级为首帧 PNG（``kind=image`` + ``fallback``）；
+  帧源异常原样传播。
 
-编码过程逐帧进行：帧容器按需切片 -> uint8 -> 画布 -> PyAV，不预先物化完整
+编码过程逐帧进行：帧容器按需切片 -> uint8 -> PyAV，不预先物化完整
 的 numpy 帧序列，避免大分辨率序列造成额外内存峰值。
 """
 
@@ -26,6 +28,9 @@ import itertools
 import logging
 import math
 import os
+import re
+import stat
+import time
 import uuid
 from fractions import Fraction
 
@@ -34,10 +39,9 @@ from PIL import Image
 
 logger = logging.getLogger(__name__)
 
-MEDIA_PAYLOAD_VERSION = 2
+MEDIA_PAYLOAD_VERSION = 3
 MAX_PREVIEW_FRAMES = 300
 MAX_PREVIEW_SECONDS = 30
-MAX_PREVIEW_EDGE = 2048
 DEFAULT_FPS = 24
 MIN_FPS = 1
 MAX_FPS = 60
@@ -48,8 +52,23 @@ VIDEO_PRESET = "veryfast"
 TEMP_PREFIX = "adaptive_compare"
 CODEC_NAME = "libx264"
 UNSUPPORTED_FRAME_ERROR = "IMAGE 输入必须是 [B, H, W, C] 或 [H, W, C]。"
+# IMAGE PNG 帧序列临时参数（临时值，阶段 4 实测后复核）。
+SEQUENCE_TTL_SECONDS = 86400
+SEQUENCE_CLEANUP_INTERVAL_SECONDS = 3600
+SUPPORTED_CHANNELS = (1, 2, 3, 4)
+
+# 文件名安全模式（完整锚定匹配）：新 PNG 序列 / 历史遗留 MP4 / 历史遗留 PNG。
+_RUN_ID_PATTERN = re.compile(r"^[0-9a-f]{12}$")
+_SEQUENCE_FILENAME_PATTERN = re.compile(
+    r"^adaptive_compare_[0-9a-f]{12}_[ab]_[0-9]{4,}\.png$"
+)
+_LEGACY_MP4_FILENAME_PATTERN = re.compile(r"^adaptive_compare_[ab]_[0-9a-f]{12}\.mp4$")
+_LEGACY_PNG_FILENAME_PATTERN = re.compile(
+    r"^adaptive_compare_[ab](_[0-9]{2,})?_[0-9a-f]{12}\.png$"
+)
 
 _ENCODER_STATUS = None
+_SEQUENCE_CLEANUP_LAST = None
 
 
 class EncoderUnavailable(RuntimeError):
@@ -58,6 +77,17 @@ class EncoderUnavailable(RuntimeError):
 
 class EncodeError(RuntimeError):
     """视频编码过程中的错误。"""
+
+
+class PreviewFrameError(Exception):
+    """帧级预览错误（B 类）：容器合法但某一帧无法转换为预览像素。
+
+    统计阶段（``count_frames``）、迭代阶段（``iter_preview_frames``）与像素
+    转换阶段（``frame_to_uint8``）遇到帧秩非法、通道数为 0 或 >4、非数值等
+    情况时抛出，由 :func:`build_image_sequence` 在单侧错误边界内映射为
+    ``preview_frame_invalid``。它不是节点级输入容器契约错误（A 类，保持
+    ``ValueError``，由 ``compare_viewer`` 在生成预览前校验）。
+    """
 
 
 def validate_fps(fps):
@@ -142,7 +172,7 @@ def validate_preview_start(value):
 
 
 def _coerce_start_offset(start):
-    """把 ``build_side_media`` 的 0 起偏移参数规范化为非负整数。"""
+    """把 ``build_image_sequence`` 的 0 起偏移参数规范化为非负整数。"""
     if start is None:
         return 0
     if isinstance(start, bool):
@@ -162,85 +192,95 @@ def _coerce_start_offset(start):
 def frame_to_uint8(frame):
     """把单帧 IMAGE 张量 / 数组转换成 uint8 数组，并清理 NaN / inf。
 
-    保留通道语义：1 通道 → 灰度 ``[H, W]``；2 通道 → 灰度 + Alpha ``[H, W, 2]``
-    （Pillow 存为 ``LA``）；3 通道 → RGB；4 通道及以上取前 4 通道（RGBA）。
-    视频编码路径经 ``_to_rgb`` 把 Alpha 合成到黑底；PNG 路径（单帧 / 降级）
-    直接保存该数组，保留原始 Alpha。
+    像素口径（2.8.0 冻结，见规格 §3.1）：NaN→0、+inf→1、-inf→0、clip 到
+    [0,1]、×255、uint8 取整。通道规则（**先校验通道数，再做任何转换 / 映射 /
+    截断**）：1 通道 → 灰度 ``[H, W]``；2 通道 → 灰度 + Alpha ``[H, W, 2]``
+    （Pillow 存为 ``LA``）；3 通道 → RGB ``[H, W, 3]``；4 通道 → RGBA
+    ``[H, W, 4]``；通道数为 0 或 >4 抛 :class:`PreviewFrameError`，不静默
+    截取前 4 通道。
     """
     if hasattr(frame, "detach"):
         frame = frame.detach().cpu().float().numpy()
-    array = np.asarray(frame)
-    if array.ndim == 2:
-        array = array[..., None]
+    try:
+        array = np.asarray(frame)
+    except Exception as exc:
+        raise PreviewFrameError(f"无法读取帧数据：{exc}") from exc
     if array.ndim != 3:
-        raise ValueError("IMAGE 的每一帧必须是 [H, W, C] 三维数组。")
-
-    array = np.nan_to_num(
-        array.astype(np.float32, copy=False),
-        nan=0.0,
-        posinf=1.0,
-        neginf=0.0,
-    )
+        raise PreviewFrameError("IMAGE 的每一帧必须是 [H, W, C] 三维数组。")
+    channels = int(array.shape[-1])
+    if channels not in SUPPORTED_CHANNELS:
+        raise PreviewFrameError(
+            f"IMAGE 帧通道数必须为 1/2/3/4，收到 {channels}（不支持通道布局，不做截断）。"
+        )
+    if array.dtype.kind not in ("b", "i", "u", "f"):
+        raise PreviewFrameError(f"IMAGE 帧不是数值数组（dtype={array.dtype}）。")
+    try:
+        array = np.nan_to_num(
+            array.astype(np.float32, copy=False),
+            nan=0.0,
+            posinf=1.0,
+            neginf=0.0,
+        )
+    except (TypeError, ValueError) as exc:
+        raise PreviewFrameError(f"IMAGE 帧无法转换为数值像素：{exc}") from exc
     array = np.clip(array * 255.0, 0, 255).astype(np.uint8)
-
-    channels = array.shape[-1]
     if channels == 1:
         return array[..., 0]
-    if channels == 2:
-        return array[..., :2]
-    if channels >= 4:
-        return array[..., :4]
-    return array[..., :3]
+    return array
 
 
 def _inspect_container(image):
-    """返回 (容器, 帧数, ndim, 帧宽, 帧高)，并校验秩。"""
+    """返回 (容器, 帧数, ndim, 帧宽, 帧高)，并完成帧级校验（只读取 shape）。
+
+    帧秩非 3/4、通道数为 0 或 >4、shape 无法解析等帧级非法抛
+    :class:`PreviewFrameError`（B 类，不做截断），不抛裸 ``ValueError``。
+    """
     shape = getattr(image, "shape", None)
     if shape is None:
-        image = np.asarray(image)
-        shape = image.shape
-    ndim = len(shape)
-    if ndim == 3:
-        count = 1
-        height, width = int(shape[0]), int(shape[1])
-    elif ndim == 4:
-        count = int(shape[0])
-        height, width = int(shape[1]), int(shape[2])
-    else:
-        raise ValueError(UNSUPPORTED_FRAME_ERROR)
+        try:
+            image = np.asarray(image)
+            shape = image.shape
+        except Exception as exc:
+            raise PreviewFrameError(f"无法读取帧容器：{exc}") from exc
+    try:
+        ndim = len(shape)
+    except TypeError as exc:
+        raise PreviewFrameError(f"无法读取帧容器 shape：{shape!r}") from exc
+    try:
+        if ndim == 3:
+            count = 1
+            height, width = int(shape[0]), int(shape[1])
+            channels = int(shape[2])
+        elif ndim == 4:
+            count = int(shape[0])
+            height, width = int(shape[1]), int(shape[2])
+            channels = int(shape[3])
+        else:
+            raise PreviewFrameError(UNSUPPORTED_FRAME_ERROR)
+    except PreviewFrameError:
+        raise
+    except (TypeError, ValueError) as exc:
+        raise PreviewFrameError(f"无法解析帧 shape：{shape!r}") from exc
+    if channels not in SUPPORTED_CHANNELS:
+        raise PreviewFrameError(
+            f"IMAGE 帧通道数必须为 1/2/3/4，收到 {channels}（不支持通道布局，不做截断）。"
+        )
     if count < 0:
         count = 0
     return image, count, ndim, width, height
 
 
 def count_frames(tensors):
-    """统计所有帧容器的总帧数（只读取 shape，不做像素转换）。"""
+    """统计所有帧容器的总帧数（只读取 shape，不做像素转换）。
+
+    帧级非法（秩非 3/4、通道数为 0 或 >4 等）抛 :class:`PreviewFrameError`。
+    """
     total = 0
     for image in tensors:
         _, count, _, _, _ = _inspect_container(image)
         if count > 0:
             total += count
     return total
-
-
-def _preview_sizes(tensors, limit, start=0):
-    """返回从 ``start``（0 起偏移）开始、至多 ``limit`` 个待预览帧的尺寸列表。"""
-    skip = max(0, int(start))
-    sizes = []
-    for image in tensors:
-        _, count, _, width, height = _inspect_container(image)
-        if count <= 0:
-            continue
-        if skip >= count:
-            skip -= count
-            continue
-        available = count - skip
-        skip = 0
-        remaining = limit - len(sizes)
-        if remaining <= 0:
-            continue
-        sizes.extend([(width, height)] * min(available, remaining))
-    return sizes
 
 
 def iter_preview_frames(tensors, limit, start=0):
@@ -261,28 +301,6 @@ def iter_preview_frames(tensors, limit, start=0):
                 return
             yield data if ndim == 3 else data[index]
             produced += 1
-
-
-def fit_preview_size(width, height, max_edge=None):
-    """计算预览视频画布尺寸，返回 ``(preview_width, preview_height, downscaled)``。
-
-    长边不超过 ``MAX_PREVIEW_EDGE`` 时原样返回；超过时按长边等比缩小（不放大，
-    四边取整），避免超大画布触发 H.264 级别 / 编码失败。只在视频预览链路使用，
-    透传输出与单帧 / 降级 PNG 仍保持原始分辨率。
-    """
-    width, height = int(width), int(height)
-    if width <= 0 or height <= 0:
-        raise EncodeError(f"画布尺寸必须为正数，收到 {width}x{height}。")
-    limit = MAX_PREVIEW_EDGE if max_edge is None else int(max_edge)
-    longest = max(width, height)
-    if longest <= limit:
-        return width, height, False
-    scale = limit / float(longest)
-    preview_width = max(1, int(round(width * scale)))
-    preview_height = max(1, int(round(height * scale)))
-    if preview_width == width and preview_height == height:
-        return width, height, False
-    return preview_width, preview_height, True
 
 
 def probe_encoder():
@@ -310,190 +328,12 @@ def _reset_encoder_cache():
     _ENCODER_STATUS = None
 
 
-def _composite_black(rgb, alpha):
-    """把 uint8 RGB 按 Alpha 预乘合成到黑色背景（四舍五入）。"""
-    alpha_f = alpha.astype(np.float32) / 255.0
-    return np.clip(np.rint(rgb.astype(np.float32) * alpha_f), 0, 255).astype(np.uint8)
-
-
-def _to_rgb(array):
-    """把 uint8 帧转成 RGB 三通道；带 Alpha 的帧按黑底预乘合成。
-
-    2 通道视为「灰度 + Alpha」，4 通道及以上取 RGB + Alpha；全透明像素合成后为
-    黑色，与混合尺寸画布的黑色背景一致。单帧 / 降级 PNG 不经过这里，保留 Alpha。
-    """
-    if array.ndim == 2:
-        array = array[..., None]
-    channels = array.shape[-1]
-    if channels == 1:
-        return np.repeat(array, 3, axis=-1)
-    if channels == 2:
-        gray = np.repeat(array[..., :1], 3, axis=-1)
-        return _composite_black(gray, array[..., 1:2])
-    if channels == 3:
-        return array
-    return _composite_black(array[..., :3], array[..., 3:4])
-
-
-def _resize_rgb(array, width, height):
-    """把 RGB uint8 数组缩放到目标尺寸（LANCZOS，预览用）。"""
-    if array.shape[1] == width and array.shape[0] == height:
-        return np.ascontiguousarray(array)
-    resample = getattr(Image, "Resampling", Image).LANCZOS
-    return np.asarray(Image.fromarray(array).resize((int(width), int(height)), resample))
-
-
-def _canvas_frame(frame, width, height, preview_width=None, preview_height=None):
-    """把单帧转为 RGB uint8，按最大画布黑色居中补齐（不缩放源帧）。
-
-    ``width`` / ``height`` 是源画布尺寸（各帧的最大宽高）。给出 ``preview_width`` /
-    ``preview_height`` 且小于源画布时，会把补齐后的画面等比缩小到预览尺寸：
-    等尺寸帧整体缩放；混合尺寸帧先按比例缩放自身，再在预览画布中整数像素居中，
-    黑边语义保持不变。
-    """
-    array = _to_rgb(frame_to_uint8(frame))
-    frame_h, frame_w = array.shape[:2]
-    if frame_h > height or frame_w > width:
-        raise EncodeError(
-            f"帧尺寸 {frame_w}x{frame_h} 超出画布 {width}x{height}。"
-        )
-    out_w = width if preview_width is None else int(preview_width)
-    out_h = height if preview_height is None else int(preview_height)
-    if out_w <= 0 or out_h <= 0:
-        raise EncodeError(f"预览画布尺寸必须为正数，收到 {out_w}x{out_h}。")
-    if out_w == width and out_h == height:
-        if frame_h == height and frame_w == width:
-            return np.ascontiguousarray(array)
-        canvas = np.zeros((height, width, 3), dtype=np.uint8)
-        offset_y = (height - frame_h) // 2
-        offset_x = (width - frame_w) // 2
-        canvas[offset_y:offset_y + frame_h, offset_x:offset_x + frame_w] = array
-        return canvas
-    if frame_h == height and frame_w == width:
-        return _resize_rgb(array, out_w, out_h)
-    scaled_w = max(1, min(out_w, int(round(frame_w * out_w / float(width)))))
-    scaled_h = max(1, min(out_h, int(round(frame_h * out_h / float(height)))))
-    resized = _resize_rgb(array, scaled_w, scaled_h)
-    canvas = np.zeros((out_h, out_w, 3), dtype=np.uint8)
-    offset_y = (out_h - scaled_h) // 2
-    offset_x = (out_w - scaled_w) // 2
-    canvas[offset_y:offset_y + scaled_h, offset_x:offset_x + scaled_w] = resized
-    return canvas
-
-
 def _remove_quietly(path):
     try:
         if path and os.path.exists(path):
             os.remove(path)
     except Exception as exc:
         logger.warning("AdaptiveTile failed to remove file %s: %s", path, exc)
-
-
-def _cleanup_failed(container, output_path):
-    if container is not None:
-        try:
-            container.close()
-        except Exception:
-            pass
-    _remove_quietly(output_path)
-
-
-def encode_sequence(
-    frames,
-    output_path,
-    fps,
-    width,
-    height,
-    crf=DEFAULT_CRF,
-    preset=VIDEO_PRESET,
-    preview_width=None,
-    preview_height=None,
-    progress=None,
-):
-    """逐帧把可迭代帧序列编码为 H.264 / yuv420p / faststart MP4。
-
-    ``frames`` 只需是可迭代对象（生成器即可），每项为单帧 3D 张量 / ndarray；
-    逐帧转换、补画布、写入编码器并释放。``width`` / ``height`` 是源画布尺寸；
-    可选 ``preview_width`` / ``preview_height`` 用于把源画布等比缩小后编码
-    （缺省与源画布一致，不缩放）。编码画布奇数边长会在编码侧用 1px 边缘补齐到
-    偶数，元数据尺寸仍由调用方保留为可见尺寸。
-
-    可选 ``progress`` 为每写入一帧后回调 ``progress(written)``（回调异常不影响编码），
-    用于向 ComfyUI 上报编码进度。
-
-    返回实际写入的帧数；编码器不可用抛 ``EncoderUnavailable``，编码失败抛
-    ``EncodeError``，并尽量清理失败的半成品输出文件。
-    """
-    ok, reason = probe_encoder()
-    if not ok:
-        raise EncoderUnavailable(reason or "video encoder is unavailable")
-    # 允许 VIDEO 源帧率（如 24000/1001、59.94）按精确有理数编码；IMAGE 路径仍由
-    # validate_fps() 在调用前限制为 1–60 的整数。
-    fps_value = coerce_positive_fps(fps)
-    if int(width) <= 0 or int(height) <= 0:
-        raise EncodeError(f"画布尺寸必须为正数，收到 {width}x{height}。")
-    width, height = int(width), int(height)
-    out_width = width if preview_width is None else int(preview_width)
-    out_height = height if preview_height is None else int(preview_height)
-    if out_width <= 0 or out_height <= 0:
-        raise EncodeError(f"预览画布尺寸必须为正数，收到 {out_width}x{out_height}。")
-
-    import av
-
-    encoded_width = out_width + (out_width & 1)
-    encoded_height = out_height + (out_height & 1)
-
-    container = None
-    try:
-        container = av.open(output_path, mode="w", options={"movflags": "+faststart"})
-        stream = container.add_stream(CODEC_NAME, rate=fps_value)
-        stream.width = encoded_width
-        stream.height = encoded_height
-        stream.pix_fmt = "yuv420p"
-        stream.codec_context.options = {
-            "crf": str(crf),
-            "preset": str(preset),
-        }
-
-        written = 0
-        for frame in frames:
-            canvas = _canvas_frame(frame, width, height, out_width, out_height)
-            if canvas.shape[1] != encoded_width or canvas.shape[0] != encoded_height:
-                canvas = np.pad(
-                    canvas,
-                    (
-                        (0, encoded_height - canvas.shape[0]),
-                        (0, encoded_width - canvas.shape[1]),
-                        (0, 0),
-                    ),
-                    mode="edge",
-                )
-            video_frame = av.VideoFrame.from_ndarray(canvas, format="rgb24")
-            for packet in stream.encode(video_frame):
-                container.mux(packet)
-            written += 1
-            if progress is not None:
-                try:
-                    progress(written)
-                except Exception:
-                    # 进度回调只用于界面提示，不应影响编码结果。
-                    pass
-
-        if written <= 0:
-            raise EncodeError("没有可编码的视频帧。")
-        for packet in stream.encode():
-            container.mux(packet)
-        container.close()
-        container = None
-        return written
-    except EncoderUnavailable:
-        _cleanup_failed(container, output_path)
-        raise
-    except Exception as exc:
-        _cleanup_failed(container, output_path)
-        if isinstance(exc, EncodeError):
-            raise
-        raise EncodeError(str(exc)) from exc
 
 
 def _validate_rgb24_frame(frame, width, height):
@@ -664,6 +504,318 @@ def encode_rgb24_sequence(
         raise
 
 
+# ---------------------------------------------------------------------------
+# 2.8.0 IMAGE 原始分辨率 PNG 帧序列
+# ---------------------------------------------------------------------------
+
+def sequence_error_payload(code, message, *, start=0, total=0, run_id=None):
+    """构造 IMAGE 单侧预览错误 payload（规格 §5.3，字段完整）。"""
+    payload = {
+        "kind": "error",
+        "code": str(code),
+        "message": str(message),
+        "start": int(start),
+        "total": int(total),
+        "frame_count": 0,
+        "truncated": True,
+    }
+    if run_id is not None:
+        payload["run_id"] = str(run_id)
+    return payload
+
+
+class _SequenceWriteError(Exception):
+    """PNG 写出失败（内部包装，映射为 ``preview_write_failed``）。"""
+
+
+def _save_sequence_frame(array, path, filename, index):
+    """把 uint8 帧数组无损写成 PNG 并返回帧引用；写出失败清理半成品后原样抛出。"""
+    try:
+        Image.fromarray(array).save(path, format="PNG", compress_level=4)
+    except Exception:
+        _remove_quietly(path)
+        raise
+    height, width = array.shape[:2]
+    return {
+        "filename": filename,
+        "subfolder": "",
+        "type": "temp",
+        "index": int(index),
+        "width": int(width),
+        "height": int(height),
+    }
+
+
+def _cleanup_sequence_group(temp_dir, run_id, side):
+    """回滚本组本侧已写出的 PNG（仅顶层普通文件、完整文件名匹配、不跟随符号链接）。
+
+    只记 warning，不覆盖原始失败原因，永不抛出。
+    """
+    pattern = re.compile(
+        rf"^{re.escape(TEMP_PREFIX)}_{re.escape(run_id)}_{re.escape(side)}_[0-9]{{4,}}\.png$"
+    )
+    try:
+        with os.scandir(temp_dir) as entries:
+            for entry in entries:
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    if not pattern.fullmatch(entry.name):
+                        continue
+                    os.remove(entry.path)
+                except Exception as exc:
+                    logger.warning(
+                        "AdaptiveTile sequence rollback failed (%s): %s",
+                        getattr(entry, "name", "?"),
+                        exc,
+                    )
+    except Exception as exc:
+        logger.warning("AdaptiveTile sequence rollback scan failed: %s", exc)
+
+
+def build_image_sequence(
+    frames,
+    side,
+    fps=DEFAULT_FPS,
+    *,
+    temp_dir=None,
+    start=0,
+    run_id=None,
+    progress=None,
+):
+    """为 IMAGE 对比节点的一侧生成原始分辨率 PNG 帧序列的 v3 单侧 payload。
+
+    输入契约、像素与通道规则、失败语义与 payload 字段见规格 §4.4 / §4.5 /
+    §4.6 / §5.2 / §5.3：
+
+    - ``frames`` 是已规范化的帧容器列表（3D 单帧 / 4D 批次，不含 None 与嵌套
+      list）；窗口起点夹取、``limit`` 与 ``start`` 只在本函数内部应用一次；
+    - 逐帧 ``frame_to_uint8()`` → PNG 无损写出（原始分辨率，不缩放、不采样、
+      不裁剪、不补画布、不黑底合成）；1/2/3/4 通道分别存为 L / LA / RGB / RGBA；
+    - 文件名 ``adaptive_compare_<run_id>_<side>_<frame:04d>.png``（frame 为窗口内
+      1 起序号，与 ``preview_start`` 无关）；
+    - 单侧帧错误 → ``preview_frame_invalid``、写出失败 → ``preview_write_failed``、
+      其余未预期异常 → ``preview_failed``；失败时清理本组本侧已写出的 PNG 并
+      返回单侧 error payload（不抛出）；空输入返回 ``{"kind": "empty"}``；
+    - ``progress(done, limit)`` 每写出一帧回调一次（回调异常忽略）。
+    """
+    fps_value = validate_fps(fps)
+    if side not in ("a", "b"):
+        raise ValueError(f"side 必须是 'a' 或 'b'，收到 {side!r}。")
+    if run_id is None:
+        run_id = uuid.uuid4().hex[:12]
+    run_id = str(run_id)
+    if not _RUN_ID_PATTERN.fullmatch(run_id):
+        raise ValueError(f"run_id 必须是 12 位小写十六进制，收到 {run_id!r}。")
+    requested_offset = _coerce_start_offset(start)
+    tensors = list(frames)
+
+    try:
+        total = count_frames(tensors)
+    except PreviewFrameError as exc:
+        return sequence_error_payload(
+            "preview_frame_invalid", f"预览帧无效：{exc}", start=0, total=0, run_id=run_id
+        )
+    except Exception as exc:
+        logger.warning("AdaptiveTile compare frame counting failed: %s", exc)
+        return sequence_error_payload(
+            "preview_failed",
+            f"预览生成失败：{type(exc).__name__}: {exc}",
+            start=0,
+            total=0,
+            run_id=run_id,
+        )
+    if total <= 0:
+        return {"kind": "empty"}
+
+    offset = min(requested_offset, total - 1)
+    frame_limit = max(1, min(MAX_PREVIEW_FRAMES, int(MAX_PREVIEW_SECONDS * fps_value)))
+    limit = min(total - offset, frame_limit)
+    if temp_dir is None:
+        temp_dir = _default_temp_dir()
+
+    try:
+        os.makedirs(temp_dir, exist_ok=True)
+    except Exception as exc:
+        logger.warning("AdaptiveTile compare preview temp dir failed: %s", exc)
+        return sequence_error_payload(
+            "preview_write_failed", f"PNG 写入失败：{exc}",
+            start=offset, total=total, run_id=run_id,
+        )
+
+    refs = []
+    try:
+        for done, frame in enumerate(
+            iter_preview_frames(tensors, limit, start=offset), start=1
+        ):
+            array = None
+            try:
+                array = frame_to_uint8(frame)
+            finally:
+                frame = None
+            filename = f"{TEMP_PREFIX}_{run_id}_{side}_{done:04d}.png"
+            path = os.path.join(temp_dir, filename)
+            try:
+                ref = _save_sequence_frame(array, path, filename, done - 1)
+            except Exception as exc:
+                raise _SequenceWriteError(str(exc)) from exc
+            finally:
+                array = None
+            refs.append(ref)
+            if callable(progress):
+                try:
+                    progress(done, limit)
+                except Exception:
+                    # 进度回调只用于界面提示，不影响写出与结果。
+                    pass
+    except PreviewFrameError as exc:
+        _cleanup_sequence_group(temp_dir, run_id, side)
+        return sequence_error_payload(
+            "preview_frame_invalid", f"预览帧无效：{exc}",
+            start=offset, total=total, run_id=run_id,
+        )
+    except _SequenceWriteError as exc:
+        logger.warning("AdaptiveTile compare preview PNG write failed: %s", exc)
+        _cleanup_sequence_group(temp_dir, run_id, side)
+        return sequence_error_payload(
+            "preview_write_failed", f"PNG 写入失败：{exc}",
+            start=offset, total=total, run_id=run_id,
+        )
+    except Exception as exc:
+        logger.warning("AdaptiveTile compare preview generation failed: %s", exc)
+        _cleanup_sequence_group(temp_dir, run_id, side)
+        return sequence_error_payload(
+            "preview_failed", f"预览生成失败：{type(exc).__name__}: {exc}",
+            start=offset, total=total, run_id=run_id,
+        )
+
+    if not refs:
+        return sequence_error_payload(
+            "preview_failed", "预览生成失败：未写出任何预览帧",
+            start=offset, total=total, run_id=run_id,
+        )
+    frame_count = len(refs)
+    first = refs[0]
+    return {
+        "kind": "image",
+        "format": "png_sequence",
+        "images": refs,
+        "filename": first["filename"],
+        "subfolder": "",
+        "type": "temp",
+        "width": first["width"],
+        "height": first["height"],
+        "frame_count": frame_count,
+        "fps": fps_value,
+        "duration": round(frame_count / fps_value, 6),
+        "start": int(offset),
+        "total": int(total),
+        "truncated": bool(offset > 0 or total > offset + frame_count),
+        "mixed_sizes": bool(len({(ref["width"], ref["height"]) for ref in refs}) > 1),
+        "run_id": run_id,
+        "fallback": None,
+    }
+
+
+def reset_sequence_cleanup_throttle():
+    """重置每进程清理节流状态（主要供测试 / 阶段验证使用）。"""
+    global _SEQUENCE_CLEANUP_LAST
+    _SEQUENCE_CLEANUP_LAST = None
+
+
+def _is_sequence_cleanup_candidate(name):
+    return bool(
+        _SEQUENCE_FILENAME_PATTERN.fullmatch(name)
+        or _LEGACY_MP4_FILENAME_PATTERN.fullmatch(name)
+        or _LEGACY_PNG_FILENAME_PATTERN.fullmatch(name)
+    )
+
+
+def cleanup_expired_sequences(
+    temp_dir,
+    *,
+    now=None,
+    ttl_seconds=SEQUENCE_TTL_SECONDS,
+    keep_run_id=None,
+):
+    """best-effort 清理已确认的 ComfyUI temp 目录顶层超过 TTL 的 adaptive_compare_*
+    普通文件（目录边界 / 完整文件名匹配 / 不跟随符号链接 / 跳过 keep_run_id），
+    返回删除数；目录异常时返回 0；永不抛出。
+
+    安全边界（规格 §6.3）：``temp_dir`` 只接受调用方传入的、已确认的 ComfyUI
+    临时目录；不存在、非目录（含指向目录的符号链接）时不创建、不回退上层，直接
+    返回 0；只扫描顶层、只删普通文件（``lstat`` / ``follow_symlinks=False``）、
+    文件名完整匹配新 PNG / 遗留 MP4 / 遗留 PNG（旧序号 ``[0-9]{2,}``）之一、
+    仅 ``mtime < now - ttl_seconds``、跳过当前 ``keep_run_id``、删除失败仅
+    warning。每进程最多每 ``SEQUENCE_CLEANUP_INTERVAL_SECONDS`` 扫描一次
+    （``reset_sequence_cleanup_throttle()`` 可重置；``now`` 可注入）。
+    """
+    global _SEQUENCE_CLEANUP_LAST
+    try:
+        if temp_dir is None:
+            return 0
+        try:
+            path = os.fspath(temp_dir)
+        except TypeError:
+            return 0
+        if not path:
+            return 0
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return 0
+        if not stat.S_ISDIR(info.st_mode):
+            # 不存在 / 普通文件 / 符号链接（即使指向目录）均拒绝扫描。
+            return 0
+        try:
+            current = time.time() if now is None else float(now)
+        except (TypeError, ValueError):
+            return 0
+        last = _SEQUENCE_CLEANUP_LAST
+        if last is not None:
+            try:
+                elapsed = current - last
+            except TypeError:
+                elapsed = None
+            if elapsed is not None and 0 <= elapsed < SEQUENCE_CLEANUP_INTERVAL_SECONDS:
+                return 0
+        _SEQUENCE_CLEANUP_LAST = current
+        try:
+            cutoff = current - float(ttl_seconds)
+        except (TypeError, ValueError):
+            return 0
+        keep = str(keep_run_id) if keep_run_id else None
+        removed = 0
+        with os.scandir(path) as entries:
+            for entry in entries:
+                try:
+                    name = entry.name
+                    if not _is_sequence_cleanup_candidate(name):
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        # 目录 / 符号链接 / 设备等非普通文件一律跳过，不跟随链接。
+                        continue
+                    if keep and (
+                        f"_{keep}_" in name or f"_{keep}." in name
+                    ):
+                        continue
+                    mtime = entry.stat(follow_symlinks=False).st_mtime
+                    if mtime >= cutoff:
+                        continue
+                    os.remove(entry.path)
+                    removed += 1
+                except Exception as exc:
+                    logger.warning(
+                        "AdaptiveTile sequence cleanup skipped %s: %s",
+                        getattr(entry, "name", "?"),
+                        exc,
+                    )
+        return removed
+    except Exception as exc:  # 清理永不抛出，绝不影响节点结果。
+        logger.warning("AdaptiveTile sequence cleanup failed: %s", exc)
+        return 0
+
+
 def _default_temp_dir():
     try:
         import folder_paths
@@ -697,319 +849,6 @@ def _save_png(array, temp_dir, side, token, index=None):
         "height": int(height),
         "index": 0 if index is None else int(index),
     }
-
-
-def _image_payload(ref, total, fallback=None, start=0):
-    payload = {
-        "kind": "image",
-        "filename": ref["filename"],
-        "subfolder": ref["subfolder"],
-        "type": ref["type"],
-        "width": ref["width"],
-        "height": ref["height"],
-        "start": int(start),
-        "total": int(total),
-        "images": [ref],
-    }
-    if fallback:
-        payload["fallback"] = fallback
-    return payload
-
-
-def _fallback_image_payload(tensors, temp_dir, side, token, total, code, start=0):
-    """多帧视频预览失败时，降级为预览窗口首帧 PNG（保留总帧数、起始偏移与降级原因）。"""
-    try:
-        array = frame_to_uint8(next(iter_preview_frames(tensors, 1, start=start)))
-        ref = _save_png(array, temp_dir, side, token, index=0)
-        return _image_payload(
-            ref,
-            total,
-            fallback={"code": code, "message": "Video preview unavailable"},
-            start=start,
-        )
-    except Exception as exc:  # pragma: no cover - 极端情况下的最后兜底
-        logger.warning("AdaptiveTile compare fallback PNG failed: %s", exc)
-        return {"kind": "error", "code": code}
-
-
-def build_side_media(frames, side, fps=DEFAULT_FPS, temp_dir=None, crf=DEFAULT_CRF, start=0, progress=None):
-    """为对比节点的一侧生成媒体预览 payload（payload v2 的单侧结构）。
-
-    ``frames`` 必须是已规范化的帧容器列表（3D/4D，不含 None 与嵌套 list）；
-    ``start`` 是 0 起预览起始偏移，超出总帧数时夹到最后一帧。返回 ``kind`` 为
-    ``empty`` / ``image`` / ``video`` / ``error`` 之一的字典，并记录 ``start``
-    （实际起用的偏移）与 ``total``（全局总帧数）：
-    - 预览窗口仅 1 帧：PNG（含起点落在末帧的情况）；
-    - 预览窗口 2 帧及以上：优先 MP4；编码器缺失或编码失败时降级为该窗口首帧
-      PNG 并附带 ``fallback`` 信息；
-    - 空输入：``{"kind": "empty"}``。
-    ``truncated`` 表示预览窗口未覆盖完整序列（起点非 0 或窗口未到末尾）。
-    可选 ``progress`` 在视频编码时逐帧回调 ``progress(written, limit)``。
-    """
-    fps_value = validate_fps(fps)
-    tensors = list(frames)
-    total = count_frames(tensors)
-    if total <= 0:
-        return {"kind": "empty"}
-    offset = min(_coerce_start_offset(start), total - 1)
-
-    if temp_dir is None:
-        temp_dir = _default_temp_dir()
-    os.makedirs(temp_dir, exist_ok=True)
-    token = uuid.uuid4().hex[:12]
-
-    frame_limit = max(1, min(MAX_PREVIEW_FRAMES, int(MAX_PREVIEW_SECONDS * fps_value)))
-    limit = min(total - offset, frame_limit)
-
-    if limit == 1:
-        array = frame_to_uint8(next(iter_preview_frames(tensors, 1, start=offset)))
-        ref = _save_png(array, temp_dir, side, token)
-        return _image_payload(ref, total, start=offset)
-
-    sizes = _preview_sizes(tensors, limit, start=offset)
-    canvas_width = max(width for width, _ in sizes)
-    canvas_height = max(height for _, height in sizes)
-    mixed_sizes = len(set(sizes)) > 1
-
-    video_filename = f"{TEMP_PREFIX}_{side}_{token}.mp4"
-    video_path = os.path.join(temp_dir, video_filename)
-    preview_width, preview_height, downscaled = fit_preview_size(
-        canvas_width, canvas_height
-    )
-
-    def _report_progress(written):
-        if not callable(progress):
-            return
-        try:
-            progress(written, limit)
-        except Exception:
-            pass
-
-    try:
-        encoded = encode_sequence(
-            iter_preview_frames(tensors, limit, start=offset),
-            video_path,
-            fps_value,
-            canvas_width,
-            canvas_height,
-            crf=crf,
-            preview_width=preview_width,
-            preview_height=preview_height,
-            progress=_report_progress if callable(progress) else None,
-        )
-    except EncoderUnavailable as exc:
-        logger.warning("AdaptiveTile compare video encoder unavailable: %s", exc)
-        _remove_quietly(video_path)
-        return _fallback_image_payload(
-            tensors, temp_dir, side, token, total, "encoder_missing", start=offset
-        )
-    except Exception as exc:
-        logger.warning("AdaptiveTile compare video encoding failed: %s", exc)
-        _remove_quietly(video_path)
-        return _fallback_image_payload(
-            tensors, temp_dir, side, token, total, "encode_failed", start=offset
-        )
-
-    return {
-        "kind": "video",
-        "filename": video_filename,
-        "subfolder": "",
-        "type": "temp",
-        "width": int(preview_width),
-        "height": int(preview_height),
-        "source_width": int(canvas_width),
-        "source_height": int(canvas_height),
-        "downscaled": bool(downscaled),
-        "fps": fps_value,
-        "frame_count": int(encoded),
-        "duration": round(encoded / fps_value, 6),
-        "start": int(offset),
-        "total": int(total),
-        "truncated": bool(offset > 0 or total > offset + encoded),
-        "mixed_sizes": bool(mixed_sizes),
-    }
-
-
-def _fallback_window_image_payload(
-    tensors, temp_dir, side, token, total, code, start, fps_float, source_fps,
-):
-    """VIDEO 预览编码失败时降级为首帧 PNG，保留起始偏移、总帧数与视频元数据。"""
-    try:
-        array = frame_to_uint8(next(iter_preview_frames(tensors, 1, start=0)))
-        ref = _save_png(array, temp_dir, side, token, index=0)
-        payload = _image_payload(
-            ref,
-            total,
-            fallback={"code": code, "message": "Video preview unavailable"},
-            start=start,
-        )
-        payload.update({
-            "fps": fps_float,
-            "source_fps": dict(source_fps),
-            "frame_count": 1,
-            "truncated": bool(start > 0 or start + 1 < total),
-        })
-        return payload
-    except Exception as exc:  # pragma: no cover - 极端情况下的最后兜底
-        logger.warning("AdaptiveTile video compare fallback PNG failed: %s", exc)
-        return {
-            "kind": "error",
-            "code": code,
-            "message": "Video preview unavailable",
-            "start": int(start),
-            "total": int(total),
-            "frame_count": 0,
-            "truncated": True,
-        }
-
-
-def build_window_media(
-    frames,
-    side,
-    fps,
-    *,
-    total,
-    start,
-    temp_dir=None,
-    crf=DEFAULT_CRF,
-    progress=None,
-):
-    """为 VIDEO 对比节点的一侧生成 payload v2；``frames`` 已是待预览窗口。
-
-    与 :func:`build_side_media` 的区别：
-      - ``fps`` 支持精确分数 / 浮点源帧率（如 ``Fraction(24000, 1001)``），
-        payload 同时给出兼容浮点 ``fps`` 与有理数 ``source_fps``；
-      - 调用方已完成窗口裁剪，这里用显式 ``total``（源视频总帧数）与 0 起
-        ``start``（全局起始偏移）计算 ``truncated`` / ``duration``；
-      - 实际帧数以传入的 ``frames`` 为准（解码少帧时不会被预期帧数覆盖）。
-
-    返回 ``kind=image``（单帧 / 编码降级）或 ``kind=video``；编码器缺失或编码
-    失败时降级为首帧 PNG 并附带 ``fallback``。
-    """
-    fps_rate = coerce_positive_fps(fps)
-    fps_float = float(fps_rate)
-    source_fps = {
-        "numerator": int(fps_rate.numerator),
-        "denominator": int(fps_rate.denominator),
-    }
-    total = int(total)
-    start = int(start)
-    if total <= 0:
-        return {"kind": "empty"}
-    if start < 0:
-        raise ValueError(f"start 必须 >= 0，收到 {start}。")
-
-    tensors = list(frames) if isinstance(frames, (list, tuple)) else [frames]
-    count = count_frames(tensors)
-    if count <= 0:
-        return {
-            "kind": "error",
-            "code": "empty_frames",
-            "message": "VIDEO 预览窗口没有可编码帧。",
-            "start": start,
-            "total": total,
-            "frame_count": 0,
-            "truncated": True,
-        }
-
-    if temp_dir is None:
-        temp_dir = _default_temp_dir()
-    os.makedirs(temp_dir, exist_ok=True)
-    token = uuid.uuid4().hex[:12]
-
-    def _with_video_fields(payload, frame_count):
-        encoded_count = int(frame_count)
-        payload.update({
-            "fps": fps_float,
-            "source_fps": dict(source_fps),
-            "frame_count": encoded_count,
-            "truncated": bool(start > 0 or start + encoded_count < total),
-        })
-        return payload
-
-    if count == 1:
-        try:
-            array = frame_to_uint8(next(iter_preview_frames(tensors, 1, start=0)))
-            ref = _save_png(array, temp_dir, side, token)
-        except Exception as exc:
-            logger.warning("AdaptiveTile video compare PNG preview failed: %s", exc)
-            return {
-                "kind": "error",
-                "code": "preview_failed",
-                "message": str(exc),
-                "start": start,
-                "total": total,
-                "frame_count": 0,
-                "truncated": True,
-            }
-        return _with_video_fields(_image_payload(ref, total, start=start), 1)
-
-    sizes = _preview_sizes(tensors, count, start=0)
-    canvas_width = max(width for width, _ in sizes)
-    canvas_height = max(height for _, height in sizes)
-    mixed_sizes = len(set(sizes)) > 1
-
-    video_filename = f"{TEMP_PREFIX}_{side}_{token}.mp4"
-    video_path = os.path.join(temp_dir, video_filename)
-    preview_width, preview_height, downscaled = fit_preview_size(
-        canvas_width, canvas_height
-    )
-
-    def _report_progress(written):
-        if not callable(progress):
-            return
-        try:
-            progress(written, count)
-        except Exception:
-            pass
-
-    try:
-        encoded = encode_sequence(
-            iter_preview_frames(tensors, count, start=0),
-            video_path,
-            fps_rate,
-            canvas_width,
-            canvas_height,
-            crf=crf,
-            preview_width=preview_width,
-            preview_height=preview_height,
-            progress=_report_progress if callable(progress) else None,
-        )
-    except EncoderUnavailable as exc:
-        logger.warning("AdaptiveTile video compare encoder unavailable: %s", exc)
-        _remove_quietly(video_path)
-        return _fallback_window_image_payload(
-            tensors, temp_dir, side, token, total, "encoder_missing",
-            start, fps_float, source_fps,
-        )
-    except Exception as exc:
-        logger.warning("AdaptiveTile video compare encoding failed: %s", exc)
-        _remove_quietly(video_path)
-        return _fallback_window_image_payload(
-            tensors, temp_dir, side, token, total, "encode_failed",
-            start, fps_float, source_fps,
-        )
-
-    payload = {
-        "kind": "video",
-        "filename": video_filename,
-        "subfolder": "",
-        "type": "temp",
-        "width": int(preview_width),
-        "height": int(preview_height),
-        "source_width": int(canvas_width),
-        "source_height": int(canvas_height),
-        "downscaled": bool(downscaled),
-        "fps": fps_float,
-        "frame_count": int(encoded),
-        "duration": round(float(Fraction(int(encoded)) / fps_rate), 6),
-        "start": start,
-        "total": total,
-        "truncated": bool(start > 0 or start + int(encoded) < total),
-        "mixed_sizes": bool(mixed_sizes),
-    }
-    payload["source_fps"] = dict(source_fps)
-    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -1106,12 +945,18 @@ def _fallback_stream_image_payload(
             "frame_count": 0,
             "truncated": True,
         }
-    payload = _image_payload(
-        ref,
-        int(total),
-        fallback={"code": code, "message": "Video preview unavailable"},
-        start=int(start),
-    )
+    payload = {
+        "kind": "image",
+        "filename": ref["filename"],
+        "subfolder": ref["subfolder"],
+        "type": ref["type"],
+        "width": ref["width"],
+        "height": ref["height"],
+        "start": int(start),
+        "total": int(total),
+        "images": [ref],
+        "fallback": {"code": code, "message": "Video preview unavailable"},
+    }
     payload.update({
         "fps": fps_float,
         "source_fps": dict(source_fps),
@@ -1137,9 +982,9 @@ def build_window_media_stream(
     crf=DEFAULT_CRF,
     progress=None,
 ):
-    """为 VIDEO 对比节点的一侧构建 payload v2（2.7.0 流式路径，单次遍历）。
+    """为 VIDEO 对比节点的一侧构建 payload v3（2.7.0 流式路径，单次遍历）。
 
-    与 :func:`build_window_media` 的区别：
+    与 2.6.0 已移除的旧 ``build_window_media`` 的区别：
       - ``frames`` 是**单次遍历**的 uint8 RGB 帧流（已合成/旋转/裁剪），严格
         ``(height, width, 3)``；不缩放、不重读源、不物化整窗帧缓存；
       - 首帧用于单帧 PNG 与编码失败降级缓存（``copy``），仅编码期间持有，
@@ -1214,7 +1059,17 @@ def build_window_media_stream(
                     "frame_count": 0,
                     "truncated": True,
                 }
-            payload = _image_payload(ref, int(total), start=int(start))
+            payload = {
+                "kind": "image",
+                "filename": ref["filename"],
+                "subfolder": ref["subfolder"],
+                "type": ref["type"],
+                "width": ref["width"],
+                "height": ref["height"],
+                "start": int(start),
+                "total": int(total),
+                "images": [ref],
+            }
             payload.update({
                 "fps": fps_float,
                 "source_fps": dict(source_fps),

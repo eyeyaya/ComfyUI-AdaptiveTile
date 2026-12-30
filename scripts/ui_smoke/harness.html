@@ -30,31 +30,67 @@ const L = zh
       empty: "连接 A 和 B 后运行工作流即可对比",
       downloadA: "下载 A",
       downloadB: "下载 B",
-      downloadTitleA: "下载 A 当前帧（PNG）",
+      downloadTitleA: "下载 A 当前帧（PNG，原始分辨率）",
       downloadVideoTitleA: "下载 A 当前预览帧（PNG，来自视频预览）",
+      loading: "加载中…",
+      stale: "预览已失效，请重新运行工作流。",
       rangeA: "第 3–7 帧（共 8 帧）",
       truncatedB: "4 帧（共 6）",
+      frames9: "9 帧",
+      frames5: "5 帧",
+      frames3: "3 帧",
+      frames2: "2 帧",
+      mixedTitle: "帧尺寸不一致",
+      fpsTitle: "多帧预览帧率（1–60），仅影响多帧预览的播放速度；修改后需重新运行工作流",
+      sideErrorShort: "预览失败",
+      sideErrorText: "预览失败：",
+      sideErrorFrameInvalid: "预览帧无效：",
+      sizeOriginalA: "2560 × 1440",
+      sizeOriginalB: "3000 × 2000",
+      singleSizeA: "512 × 512",
+      singleSizeB: "320 × 240",
+      noDownscale: "已缩小",
+      noVideoPreview: "视频预览",
       outOfWindow: "第 8 帧不在当前预览窗口（第 3–7 帧）",
       startApply: "已将起点设为第 8 帧，正在重新运行工作流",
       startApplyFailed: "请手动重新运行",
-      sideErrorShort: "预览失败",
-      sideErrorText: "预览失败：",
       durationMaster: "时间轴以主控侧为准",
+      scaleFit: "适应",
+      scalePixel: "1:1",
+      scaleHint: "切换显示方式：适应视口 / 1:1 源像素（两侧使用同一源像素倍率）",
     }
   : {
       empty: "Connect A and B, then run the workflow to compare",
       downloadA: "Download A",
       downloadB: "Download B",
-      downloadTitleA: "Download the current A frame as PNG",
+      downloadTitleA: "Download the current A frame as PNG (original resolution)",
       downloadVideoTitleA: "Download the current A preview frame as PNG (from the video preview)",
+      loading: "Loading…",
+      stale: "Preview expired. Please run the workflow again.",
       rangeA: "frames 3–7 of 8",
       truncatedB: "4 of 6 frames",
+      frames9: "9 frames",
+      frames5: "5 frames",
+      frames3: "3 frames",
+      frames2: "2 frames",
+      mixedTitle: "Mixed frame sizes",
+      fpsTitle: "Playback fps for multi-frame preview (1–60); only affects preview playback speed; re-run after changing",
+      sideErrorShort: "Preview failed",
+      sideErrorText: "Preview failed: ",
+      sideErrorFrameInvalid: "Invalid preview frame:",
+      sizeOriginalA: "2560 × 1440",
+      sizeOriginalB: "3000 × 2000",
+      singleSizeA: "512 × 512",
+      singleSizeB: "320 × 240",
+      noDownscale: "downscaled",
+      noVideoPreview: "video preview",
       outOfWindow: "Frame 8 is outside the current preview window (3–7)",
       startApply: "Start set to frame 8; re-running the workflow",
       startApplyFailed: "please re-run the workflow manually",
-      sideErrorShort: "Preview failed",
-      sideErrorText: "Preview failed: ",
       durationMaster: "timeline follows the master side",
+      scaleFit: "Fit",
+      scalePixel: "1:1",
+      scaleHint: "Toggle display: fit to viewport / 1:1 source pixels (same source-pixel scale on both sides)",
     };
 
 const checks = [];
@@ -141,6 +177,149 @@ try {
   const q = (selector) => root.querySelector(selector);
   const qa = (selector) => Array.from(root.querySelectorAll(selector));
 
+  // ---- 通用辅助：PNG 序列 payload / 帧显示 / 像素采样 / 下载捕获 ----
+  const seqRef = (runId, side, index, width = 128, height = 128) => ({
+    filename: `adaptive_compare_${runId}_${side}_${String(index + 1).padStart(4, "0")}.png`,
+    subfolder: "",
+    type: "temp",
+    width,
+    height,
+    index,
+  });
+  const seqSide = ({
+    runId, side, count, width = 128, height = 128, fps = 12,
+    start = 0, total = count, truncated = false, mixed = false, sizes = null,
+  }) => {
+    const images = Array.from({ length: count }, (_, index) => {
+      const [w, h] = sizes ? sizes[index] : [width, height];
+      return seqRef(runId, side, index, w, h);
+    });
+    return {
+      kind: "image",
+      format: "png_sequence",
+      filename: images[0].filename,
+      width: images[0].width,
+      height: images[0].height,
+      images,
+      frame_count: count,
+      fps,
+      duration: count / fps,
+      start,
+      total,
+      truncated,
+      mixed_sizes: mixed,
+      fallback: null,
+      run_id: runId,
+    };
+  };
+  const execImage = (a, b) => node.onExecuted({
+    adaptive_compare: [{
+      version: 3,
+      run_id: a.run_id || b.run_id || "000000000000",
+      a,
+      b,
+    }],
+  });
+  const framePart = (side, index) => `_${side}_${String(index + 1).padStart(4, "0")}.png`;
+  const captionEl = (side) => q(`.atc-caption[data-side="${side}"]`);
+  const captionMeta = (side) => q(`.atc-caption[data-side="${side}"] .atc-caption-meta`)?.textContent || "";
+  const loadingBadge = (side) => q(`.atc-caption[data-side="${side}"] .atc-loading`);
+  const pagerCount = (side) => q(`.atc-caption[data-side="${side}"] .atc-batch-count`)?.textContent.trim() || "";
+  const activeImg = (side) => {
+    const upper = side === "a" ? "A" : "B";
+    return viewer.mode === "slide"
+      ? viewer[`overlayImg${upper}`]
+      : viewer[`splitImg${upper}`];
+  };
+  const imgReady = (img) => Boolean(img && !img.hidden && img.complete && img.naturalWidth > 0);
+  const srcHas = (side, part) => {
+    const img = activeImg(side);
+    return Boolean(img && (img.dataset.src || "").includes(part));
+  };
+  const waitDisplayed = (side, index, timeout = 6000) => waitFor(() => {
+    const loader = viewer.loaders[side];
+    const img = activeImg(side);
+    return Boolean(loader)
+      && loader.displayedIndex === index
+      && loader.foreground === null
+      && !viewer.loading[side]
+      && img && !img.hidden && img.complete && img.naturalWidth > 0
+      && (img.dataset.src || "").includes(framePart(side, index));
+  }, timeout);
+  const waitBothDisplayed = (index, timeout = 6000) => waitFor(() => {
+    const checkSide = (side) => {
+      const loader = viewer.loaders[side];
+      const img = activeImg(side);
+      return Boolean(loader)
+        && loader.displayedIndex === index
+        && loader.foreground === null
+        && !viewer.loading[side]
+        && img && !img.hidden && img.complete && img.naturalWidth > 0
+        && (img.dataset.src || "").includes(framePart(side, index));
+    };
+    return checkSide("a") && checkSide("b");
+  }, timeout);
+  const frameMean = (media) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 32;
+    canvas.height = 32;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    context.clearRect(0, 0, 32, 32);
+    context.drawImage(media, 0, 0, 32, 32);
+    const data = context.getImageData(0, 0, 32, 32).data;
+    let total = 0;
+    for (let i = 0; i < data.length; i += 4) total += data[i];
+    return total / (data.length / 4);
+  };
+  const imgPixel = (img, x, y) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(img, 0, 0);
+    return Array.from(context.getImageData(x, y, 1, 1).data);
+  };
+  const bitmapPixel = (bitmap, x, y) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(bitmap, 0, 0);
+    return Array.from(context.getImageData(x, y, 1, 1).data);
+  };
+  const captureDownloads = async (buttons) => {
+    const captured = [];
+    const originalClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function patchedClick(...args) {
+      if (this.download) {
+        captured.push({ name: this.download, href: this.href });
+        return undefined;
+      }
+      return originalClick.apply(this, args);
+    };
+    try {
+      let expected = 0;
+      for (const button of buttons) {
+        expected += 1;
+        button.click();
+        await waitFor(() => captured.length >= expected, 5000);
+      }
+    } finally {
+      HTMLAnchorElement.prototype.click = originalClick;
+    }
+    return captured;
+  };
+  const decodeDownload = async (download) => {
+    const response = await fetch(download.href);
+    const blob = await response.blob();
+    const bitmap = await createImageBitmap(blob);
+    return { width: bitmap.width, height: bitmap.height, type: blob.type, bitmap };
+  };
+  const near = (value, expected, tolerance = 35) => Math.abs(value - expected) <= tolerance;
+  const seekedTo = (video, seconds) => Math.abs(video.currentTime - seconds) <= 0.03 && !video.seeking;
+
   // ---- 空态与标签 ----
   const inputLabels = node.inputs.map((item) => item.label);
   const outputLabels = node.outputs.map((item) => item.label);
@@ -157,23 +336,6 @@ try {
   const dlTitle = viewer.downloadButtons.a.button.title;
   check("download title uses A/B", dlTitle === L.downloadTitleA, dlTitle);
 
-  // ---- 视频 payload（A：窗口 3–7 / 共 8，B：窗口 1–4 / 共 6） ----
-  node.onExecuted({
-    adaptive_compare: [{
-      version: 2,
-      a: {
-        kind: "video", filename: "A.mp4", subfolder: "", type: "temp",
-        width: 128, height: 128, fps: 12, frame_count: 5, duration: 5 / 12,
-        start: 2, total: 8, truncated: true, mixed_sizes: false,
-      },
-      b: {
-        kind: "video", filename: "B.mp4", subfolder: "", type: "temp",
-        width: 128, height: 128, fps: 12, frame_count: 4, duration: 4 / 12,
-        start: 0, total: 6, truncated: true, mixed_sizes: false,
-      },
-    }],
-  });
-
   const frameButton = q(".atc-pb-frame-btn");
   const frameInput = q(".atc-pb-frame-input");
   const frameHint = q(".atc-pb-hint");
@@ -184,63 +346,69 @@ try {
   const stepNext = stepButtons[1];
   const timeline = q(".atc-pb-range");
   const playbackBar = q(".atc-playback");
-  const pagerCount = (side) => q(`.atc-caption[data-side="${side}"] .atc-batch-count`)?.textContent.trim() || "";
+  const playButton = q(".atc-pb-play");
+  const speedButton = q(".atc-pb-speed");
+  const loopButton = q(".atc-pb-loop");
+  const seekTimeline = (value) => {
+    timeline.value = String(value);
+    timeline.dispatchEvent(new Event("input", { bubbles: true }));
+    timeline.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  const setSpeed = (label) => {
+    for (let i = 0; i < 6 && speedButton.textContent.trim() !== label; i += 1) speedButton.click();
+    return speedButton.textContent.trim() === label;
+  };
 
-  const gotInitialFrame = await waitFor(() => frameButton.textContent.trim() === "3/8", 5000);
+  // ---- PNG 序列（窗口截断）：A 5 帧 start=2 total=8，B 4 帧 start=0 total=6 ----
+  const windowA = seqSide({
+    runId: "a1b2c3d4e5f6", side: "a", count: 5, start: 2, total: 8, truncated: true,
+  });
+  const windowB = seqSide({
+    runId: "b2c3d4e5f601", side: "b", count: 4, start: 0, total: 6, truncated: true,
+  });
+  execImage(windowA, windowB);
+
+  const gotInitialFrame = await waitFor(() => frameButton.textContent.trim() === "3/8"
+    && imgReady(activeImg("a")) && imgReady(activeImg("b"))
+    && srcHas("a", framePart("a", 0)) && srcHas("b", framePart("b", 0))
+    && loadingBadge("a").hidden && loadingBadge("b").hidden, 6000);
   check("initial frame shows 3/8", gotInitialFrame, frameButton.textContent);
   check("playback bar visible", playbackBar.hidden === false, "");
   check("side badge hidden when linked", sideButton.hidden === true, "");
   check("step buttons state", stepNext.disabled === false && stepPrev.disabled === true && stepNext.isConnected,
     `next.disabled=${stepNext.disabled} prev.disabled=${stepPrev.disabled} connected=${stepNext.isConnected} steps=${stepButtons.length}`);
 
-  const metaA = q('.atc-caption[data-side="a"] .atc-caption-meta').textContent;
-  const metaB = q('.atc-caption[data-side="b"] .atc-caption-meta').textContent;
+  const metaA = captionMeta("a");
+  const metaB = captionMeta("b");
   check("caption meta shows global range", metaA.includes(L.rangeA) && metaB.includes(L.truncatedB),
     `${metaA} | ${metaB}`);
-  const dlVideoTitle = viewer.downloadButtons.a.button.title;
-  check("video download title uses A/B", dlVideoTitle === L.downloadVideoTitleA, dlVideoTitle);
+  const dlImageTitle = viewer.downloadButtons.a.button.title;
+  check("image download title uses A/B and original resolution",
+    dlImageTitle === L.downloadTitleA, dlImageTitle);
+  check("fps control visible for multi-frame sequence", viewer.fpsControl.hidden === false, "");
 
-  const videoA = viewer.videos.a;
-  const videoB = viewer.videos.b;
-  const videosReady = await waitFor(
-    () => videoA.readyState >= 2 && videoB.readyState >= 2 && videoA.videoWidth > 0 && videoB.videoWidth > 0,
-    10000,
+  const firstFrames = await waitFor(
+    () => near(frameMean(activeImg("a")), 40) && near(frameMean(activeImg("b")), 240),
+    8000,
   );
-  check("preview videos decoded", videosReady,
-    `A r=${videoA.readyState} ${videoA.videoWidth}x${videoA.videoHeight}; B r=${videoB.readyState} ${videoB.videoWidth}x${videoB.videoHeight}`);
-
-  const frameMean = (video) => {
-    const canvas = document.createElement("canvas");
-    canvas.width = 32;
-    canvas.height = 32;
-    const context = canvas.getContext("2d", { willReadFrequently: true });
-    context.drawImage(video, 0, 0, 32, 32);
-    const data = context.getImageData(0, 0, 32, 32).data;
-    let total = 0;
-    for (let i = 0; i < data.length; i += 4) total += data[i];
-    return total / (data.length / 4);
-  };
-  const near = (value, expected, tolerance = 35) => Math.abs(value - expected) <= tolerance;
-  const seekedTo = (video, seconds) => Math.abs(video.currentTime - seconds) <= 0.03 && !video.seeking;
-
-  const firstFrames = await waitFor(() => near(frameMean(videoA), 40) && near(frameMean(videoB), 240), 8000);
   check("initial frames decoded (A=40, B=240)",
-    firstFrames, `A=${frameMean(videoA).toFixed(1)} B=${frameMean(videoB).toFixed(1)}`);
+    firstFrames, `A=${frameMean(activeImg("a")).toFixed(1)} B=${frameMean(activeImg("b")).toFixed(1)}`);
 
   // ---- 联动逐帧：两侧同步 ----
   let stepClicks = 0;
   stepNext.addEventListener("click", () => { stepClicks += 1; });
   stepNext.click();
   check("step click handled", stepClicks === 1 && frameButton.textContent.trim() === "4/8",
-    `clicks=${stepClicks} label=${frameButton.textContent} A.time=${videoA.currentTime}`);
+    `clicks=${stepClicks} label=${frameButton.textContent} A.src=${activeImg("a").dataset.src}`);
   const gotLinkedStep = await waitFor(
     () => frameButton.textContent.trim() === "4/8"
-      && seekedTo(videoA, 1.5 / 12) && seekedTo(videoB, 1.5 / 12)
-      && near(frameMean(videoA), 90) && near(frameMean(videoB), 200),
+      && srcHas("a", framePart("a", 1)) && srcHas("b", framePart("b", 1))
+      && near(frameMean(activeImg("a")), 90) && near(frameMean(activeImg("b")), 200)
+      && viewer.loaders.a.foreground === null && viewer.loaders.b.foreground === null,
     6000,
   );
   check("linked step moves both sides to next frame", gotLinkedStep,
-    `label=${frameButton.textContent} A=${videoA.currentTime.toFixed(3)}/${frameMean(videoA).toFixed(1)} B=${videoB.currentTime.toFixed(3)}/${frameMean(videoB).toFixed(1)}`);
+    `label=${frameButton.textContent} A=${frameMean(activeImg("a")).toFixed(1)} B=${frameMean(activeImg("b")).toFixed(1)}`);
   check("linked pagers follow both sides", pagerCount("a") === "4/8" && pagerCount("b") === "2/6",
     `A=${pagerCount("a")} B=${pagerCount("b")}`);
 
@@ -250,18 +418,19 @@ try {
   check("independent shows side badge A", sideButton.hidden === false && sideButton.textContent.trim() === "A",
     `hidden=${sideButton.hidden} text=${sideButton.textContent}`);
   check("independent frame label stays on A", frameButton.textContent.trim() === "4/8", frameButton.textContent);
-  const beforeB = { time: videoB.currentTime, mean: frameMean(videoB) };
+  const beforeB = { src: activeImg("b").dataset.src, mean: frameMean(activeImg("b")) };
   stepNext.click();
   const gotIndependentStep = await waitFor(
     () => frameButton.textContent.trim() === "5/8"
-      && seekedTo(videoA, 2.5 / 12) && near(frameMean(videoA), 140),
+      && srcHas("a", framePart("a", 2)) && near(frameMean(activeImg("a")), 140)
+      && viewer.loaders.a.foreground === null,
     6000,
   );
   check("independent step moves A only", gotIndependentStep,
-    `label=${frameButton.textContent} A=${videoA.currentTime.toFixed(3)}/${frameMean(videoA).toFixed(1)}`);
-  check("independent step keeps B frame", Math.abs(videoB.currentTime - beforeB.time) <= 0.03
-    && near(frameMean(videoB), beforeB.mean, 2),
-    `B time ${beforeB.time.toFixed(3)} -> ${videoB.currentTime.toFixed(3)}, mean ${beforeB.mean.toFixed(1)} -> ${frameMean(videoB).toFixed(1)}`);
+    `label=${frameButton.textContent} A=${frameMean(activeImg("a")).toFixed(1)}`);
+  check("independent step keeps B frame", activeImg("b").dataset.src === beforeB.src
+    && near(frameMean(activeImg("b")), beforeB.mean, 2),
+    `B src ${beforeB.src} -> ${activeImg("b").dataset.src}, mean ${beforeB.mean.toFixed(1)} -> ${frameMean(activeImg("b")).toFixed(1)}`);
   check("independent pagers stay per side", pagerCount("a") === "5/8" && pagerCount("b") === "2/6",
     `A=${pagerCount("a")} B=${pagerCount("b")}`);
 
@@ -270,18 +439,19 @@ try {
   const switchedToB = await waitFor(() => sideButton.textContent.trim() === "B" && frameButton.textContent.trim() === "2/6", 3000);
   check("badge switches master side to B", switchedToB,
     `badge=${sideButton.textContent} label=${frameButton.textContent}`);
-  const beforeA = { time: videoA.currentTime, mean: frameMean(videoA) };
+  const beforeA = { src: activeImg("a").dataset.src, mean: frameMean(activeImg("a")) };
   stepNext.click();
   const gotBStep = await waitFor(
     () => frameButton.textContent.trim() === "3/6"
-      && seekedTo(videoB, 2.5 / 12) && near(frameMean(videoB), 160),
+      && srcHas("b", framePart("b", 2)) && near(frameMean(activeImg("b")), 160)
+      && viewer.loaders.b.foreground === null,
     6000,
   );
   check("master B step moves B only", gotBStep,
-    `label=${frameButton.textContent} B=${videoB.currentTime.toFixed(3)}/${frameMean(videoB).toFixed(1)}`);
-  check("master B step keeps A frame", Math.abs(videoA.currentTime - beforeA.time) <= 0.03
-    && near(frameMean(videoA), beforeA.mean, 2),
-    `A time ${beforeA.time.toFixed(3)} -> ${videoA.currentTime.toFixed(3)}, mean ${beforeA.mean.toFixed(1)} -> ${frameMean(videoA).toFixed(1)}`);
+    `label=${frameButton.textContent} B=${frameMean(activeImg("b")).toFixed(1)}`);
+  check("master B step keeps A frame", activeImg("a").dataset.src === beforeA.src
+    && near(frameMean(activeImg("a")), beforeA.mean, 2),
+    `A src ${beforeA.src} -> ${activeImg("a").dataset.src}, mean ${beforeA.mean.toFixed(1)} -> ${frameMean(activeImg("a")).toFixed(1)}`);
   const savedState = node.properties["adaptive_compare_state_v1"] || {};
   check("master side persisted", savedState.masterSide === "b" && savedState.linked === false,
     JSON.stringify(savedState));
@@ -326,7 +496,7 @@ try {
     frameHint.textContent);
   await wait(80);
 
-  // ---- 图片 payload：下载文件名保持 image-a / image-b ----
+  // ---- 旧 v2 image payload（legacy_image）：单图 / 多图兼容与下载文件名 ----
   node.onExecuted({
     adaptive_compare: [{
       version: 2,
@@ -346,31 +516,721 @@ try {
     }],
   });
   await waitFor(() => viewer.downloadButtons.a.button.disabled === false && viewer.downloadButtons.b.button.disabled === false, 5000);
+  check("legacy v2 image payload stays legacy adapter without playback bar",
+    viewer.adapters.a.kind() === "image" && viewer.adapters.a.isPlayable() === false
+      && viewer.adapters.b.kind() === "image" && viewer.adapters.b.isPlayable() === false
+      && playbackBar.hidden === true,
+    `bar=${playbackBar.hidden} a=${viewer.adapters.a.kind()}`);
+  const legacyShown = await waitFor(
+    () => srcHas("a", "A1.png") && srcHas("b", "B.png") && imgReady(activeImg("a")) && imgReady(activeImg("b")),
+    5000,
+  );
+  check("legacy image payload renders first image", legacyShown,
+    `A=${activeImg("a").dataset.src} B=${activeImg("b").dataset.src}`);
   check("image download labels stay A/B",
     viewer.downloadButtons.a.label.textContent === L.downloadA
       && viewer.downloadButtons.b.label.textContent === L.downloadB,
     `${viewer.downloadButtons.a.label.textContent}|${viewer.downloadButtons.b.label.textContent}`);
-
-  const capturedDownloads = [];
-  const originalClick = HTMLAnchorElement.prototype.click;
-  HTMLAnchorElement.prototype.click = function patchedClick(...args) {
-    if (this.download) {
-      capturedDownloads.push(this.download);
-      return undefined;
-    }
-    return originalClick.apply(this, args);
-  };
-  try {
-    viewer.downloadButtons.a.button.click();
-    await waitFor(() => capturedDownloads.length >= 1, 5000);
-    viewer.downloadButtons.b.button.click();
-    await waitFor(() => capturedDownloads.length >= 2, 5000);
-  } finally {
-    HTMLAnchorElement.prototype.click = originalClick;
-  }
+  const legacyDownloads = await captureDownloads([
+    viewer.downloadButtons.a.button,
+    viewer.downloadButtons.b.button,
+  ]);
   check("download filenames keep image-a / image-b",
-    capturedDownloads[0] === "image-a_01.png" && capturedDownloads[1] === "image-b.png",
-    capturedDownloads.join(" | "));
+    legacyDownloads[0]?.name === "image-a_01.png" && legacyDownloads[1]?.name === "image-b.png",
+    legacyDownloads.map((item) => item?.name).join(" | "));
+
+  // ---- 9 帧 PNG 序列：角标 / 翻页器 / 播放条 / 逐帧 / 时间轴 / 速度 / 循环 ----
+  const nineA = seqSide({
+    runId: "111111111111", side: "a", count: 9,
+  });
+  const nineB = seqSide({
+    runId: "222222222222", side: "b", count: 9,
+  });
+  execImage(nineA, nineB);
+  const nineReady = await waitBothDisplayed(0, 6000);
+  check("9-frame sequence loads first frame both sides", nineReady,
+    `labels=${frameButton.textContent} A=${viewer.loaders.a.displayedIndex} B=${viewer.loaders.b.displayedIndex}`);
+  check("9-frame caption meta shows N frames and size",
+    captionMeta("a").includes("128 × 128") && captionMeta("a").includes(L.frames9)
+      && captionMeta("b").includes(L.frames9),
+    `${captionMeta("a")} | ${captionMeta("b")}`);
+  check("9-frame pagers start at 1/9 with controls",
+    pagerCount("a") === "1/9" && pagerCount("b") === "1/9"
+      && captionEl("a").querySelectorAll(".atc-batch-btn").length === 2
+      && captionEl("a").querySelector(".atc-batch-btn").disabled === true
+      && captionEl("a").querySelectorAll(".atc-batch-btn")[1].disabled === false,
+    `A=${pagerCount("a")} B=${pagerCount("b")}`);
+  check("9-frame playback bar visible with fps control",
+    playbackBar.hidden === false && viewer.fpsControl.hidden === false && frameButton.textContent.trim() === "1/9",
+    `bar=${playbackBar.hidden} fpsHidden=${viewer.fpsControl.hidden} label=${frameButton.textContent}`);
+
+  stepNext.click();
+  const step2 = await waitFor(() => frameButton.textContent.trim() === "2/9"
+    && pagerCount("a") === "2/9" && pagerCount("b") === "2/9"
+    && viewer.loaders.a.displayedIndex === 1 && viewer.loaders.b.displayedIndex === 1
+    && srcHas("a", framePart("a", 1)) && srcHas("b", framePart("b", 1))
+    && loadingBadge("a").hidden && loadingBadge("b").hidden, 6000);
+  check("sequence step next advances one frame", step2, `label=${frameButton.textContent}`);
+  stepPrev.click();
+  const back1 = await waitFor(() => frameButton.textContent.trim() === "1/9"
+    && pagerCount("a") === "1/9" && viewer.loaders.a.displayedIndex === 0, 6000);
+  check("sequence step prev returns to first frame", back1, `label=${frameButton.textContent}`);
+
+  seekTimeline(4);
+  const seeked5 = await waitFor(() => frameButton.textContent.trim() === "5/9"
+    && pagerCount("a") === "5/9" && pagerCount("b") === "5/9"
+    && viewer.loaders.a.displayedIndex === 4 && viewer.loaders.b.displayedIndex === 4
+    && srcHas("a", framePart("a", 4)) && near(frameMean(activeImg("a")), 100)
+    && near(frameMean(activeImg("b")), 170), 6000);
+  check("sequence timeline seek snaps to integer frame", seeked5,
+    `label=${frameButton.textContent} A=${frameMean(activeImg("a")).toFixed(1)} B=${frameMean(activeImg("b")).toFixed(1)}`);
+
+  const speeds = [];
+  for (let i = 0; i < 5; i += 1) {
+    speedButton.click();
+    speeds.push(speedButton.textContent.trim());
+  }
+  check("sequence speed button cycles 0.25x-4x",
+    speeds.join(",") === "2×,4×,0.25×,0.5×,1×", speeds.join(","));
+
+  // 循环关闭：从中间播放到末尾停在最后一帧并停止播放。
+  if (loopButton.getAttribute("aria-pressed") === "true") loopButton.click();
+  check("loop toggle off", loopButton.getAttribute("aria-pressed") === "false", loopButton.getAttribute("aria-pressed"));
+  seekTimeline(5);
+  await waitFor(() => viewer.loaders.a.displayedIndex === 5 && frameButton.textContent.trim() === "6/9", 5000);
+  playButton.click();
+  const stoppedAtEnd = await waitFor(() => viewer.playback.playing === false
+    && frameButton.textContent.trim() === "9/9"
+    && stepNext.disabled === true
+    && viewer.loaders.a.displayedIndex === 8 && viewer.loaders.b.displayedIndex === 8
+    && srcHas("a", framePart("a", 8)) && near(frameMean(activeImg("a")), 180)
+    && playButton.getAttribute("aria-pressed") === "false", 5000);
+  check("loop off stops at last frame", stoppedAtEnd,
+    `playing=${viewer.playback.playing} label=${frameButton.textContent} A=${viewer.loaders.a.displayedIndex}`);
+
+  // 循环开启：停在末帧再播放 → 立即回到第 1 帧并继续播放，暂停后画面冻结。
+  if (loopButton.getAttribute("aria-pressed") === "false") loopButton.click();
+  check("loop toggle on", loopButton.getAttribute("aria-pressed") === "true", loopButton.getAttribute("aria-pressed"));
+  playButton.click();
+  const restartedFromEnd = await waitFor(() => viewer.playback.playing === true
+    && frameButton.textContent.trim() === "1/9"
+    && pagerCount("a") === "1/9" && pagerCount("b") === "1/9", 3000);
+  const restartedShown = await waitBothDisplayed(0, 4000);
+  check("play at end with loop restarts from first frame", restartedFromEnd && restartedShown,
+    `playing=${viewer.playback.playing} label=${frameButton.textContent}`);
+  playButton.click();
+  await waitFor(() => viewer.playback.playing === false, 2000);
+  const frozenLabel = frameButton.textContent.trim();
+  const frozenIndex = Number(frozenLabel.split("/")[0]) - 1;
+  await waitDisplayed("a", frozenIndex, 4000);
+  await wait(220);
+  check("sequence pause freezes current frame",
+    viewer.playback.playing === false && frameButton.textContent.trim() === frozenLabel
+      && viewer.loaders.a.displayedIndex === frozenIndex
+      && playButton.getAttribute("aria-pressed") === "false",
+    `label=${frameButton.textContent} frozen=${frozenLabel} idx=${viewer.loaders.a.displayedIndex}/${frozenIndex}`);
+  check("sequence cache stays within limit",
+    viewer.loaders.a.cache.size <= 4 && viewer.loaders.b.cache.size <= 4,
+    `A=${viewer.loaders.a.cache.size} B=${viewer.loaders.b.cache.size}`);
+
+  // ---- 两侧帧数不同（5 与 9）：短侧停末帧；循环回绕两侧同回 1 ----
+  const fiveA = seqSide({
+    runId: "333333333333", side: "a", count: 5,
+  });
+  const nineB4 = seqSide({
+    runId: "444444444444", side: "b", count: 9,
+  });
+  execImage(fiveA, nineB4);
+  const fiveNineReady = await waitBothDisplayed(0, 6000);
+  check("5 vs 9 sequence loads first frame both sides", fiveNineReady,
+    `label=${frameButton.textContent} pagerA=${pagerCount("a")} pagerB=${pagerCount("b")}`);
+  check("5 vs 9 starts at 1/9 with per-side pagers",
+    frameButton.textContent.trim() === "1/9" && pagerCount("a") === "1/5" && pagerCount("b") === "1/9"
+      && captionMeta("a").includes(L.frames5) && captionMeta("b").includes(L.frames9),
+    `label=${frameButton.textContent} A=${pagerCount("a")} metaA=${captionMeta("a")}`);
+
+  seekTimeline(8);
+  const atLastShort = await waitFor(() => frameButton.textContent.trim() === "9/9"
+    && pagerCount("a") === "5/5" && pagerCount("b") === "9/9"
+    && viewer.loaders.a.displayedIndex === 4 && viewer.loaders.b.displayedIndex === 8
+    && srcHas("a", framePart("a", 4)) && near(frameMean(activeImg("a")), 250), 6000);
+  check("short side stops at last frame when long side reaches 9/9", atLastShort,
+    `label=${frameButton.textContent} A=${pagerCount("a")} B=${pagerCount("b")} idxA=${viewer.loaders.a.displayedIndex}`);
+
+  seekTimeline(5);
+  const shortStill = await waitFor(() => frameButton.textContent.trim() === "6/9"
+    && pagerCount("a") === "5/5" && pagerCount("b") === "6/9"
+    && viewer.loaders.b.displayedIndex === 5 && viewer.loaders.a.displayedIndex === 4, 6000);
+  check("short side stays at last frame while long side moves", shortStill,
+    `label=${frameButton.textContent} A=${pagerCount("a")} B=${pagerCount("b")}`);
+
+  if (loopButton.getAttribute("aria-pressed") === "false") loopButton.click();
+  check("5 vs 9 loop enabled and slow speed set", setSpeed("0.25×"), speedButton.textContent.trim());
+  seekTimeline(6);
+  await waitFor(() => frameButton.textContent.trim() === "7/9" && viewer.loaders.b.displayedIndex === 6, 5000);
+  playButton.click();
+  const wrappedToLast = await waitFor(() => frameButton.textContent.trim() === "9/9"
+    && pagerCount("a") === "5/5" && pagerCount("b") === "9/9", 5000);
+  check("short side reaches 9/9 without wrapping", wrappedToLast,
+    `label=${frameButton.textContent} A=${pagerCount("a")} B=${pagerCount("b")}`);
+  const wrappedToFirst = await waitFor(() => frameButton.textContent.trim() === "1/9"
+    && pagerCount("a") === "1/5" && pagerCount("b") === "1/9"
+    && srcHas("b", framePart("b", 0)), 5000);
+  const wrappedShown = await waitBothDisplayed(0, 5000);
+  check("loop wrap returns both sides to frame 1",
+    wrappedToFirst && wrappedShown && viewer.playback.playing === true,
+    `label=${frameButton.textContent} A=${pagerCount("a")} B=${pagerCount("b")} idxA=${viewer.loaders.a.displayedIndex}`);
+  playButton.click();
+  await waitFor(() => viewer.playback.playing === false, 2000);
+  check("speed reset to 1x", setSpeed("1×"), speedButton.textContent.trim());
+
+  // ---- 超 2048 原始分辨率单帧：显示原尺寸、无“已缩小”、下载 PNG 尺寸与源一致 ----
+  const largeA = seqSide({
+    runId: "555555555555", side: "a", count: 1, width: 2560, height: 1440, fps: 24, total: 1,
+  });
+  const largeB = seqSide({
+    runId: "666666666666", side: "b", count: 1, width: 3000, height: 2000, fps: 24, total: 1,
+  });
+  execImage(largeA, largeB);
+  const largeLoaded = await waitFor(() => viewer.loaders.a.displayedIndex === 0
+    && viewer.loaders.b.displayedIndex === 0
+    && imgReady(activeImg("a")) && imgReady(activeImg("b"))
+    && activeImg("a").naturalWidth === 2560 && activeImg("a").naturalHeight === 1440
+    && activeImg("b").naturalWidth === 3000 && activeImg("b").naturalHeight === 2000, 8000);
+  check("large single-frame sequence decodes at original size", largeLoaded,
+    `A=${activeImg("a").naturalWidth}x${activeImg("a").naturalHeight} B=${activeImg("b").naturalWidth}x${activeImg("b").naturalHeight}`);
+  check("large caption meta shows original dimensions",
+    captionMeta("a") === L.sizeOriginalA && captionMeta("b") === L.sizeOriginalB,
+    `${captionMeta("a")} | ${captionMeta("b")}`);
+  check("large single frame hides playback bar and fps control",
+    playbackBar.hidden === true && viewer.fpsControl.hidden === true,
+    `bar=${playbackBar.hidden} fps=${viewer.fpsControl.hidden}`);
+  const pageTextForLarge = `${root.textContent} ${captionEl("a").title} ${captionEl("b").title} ${q(".atc-notice").textContent}`.toLowerCase();
+  check("large image shows no downscaled hint",
+    !pageTextForLarge.includes(L.noDownscale.toLowerCase()), pageTextForLarge.slice(0, 120));
+  check("image node has no video-preview wording",
+    !root.textContent.toLowerCase().includes(L.noVideoPreview.toLowerCase()),
+    root.textContent.slice(0, 160));
+  const largeDownloads = await captureDownloads([
+    viewer.downloadButtons.a.button,
+    viewer.downloadButtons.b.button,
+  ]);
+  check("single-frame downloads use image-a / image-b names",
+    largeDownloads[0]?.name === "image-a.png" && largeDownloads[1]?.name === "image-b.png",
+    largeDownloads.map((item) => item?.name).join(" | "));
+  const largeDecoded = [];
+  if (largeDownloads[0]) largeDecoded.push(await decodeDownload(largeDownloads[0]));
+  if (largeDownloads[1]) largeDecoded.push(await decodeDownload(largeDownloads[1]));
+  check("downloaded PNG keeps original pixel dimensions",
+    largeDecoded.length === 2
+      && largeDecoded[0].type === "image/png"
+      && largeDecoded[0].width === 2560 && largeDecoded[0].height === 1440
+      && largeDecoded[1].width === 3000 && largeDecoded[1].height === 2000,
+    largeDecoded.map((item) => `${item.width}x${item.height}`).join(" | "));
+  for (const item of largeDecoded) item.bitmap?.close?.();
+
+  // ---- RGBA 序列：Alpha 保留（显示与下载均无黑底合成） ----
+  const rgbaA = seqSide({
+    runId: "777777777777", side: "a", count: 3, width: 256, height: 256,
+  });
+  const rgbaB = seqSide({
+    runId: "888888888888", side: "b", count: 3,
+  });
+  execImage(rgbaA, rgbaB);
+  const rgbaReady = await waitBothDisplayed(0, 6000);
+  check("RGBA sequence loads first frame with alpha size", rgbaReady
+    && activeImg("a").naturalWidth === 256 && activeImg("a").naturalHeight === 256
+    && captionMeta("a").includes("256 × 256") && captionMeta("a").includes(L.frames3),
+    `size=${activeImg("a").naturalWidth}x${activeImg("a").naturalHeight} meta=${captionMeta("a")}`);
+  const alphaLeft = imgPixel(activeImg("a"), 32, 128);
+  const alphaRight = imgPixel(activeImg("a"), 200, 128);
+  check("RGBA displayed frame keeps transparent alpha",
+    alphaLeft[3] === 0 && alphaRight[3] === 255 && near(alphaRight[0], 200, 3),
+    `left=${alphaLeft.join(",")} right=${alphaRight.join(",")}`);
+  stepNext.click();
+  const rgbaFrame2 = await waitFor(() => viewer.loaders.a.displayedIndex === 1
+    && srcHas("a", framePart("a", 1)) && imgReady(activeImg("a")), 6000);
+  const rgbaFrame2Right = rgbaFrame2 ? imgPixel(activeImg("a"), 200, 128) : [0, 0, 0, 0];
+  check("RGBA sequence frame switch preserves alpha",
+    rgbaFrame2 && rgbaFrame2Right[3] === 255 && near(rgbaFrame2Right[0], 220, 3),
+    `right=${rgbaFrame2Right.join(",")}`);
+  const rgbaDownload = await captureDownloads([viewer.downloadButtons.a.button]);
+  check("RGBA frame download uses global frame number",
+    rgbaDownload[0]?.name === "image-a_02.png", rgbaDownload[0]?.name);
+  let rgbaBlob = null;
+  if (rgbaDownload[0]) {
+    rgbaBlob = await decodeDownload(rgbaDownload[0]);
+    const blobLeft = bitmapPixel(rgbaBlob.bitmap, 32, 128);
+    const blobRight = bitmapPixel(rgbaBlob.bitmap, 200, 128);
+    check("downloaded RGBA PNG keeps alpha and original size",
+      rgbaBlob.width === 256 && rgbaBlob.height === 256
+        && rgbaBlob.type === "image/png"
+        && blobLeft[3] === 0 && blobRight[3] === 255 && near(blobRight[0], 220, 3),
+      `size=${rgbaBlob.width}x${rgbaBlob.height} left=${blobLeft.join(",")} right=${blobRight.join(",")}`);
+    rgbaBlob.bitmap?.close?.();
+  } else {
+    check("downloaded RGBA PNG keeps alpha and original size", false, "no download captured");
+  }
+
+  // ---- 混合尺寸帧：逐帧显示各自宽高、角标按当前帧刷新 ----
+  const mixedA = seqSide({
+    runId: "999999999999", side: "a", count: 2,
+    sizes: [[256, 128], [128, 256]], mixed: true,
+  });
+  const mixedB = seqSide({
+    runId: "aaaaaaaaaaaa", side: "b", count: 2, width: 64, height: 64,
+  });
+  execImage(mixedA, mixedB);
+  const mixedFirst = await waitFor(() => viewer.loaders.a.displayedIndex === 0
+    && viewer.loaders.b.displayedIndex === 0
+    && imgReady(activeImg("a")) && imgReady(activeImg("b")), 6000);
+  check("mixed-size first frame shows its own size",
+    mixedFirst && captionMeta("a").includes("256 × 128") && captionMeta("a").includes(L.frames2)
+      && activeImg("a").naturalWidth === 256 && activeImg("a").naturalHeight === 128,
+    `meta=${captionMeta("a")} img=${activeImg("a").naturalWidth}x${activeImg("a").naturalHeight}`);
+  check("mixed-size caption hover mentions mixed sizes",
+    (captionEl("a").title || "").includes(L.mixedTitle), captionEl("a").title);
+  stepNext.click();
+  const mixedSecond = await waitFor(() => frameButton.textContent.trim() === "2/2"
+    && viewer.loaders.a.displayedIndex === 1 && viewer.loaders.b.displayedIndex === 1
+    && imgReady(activeImg("a")) && imgReady(activeImg("b"))
+    && activeImg("a").naturalWidth === 128 && activeImg("a").naturalHeight === 256
+    && activeImg("b").naturalWidth === 64 && activeImg("b").naturalHeight === 64
+    && captionMeta("a").includes("128 × 256"), 6000);
+  check("mixed-size second frame refreshes caption and element size",
+    mixedSecond,
+    `meta=${captionMeta("a")} img=${activeImg("a").naturalWidth}x${activeImg("a").naturalHeight} B=${activeImg("b").naturalWidth}x${activeImg("b").naturalHeight}`);
+
+  // ---- 缺失帧：切到缺失帧该侧按 stale 失效，另一侧正常 ----
+  const staleA = seqSide({
+    runId: "bbbbbbbbbbbb", side: "a", count: 3,
+  });
+  const staleB = seqSide({
+    runId: "cccccccccccc", side: "b", count: 3,
+  });
+  execImage(staleA, staleB);
+  const staleInitial = await waitBothDisplayed(0, 6000);
+  check("missing-frame sequence loads first frame", staleInitial,
+    `A=${viewer.loaders.a.displayedIndex} B=${viewer.loaders.b.displayedIndex}`);
+  stepNext.click();
+  const staleApplied = await waitFor(() => viewer.stale.a === true
+    && captionMeta("a") === L.stale
+    && viewer.loaders.b.displayedIndex === 1
+    && srcHas("b", framePart("b", 1))
+    && near(frameMean(activeImg("b")), 140)
+    && pagerCount("b") === "2/3", 6000);
+  check("missing frame marks that side stale without hiding other side", staleApplied,
+    `staleA=${viewer.stale.a} metaA=${captionMeta("a")} metaB=${captionMeta("b")} pagerB=${pagerCount("b")}`);
+  check("stale side download disabled and pager hidden",
+    viewer.downloadButtons.a.button.disabled === true
+      && captionEl("a").querySelector(".atc-batch").hidden === true
+      && activeImg("a").hidden === true
+      && viewer.adapters.a.kind() === "empty",
+    `disabled=${viewer.downloadButtons.a.button.disabled} imgHidden=${activeImg("a").hidden}`);
+  check("other side remains playable after stale",
+    playbackBar.hidden === false && viewer.timeline.disabled === false && frameButton.textContent.trim() === "2/3",
+    `label=${frameButton.textContent} bar=${playbackBar.hidden}`);
+
+  // ---- 单帧 PNG：无播放条与 fps 控件，但角标 / 下载 / 比较视图正常 ----
+  const singleA = seqSide({
+    runId: "f0f0f0f0f0f0", side: "a", count: 1, width: 512, height: 512, fps: 24, total: 1,
+  });
+  const singleB = seqSide({
+    runId: "0f0f0f0f0f0f", side: "b", count: 1, width: 320, height: 240, fps: 24, total: 1,
+  });
+  execImage(singleA, singleB);
+  const singleReady = await waitFor(() => viewer.loaders.a.displayedIndex === 0
+    && viewer.loaders.b.displayedIndex === 0
+    && imgReady(activeImg("a")) && imgReady(activeImg("b"))
+    && activeImg("a").naturalWidth === 512 && activeImg("b").naturalWidth === 320, 6000);
+  check("single-frame PNG renders without playback bar or fps control",
+    singleReady && playbackBar.hidden === true && viewer.fpsControl.hidden === true,
+    `bar=${playbackBar.hidden} fps=${viewer.fpsControl.hidden}`);
+  check("single-frame caption shows size only",
+    captionMeta("a") === L.singleSizeA && captionMeta("b") === L.singleSizeB,
+    `${captionMeta("a")} | ${captionMeta("b")}`);
+  check("single-frame adapter is image but not playable",
+    viewer.adapters.a.kind() === "image" && viewer.adapters.a.frameCount() === 1
+      && viewer.adapters.a.isPlayable() === false && Boolean(viewer.adapters.a.refFor(0)),
+    `kind=${viewer.adapters.a.kind()} playable=${viewer.adapters.a.isPlayable()}`);
+  const singleDownloads = await captureDownloads([
+    viewer.downloadButtons.a.button,
+    viewer.downloadButtons.b.button,
+  ]);
+  check("single-frame downloads use image-a / image-b",
+    singleDownloads[0]?.name === "image-a.png" && singleDownloads[1]?.name === "image-b.png",
+    singleDownloads.map((item) => item?.name).join(" | "));
+
+  viewer.modeButtons.side_by_side?.click?.();
+  const sideModeOk = await waitFor(() => viewer.mode === "side_by_side"
+    && viewer.splitView.hidden === false && viewer.overlay.hidden === true, 3000);
+  const sideImgs = await waitFor(() => imgReady(viewer.splitImgA) && imgReady(viewer.splitImgB)
+    && viewer.splitImgA.naturalWidth === 512 && viewer.splitImgB.naturalWidth === 320, 4000);
+  check("single-frame side-by-side comparison displays both sides", sideModeOk && sideImgs,
+    `mode=${viewer.mode} hidden=${viewer.splitView.hidden} A=${viewer.splitImgA.naturalWidth} B=${viewer.splitImgB.naturalWidth}`);
+  const topButton = q('.atc-mode[data-mode="top_bottom"]');
+  if (topButton) topButton.click();
+  const topModeOk = await waitFor(() => viewer.mode === "top_bottom"
+    && viewer.splitView.classList.contains("is-vertical"), 3000);
+  check("single-frame top-bottom mode uses vertical layout", topModeOk,
+    `mode=${viewer.mode} vertical=${viewer.splitView.classList.contains("is-vertical")}`);
+  const slideButton = q('.atc-mode[data-mode="slide"]');
+  if (slideButton) slideButton.click();
+  const slideModeOk = await waitFor(() => viewer.mode === "slide"
+    && viewer.overlay.hidden === false && viewer.splitView.hidden === true
+    && imgReady(activeImg("a")), 3000);
+  check("single-frame slide comparison restores overlay", slideModeOk,
+    `mode=${viewer.mode} overlayHidden=${viewer.overlay.hidden}`);
+
+  // ---- 1:1 源像素模式（阶段 3）：共同倍率、缩放锚点、平移约束、复位与分屏对齐 ----
+  const pxA = seqSide({
+    runId: "121212121212", side: "a", count: 1, width: 1024, height: 1024, fps: 24, total: 1,
+  });
+  const pxB = seqSide({
+    runId: "131313131313", side: "b", count: 1, width: 4096, height: 4096, fps: 24, total: 1,
+  });
+  check("pixel scale control shown with default fit mode",
+    viewer.scaleMode === "fit" && viewer.scaleControl.hidden === false
+      && viewer.scaleButtons.fit.textContent === L.scaleFit
+      && viewer.scaleButtons.pixel.textContent === L.scalePixel
+      && viewer.scaleButtons.pixel.title === L.scaleHint
+      && viewer.scaleButtons.fit.title === L.scaleHint
+      && viewer.scaleButtons.pixel.getAttribute("aria-label") === L.scaleHint,
+    `mode=${viewer.scaleMode} hidden=${viewer.scaleControl.hidden} fit=${viewer.scaleButtons.fit.textContent} pixel=${viewer.scaleButtons.pixel.textContent}`);
+  execImage(pxA, pxB);
+  const pxReady = await waitFor(() => viewer.loaders.a.displayedIndex === 0
+    && viewer.loaders.b.displayedIndex === 0
+    && imgReady(activeImg("a")) && imgReady(activeImg("b"))
+    && activeImg("a").naturalWidth === 1024 && activeImg("b").naturalWidth === 4096, 8000);
+  const fitObjectFit = getComputedStyle(activeImg("a")).objectFit;
+  check("pixel fixtures load in fit mode with contain",
+    pxReady && fitObjectFit === "contain" && activeImg("a").style.width === ""
+      && viewer.stage.classList.contains("is-pixel-scale") === false,
+    `ready=${pxReady} objectFit=${fitObjectFit} inlineW=${activeImg("a").style.width}`);
+  const viewRect = () => viewer.overlayView.getBoundingClientRect();
+  const imgRect = (img) => img.getBoundingClientRect();
+  const centerOf = (rect) => ({ x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 });
+  const closeTo = (value, expected, tolerance = 1.5) => Math.abs(value - expected) <= tolerance;
+
+  viewer.scaleButtons.pixel.click();
+  const pxOn = await waitFor(() => viewer.scaleMode === "pixel"
+    && viewer.stage.classList.contains("is-pixel-scale")
+    && activeImg("a").style.width === "1024px" && activeImg("b").style.width === "4096px", 3000);
+  const savedPx = node.properties["adaptive_compare_state_v1"] || {};
+  check("1:1 toggle sets pixel scale, persists and updates labels",
+    pxOn && viewer.scaleButtons.pixel.getAttribute("aria-pressed") === "true"
+      && viewer.scaleButtons.fit.getAttribute("aria-pressed") === "false"
+      && savedPx.scaleMode === "pixel"
+      && getComputedStyle(activeImg("a")).objectFit === "fill",
+    `mode=${viewer.scaleMode} saved=${savedPx.scaleMode} W=${activeImg("a").style.width}/${activeImg("b").style.width}`);
+
+  const rectA1 = imgRect(activeImg("a"));
+  const rectB1 = imgRect(activeImg("b"));
+  const scaleA1 = rectA1.width / 1024;
+  const scaleB1 = rectB1.width / 4096;
+  check("1:1 at zoom 1 uses CSS size equal to source size on both sides",
+    closeTo(rectA1.width, 1024) && closeTo(rectA1.height, 1024)
+      && closeTo(rectB1.width, 4096) && closeTo(rectB1.height, 4096)
+      && closeTo(scaleA1, 1, 0.002) && closeTo(scaleB1, 1, 0.002)
+      && closeTo(scaleA1, scaleB1, 0.002)
+      && closeTo(rectA1.width / rectB1.width, 0.25, 0.002),
+    `A=${rectA1.width.toFixed(1)}x${rectA1.height.toFixed(1)} B=${rectB1.width.toFixed(1)}x${rectB1.height.toFixed(1)} sA=${scaleA1.toFixed(4)} sB=${scaleB1.toFixed(4)}`);
+  const vr1 = viewRect();
+  const cA1 = centerOf(rectA1);
+  const cB1 = centerOf(rectB1);
+  const vcenter1 = { x: vr1.left + vr1.width / 2, y: vr1.top + vr1.height / 2 };
+  check("1:1 at zoom 1 centers both sides on the shared viewport center",
+    closeTo(cA1.x, vcenter1.x) && closeTo(cA1.y, vcenter1.y)
+      && closeTo(cB1.x, vcenter1.x) && closeTo(cB1.y, vcenter1.y),
+    `centerA=${cA1.x.toFixed(1)},${cA1.y.toFixed(1)} centerB=${cB1.x.toFixed(1)},${cB1.y.toFixed(1)} v=${vcenter1.x.toFixed(1)},${vcenter1.y.toFixed(1)}`);
+
+  // 缩放锚点：Alt+滚轮 zoom 1 -> 0.5，指针下的源坐标不漂移；CSS 尺寸 = 源尺寸 × 0.5。
+  const pointer = { x: vcenter1.x + 120, y: vcenter1.y - 60 };
+  const sourceAt = (view, point, center) => ({
+    x: (point.x - center.x - view.panX) / view.zoom,
+    y: (point.y - center.y - view.panY) / view.zoom,
+  });
+  const viewBefore = { ...viewer.views[viewer.mode] };
+  const sourceBefore = sourceAt(viewBefore, pointer, vcenter1);
+  viewer.stage.dispatchEvent(new WheelEvent("wheel", {
+    bubbles: true,
+    cancelable: true,
+    altKey: true,
+    clientX: pointer.x,
+    clientY: pointer.y,
+    deltaY: Math.log(2) / 0.0015,
+  }));
+  const zoomHalf = await waitFor(() => closeTo(viewer.views[viewer.mode].zoom, 0.5, 0.002), 2000);
+  const viewAfter = viewer.views[viewer.mode];
+  const sourceAfter = sourceAt(viewAfter, pointer, vcenter1);
+  check("1:1 wheel zoom anchor keeps source position under pointer",
+    zoomHalf && closeTo(sourceAfter.x, sourceBefore.x, 0.05) && closeTo(sourceAfter.y, sourceBefore.y, 0.05),
+    `zoom=${viewAfter.zoom.toFixed(4)} srcBefore=${sourceBefore.x.toFixed(2)},${sourceBefore.y.toFixed(2)} srcAfter=${sourceAfter.x.toFixed(2)},${sourceAfter.y.toFixed(2)}`);
+  const rectA2 = imgRect(activeImg("a"));
+  const rectB2 = imgRect(activeImg("b"));
+  check("1:1 at zoom 0.5 uses shared scale sA = sB = 0.5 (A 512, B 2048)",
+    closeTo(rectA2.width, 512) && closeTo(rectA2.height, 512)
+      && closeTo(rectB2.width, 2048) && closeTo(rectB2.height, 2048)
+      && closeTo(rectA2.width / 1024, 0.5, 0.002)
+      && closeTo(rectB2.width / 4096, 0.5, 0.002)
+      && closeTo(rectA2.width / 1024, rectB2.width / 4096, 0.002),
+    `A=${rectA2.width.toFixed(1)} B=${rectB2.width.toFixed(1)} sA=${(rectA2.width / 1024).toFixed(4)} sB=${(rectB2.width / 4096).toFixed(4)}`);
+
+  // 复位：pixel 模式回到 zoom = 1、pan = 0（居中）。
+  check("1:1 reset button becomes active after zoom",
+    viewer.resetButton.getAttribute("aria-disabled") === "false", "");
+  viewer.resetButton.click();
+  const pxReset = await waitFor(() => viewer.views[viewer.mode].zoom === 1
+    && viewer.views[viewer.mode].panX === 0 && viewer.views[viewer.mode].panY === 0
+    && closeTo(imgRect(activeImg("a")).width, 1024), 2000);
+  check("1:1 reset returns to zoom 1 centered",
+    pxReset && viewer.resetButton.getAttribute("aria-disabled") === "true",
+    `zoom=${viewer.views[viewer.mode].zoom} pan=${viewer.views[viewer.mode].panX},${viewer.views[viewer.mode].panY}`);
+
+  // 平移联动：像素拖拽改变共享 pan，两侧相对视口中心偏移一致。
+  const dragStage = (dx, dy) => {
+    const sr = viewer.stage.getBoundingClientRect();
+    const startX = sr.left + sr.width / 2;
+    const startY = sr.top + sr.height / 2;
+    const opts = { bubbles: true, cancelable: true, pointerId: 9, pointerType: "mouse", button: 0 };
+    viewer.stage.dispatchEvent(new PointerEvent("pointerdown", { ...opts, clientX: startX, clientY: startY }));
+    viewer.stage.dispatchEvent(new PointerEvent("pointermove", { ...opts, clientX: startX + dx, clientY: startY + dy }));
+    viewer.stage.dispatchEvent(new PointerEvent("pointerup", { ...opts, clientX: startX + dx, clientY: startY + dy }));
+  };
+  dragStage(40, -25);
+  const pannedView = viewer.views[viewer.mode];
+  const vr2 = viewRect();
+  const vc2 = { x: vr2.left + vr2.width / 2, y: vr2.top + vr2.height / 2 };
+  const cA2 = centerOf(imgRect(activeImg("a")));
+  const cB2 = centerOf(imgRect(activeImg("b")));
+  check("1:1 pan is shared and moves both sides by the same pan offset",
+    closeTo(pannedView.panX, 40, 0.5) && closeTo(pannedView.panY, -25, 0.5)
+      && closeTo(cA2.x - vc2.x, pannedView.panX) && closeTo(cA2.y - vc2.y, pannedView.panY)
+      && closeTo(cB2.x - vc2.x, pannedView.panX) && closeTo(cB2.y - vc2.y, pannedView.panY),
+    `pan=${pannedView.panX.toFixed(1)},${pannedView.panY.toFixed(1)} dA=${(cA2.x - vc2.x).toFixed(1)},${(cA2.y - vc2.y).toFixed(1)} dB=${(cB2.x - vc2.x).toFixed(1)},${(cB2.y - vc2.y).toFixed(1)}`);
+
+  // 分屏（左右 / 上下）：各侧图像中心对齐所在 pane 视口中心 + 共享 pan；
+  // 对应源坐标相对各自视口中心偏移一致（不要求绝对屏幕坐标相同）。
+  viewer.resetButton.click();
+  viewer.modeButtons.side_by_side.click();
+  await waitFor(() => viewer.mode === "side_by_side" && viewer.splitView.hidden === false, 3000);
+  dragStage(30, 20);
+  const splitPan = viewer.views.side_by_side;
+  const paneARect = viewer.paneViewA.getBoundingClientRect();
+  const paneBRect = viewer.paneViewB.getBoundingClientRect();
+  const paneACenter = centerOf(paneARect);
+  const paneBCenter = centerOf(paneBRect);
+  const splitImgA = viewer.splitImgA.getBoundingClientRect();
+  const splitImgB = viewer.splitImgB.getBoundingClientRect();
+  const relA = { x: centerOf(splitImgA).x - paneACenter.x, y: centerOf(splitImgA).y - paneACenter.y };
+  const relB = { x: centerOf(splitImgB).x - paneBCenter.x, y: centerOf(splitImgB).y - paneBCenter.y };
+  check("1:1 split mode: each side centers on its own pane center plus shared pan",
+    closeTo(splitPan.panX, 30, 0.5) && closeTo(splitPan.panY, 20, 0.5)
+      && closeTo(relA.x, splitPan.panX) && closeTo(relA.y, splitPan.panY)
+      && closeTo(relB.x, splitPan.panX) && closeTo(relB.y, splitPan.panY)
+      && closeTo(splitImgA.width / 1024, splitImgB.width / 4096, 0.002),
+    `pan=${splitPan.panX.toFixed(1)},${splitPan.panY.toFixed(1)} relA=${relA.x.toFixed(1)},${relA.y.toFixed(1)} relB=${relB.x.toFixed(1)},${relB.y.toFixed(1)}`);
+  const pointA = { x: relA.x + 80 * splitPan.zoom, y: relA.y - 40 * splitPan.zoom };
+  const pointB = { x: relB.x + 80 * splitPan.zoom, y: relB.y - 40 * splitPan.zoom };
+  check("1:1 split mode: same source coordinate has same offset from each viewport center",
+    closeTo(pointA.x, pointB.x, 0.5) && closeTo(pointA.y, pointB.y, 0.5)
+      && closeTo(pointA.x, splitPan.panX + 80) && closeTo(pointA.y, splitPan.panY - 40),
+    `A=${pointA.x.toFixed(1)},${pointA.y.toFixed(1)} B=${pointB.x.toFixed(1)},${pointB.y.toFixed(1)}`);
+  viewer.modeButtons.top_bottom.click();
+  await waitFor(() => viewer.mode === "top_bottom" && viewer.splitView.classList.contains("is-vertical"), 3000);
+  const tbPan = viewer.views.top_bottom;
+  const tbPaneA = centerOf(viewer.paneViewA.getBoundingClientRect());
+  const tbPaneB = centerOf(viewer.paneViewB.getBoundingClientRect());
+  const tbImgA = centerOf(viewer.splitImgA.getBoundingClientRect());
+  const tbImgB = centerOf(viewer.splitImgB.getBoundingClientRect());
+  check("1:1 top-bottom mode keeps shared pan relative to each pane center",
+    closeTo(tbImgA.x - tbPaneA.x, tbPan.panX) && closeTo(tbImgA.y - tbPaneA.y, tbPan.panY)
+      && closeTo(tbImgB.x - tbPaneB.x, tbPan.panX) && closeTo(tbImgB.y - tbPaneB.y, tbPan.panY),
+    `pan=${tbPan.panX.toFixed(1)},${tbPan.panY.toFixed(1)} relA=${(tbImgA.x - tbPaneA.x).toFixed(1)},${(tbImgA.y - tbPaneA.y).toFixed(1)} relB=${(tbImgB.x - tbPaneB.x).toFixed(1)},${(tbImgB.y - tbPaneB.y).toFixed(1)}`);
+  viewer.modeButtons.slide.click();
+  await waitFor(() => viewer.mode === "slide" && viewer.overlay.hidden === false, 3000);
+
+  // 混合尺寸帧在 1:1 模式下：切帧保持 zoom、重新居中并按新尺寸重算元素宽高。
+  const pxMixedA = seqSide({
+    runId: "999999999999", side: "a", count: 2, width: 256, height: 128,
+    mixed: true, sizes: [[256, 128], [128, 256]],
+  });
+  const pxMixedB = seqSide({ runId: "aaaaaaaaaaaa", side: "b", count: 2, width: 64, height: 64 });
+  execImage(pxMixedA, pxMixedB);
+  const pxMixedReady = await waitFor(() => viewer.loaders.a.displayedIndex === 0
+    && viewer.loaders.b.displayedIndex === 0
+    && imgReady(activeImg("a")) && activeImg("a").naturalWidth === 256, 5000);
+  check("1:1 mixed-size first frame uses its own source size",
+    pxMixedReady && closeTo(imgRect(activeImg("a")).width, 256)
+      && closeTo(imgRect(activeImg("a")).height, 128)
+      && closeTo(imgRect(activeImg("b")).width, 64),
+    `ready=${pxMixedReady} A=${imgRect(activeImg("a")).width.toFixed(1)}x${imgRect(activeImg("a")).height.toFixed(1)} B=${imgRect(activeImg("b")).width.toFixed(1)}`);
+  viewer.stage.dispatchEvent(new WheelEvent("wheel", {
+    bubbles: true,
+    cancelable: true,
+    altKey: true,
+    clientX: viewRect().left + viewRect().width / 2,
+    clientY: viewRect().top + viewRect().height / 2,
+    deltaY: -Math.log(8) / 0.0015,
+  }));
+  await waitFor(() => viewer.views.slide.zoom > 7.5, 2000);
+  dragStage(35, 15);
+  const mixedZoomBefore = viewer.views.slide.zoom;
+  const mixedPanBefore = viewer.views.slide.panX;
+  stepNext.click();
+  const mixedSwitched = await waitFor(() => viewer.loaders.a.displayedIndex === 1
+    && imgReady(activeImg("a")) && activeImg("a").naturalWidth === 128, 5000);
+  const mixedView = viewer.views.slide;
+  check("1:1 mixed-size frame switch keeps zoom, recenters and updates element size",
+    mixedSwitched && mixedPanBefore !== 0
+      && closeTo(mixedView.zoom, mixedZoomBefore, 0.001)
+      && mixedView.panX === 0 && mixedView.panY === 0
+      && closeTo(imgRect(activeImg("a")).width, 128 * mixedZoomBefore)
+      && closeTo(imgRect(activeImg("a")).height, 256 * mixedZoomBefore),
+    `zoom=${mixedView.zoom.toFixed(3)}/${mixedZoomBefore.toFixed(3)} panBefore=${mixedPanBefore.toFixed(1)} pan=${mixedView.panX.toFixed(1)},${mixedView.panY.toFixed(1)} A=${imgRect(activeImg("a")).width.toFixed(1)}x${imgRect(activeImg("a")).height.toFixed(1)}`);
+
+  // 切回应模式：恢复 contain 与既有 fit 行为。
+  viewer.scaleButtons.fit.click();
+  const fitBack = await waitFor(() => viewer.scaleMode === "fit"
+    && viewer.stage.classList.contains("is-pixel-scale") === false
+    && activeImg("a").style.width === ""
+    && viewer.views.slide.zoom === 1 && viewer.views.slide.panX === 0, 3000);
+  const fitSaved = node.properties["adaptive_compare_state_v1"] || {};
+  check("pixel scale toggle back to fit restores contain and resets view",
+    fitBack && getComputedStyle(activeImg("a")).objectFit === "contain"
+      && fitSaved.scaleMode === "fit"
+      && viewer.scaleButtons.fit.getAttribute("aria-pressed") === "true",
+    `mode=${viewer.scaleMode} saved=${fitSaved.scaleMode} objectFit=${getComputedStyle(activeImg("a")).objectFit} W=${activeImg("a").style.width}`);
+
+  // ---- 加载态与调度：慢帧显示「加载中…」、旧前台取消、迟到结果不覆盖、缓存跨代次命中 ----
+  const slowA = seqSide({
+    runId: "dddddddddddd", side: "a", count: 4,
+  });
+  const slowB = seqSide({
+    runId: "eeeeeeeeeeee", side: "b", count: 4,
+  });
+  execImage(slowA, slowB);
+  const slowFirst = await waitFor(() => viewer.loaders.a.displayedIndex === 0
+    && viewer.loaders.b.displayedIndex === 0
+    && srcHas("a", framePart("a", 0)) && loadingBadge("a").hidden
+    && viewer.loaders.a.foreground === null, 6000);
+  check("slow-frame sequence loads first frame fast", slowFirst,
+    `A=${viewer.loaders.a.displayedIndex} B=${viewer.loaders.b.displayedIndex}`);
+
+  // 阶段 1：暂停时预取下一帧（慢帧）完成后不覆盖当前显示；随后切到该帧直接命中缓存。
+  const prefetched = await waitFor(() => viewer.loaders.a.cache.get(1)?.state === "ready", 5000);
+  check("prefetch fills cache without overwriting current frame",
+    prefetched && viewer.loaders.a.displayedIndex === 0
+      && srcHas("a", framePart("a", 0))
+      && viewer.loading.a === false,
+    `cache=${viewer.loaders.a.cache.get(1)?.state} idx=${viewer.loaders.a.displayedIndex}`);
+  const genBefore = viewer.loaders.a.targetGeneration;
+  stepNext.click();
+  const loaderA = viewer.loaders.a;
+  const cacheHitSync = loaderA.displayedIndex === 1
+    && srcHas("a", framePart("a", 1))
+    && loaderA.foreground === null
+    && loaderA.targetGeneration === genBefore + 1
+    && viewer.loading.a === false
+    && loadingBadge("a").hidden === true
+    && viewer.loaders.a.cache.get(1)?.state === "ready"
+    && Array.from(loaderA.prefetch.values()).every((request) => request.index !== 1);
+  check("cache hit across target generation ends loading state without new foreground",
+    cacheHitSync,
+    `idx=${loaderA.displayedIndex} gen=${loaderA.targetGeneration}/${genBefore} fg=${Boolean(loaderA.foreground)} loading=${viewer.loading.a}`);
+  const cacheHitShown = await waitDisplayed("a", 1, 4000);
+  check("cache hit frame renders immediately", cacheHitShown
+    && pagerCount("a") === "2/4" && near(frameMean(activeImg("a")), 120),
+    `pager=${pagerCount("a")} mean=${frameMean(activeImg("a")).toFixed(1)}`);
+
+  // 阶段 2：重新执行（回第 1 帧并清空缓存）；请求慢帧 2 显示加载态并保留上一帧；立即跳到第 3 帧取消旧前台。
+  viewer.setPayload({ version: 3, run_id: slowA.run_id, a: slowA, b: slowB }, { resetIndex: true });
+  const reloadFirst = await waitFor(() => viewer.loaders.a.displayedIndex === 0
+    && viewer.loaders.b.displayedIndex === 0
+    && viewer.loaders.a.foreground === null
+    && viewer.loaders.a.cache.get(1)?.state !== "ready"
+    && loadingBadge("a").hidden && frameButton.textContent.trim() === "1/4", 6000);
+  check("payload replacement clears sequence cache", reloadFirst,
+    `cache1=${viewer.loaders.a.cache.get(1)?.state} idx=${viewer.loaders.a.displayedIndex}`);
+  stepNext.click();
+  const slowLoading = viewer.loaders.a.foreground;
+  const loadingShown = Boolean(slowLoading) && slowLoading.index === 1
+    && viewer.loading.a === true
+    && loadingBadge("a").hidden === false && loadingBadge("a").textContent === L.loading
+    && viewer.loaders.a.displayedIndex === 0
+    && srcHas("a", framePart("a", 0))
+    && frameButton.textContent.trim() === "2/4"
+    && viewer.timeline.disabled === false && viewer.playButton.disabled === false;
+  check("slow frame shows loading state and keeps previous frame",
+    loadingShown,
+    `fg=${slowLoading?.index} loading=${viewer.loading.a} label=${frameButton.textContent} badgeHidden=${loadingBadge("a").hidden}`);
+  stepNext.click();
+  const oldReleased = Boolean(slowLoading)
+    && slowLoading.img.onload === null
+    && slowLoading.img.onerror === null
+    && (slowLoading.img.getAttribute("src") ?? "") === "";
+  const newForeground = viewer.loaders.a.foreground;
+  check("new target cancels old foreground request immediately",
+    oldReleased && Boolean(newForeground) && newForeground.index === 2,
+    `released=${oldReleased} newIndex=${newForeground?.index}`);
+  const jumpedTo3 = await waitFor(() => viewer.loaders.a.displayedIndex === 2
+    && srcHas("a", framePart("a", 2))
+    && viewer.loaders.a.foreground === null
+    && viewer.loading.a === false && loadingBadge("a").hidden
+    && imgReady(activeImg("a")) && near(frameMean(activeImg("a")), 180), 6000);
+  const staleNotCached = viewer.loaders.a.cache.get(1)?.state !== "ready";
+  check("cancelled slow foreground result is not cached nor displayed",
+    jumpedTo3 && staleNotCached && viewer.loaders.a.displayedIndex === 2,
+    `idx=${viewer.loaders.a.displayedIndex} cache1=${viewer.loaders.a.cache.get(1)?.state} loading=${viewer.loading.a}`);
+  const latePrefetch = await waitFor(() => viewer.loaders.a.cache.get(1)?.state === "ready", 4000);
+  check("late prefetch completion never overwrites displayed frame",
+    latePrefetch && viewer.loaders.a.displayedIndex === 2
+      && srcHas("a", framePart("a", 2))
+      && viewer.loading.a === false,
+    `cache1=${viewer.loaders.a.cache.get(1)?.state} idx=${viewer.loaders.a.displayedIndex} src=${activeImg("a").dataset.src}`);
+
+  // ---- 单侧错误 payload（preview_frame_invalid）：错误码文案映射，另一侧正常 ----
+  const errorSide = {
+    kind: "error",
+    code: "preview_frame_invalid",
+    message: "帧通道数不支持",
+    start: 0,
+    total: 0,
+    frame_count: 0,
+    truncated: true,
+    run_id: "1234567890ab",
+  };
+  const errorB = seqSide({
+    runId: "cccccccccccc", side: "b", count: 3,
+  });
+  execImage(errorSide, errorB);
+  const errorReady = await waitFor(() => viewer.loaders.b.displayedIndex === 0
+    && imgReady(activeImg("b")) && captionMeta("a") === L.sideErrorShort
+    && viewer.adapters.a.kind() === "error", 6000);
+  check("error side caption shows short error and keeps other side",
+    errorReady && captionMeta("b").includes("128 × 128") && captionMeta("b").includes(L.frames3)
+      && pagerCount("b") === "1/3" && playbackBar.hidden === false,
+    `metaA=${captionMeta("a")} metaB=${captionMeta("b")} pagerB=${pagerCount("b")}`);
+  const errorTitle = captionEl("a").title || "";
+  const noticeText = q(".atc-notice").textContent || "";
+  check("error code maps to preview_frame_invalid text",
+    errorTitle.startsWith(L.sideErrorFrameInvalid) && errorTitle.includes("帧通道数不支持")
+      && noticeText.includes(L.sideErrorFrameInvalid) && noticeText.includes("帧通道数不支持"),
+    `title=${errorTitle} notice=${noticeText}`);
+  check("error side disables download and other side stays playable",
+    viewer.downloadButtons.a.button.disabled === true
+      && viewer.downloadButtons.b.button.disabled === false
+      && activeImg("a").hidden === true
+      && near(frameMean(activeImg("b")), 90)
+      && frameButton.textContent.trim() === "1/3",
+    `dlA=${viewer.downloadButtons.a.button.disabled} label=${frameButton.textContent}`);
+
+  // ---- 文案：fps 标题 / 加载态 / 下载提示 / 错误提示（中英文各跑一遍） ----
+  check("fps title mentions multi-frame preview",
+    viewer.fpsControl.title === L.fpsTitle
+      && viewer.fpsInput.getAttribute("aria-label") === L.fpsTitle
+      && viewer.downloadButtons.b.button.title === L.downloadTitleA.replace(" A ", " B "),
+    `fps=${viewer.fpsControl.title}`);
 
   // ================= VIDEO 节点（共享查看器，独立时间语义） =================
   class FakeVideoNode {
@@ -421,12 +1281,17 @@ try {
     videoNode.widgets.some((item) => item.name === "adaptive_video_compare_viewer")
       && !("adaptive_compare_state_v1" in videoNode.properties),
     `widgets=${videoNode.widgets.map((item) => item.name).join(",")} props=${Object.keys(videoNode.properties).join(",")}`);
+  check("video viewer hides pixel scale control (pixelScale false)",
+    videoViewer.scaleControl.hidden === true && videoViewer.scaleMode === "fit"
+      && videoViewer.config.pixelScale === false
+      && vq(".atc-scale") === videoViewer.scaleControl,
+    `hidden=${videoViewer.scaleControl.hidden} mode=${videoViewer.scaleMode} pixelScale=${videoViewer.config.pixelScale}`);
 
   // A 侧 4 帧（start=2,total=6，较短），B 侧 5 帧（start=0,total=8，较长）：
   // VIDEO 时间轴按主控侧 A 计算（3/6，最大帧 3），而不是取两侧最大帧数 5。
   videoNode.onExecuted({
     adaptive_video_compare: [{
-      version: 2,
+      version: 3,
       a: {
         kind: "video", filename: "B.mp4", subfolder: "", type: "temp",
         width: 128, height: 128, fps: 12, frame_count: 4, duration: 4 / 12,
@@ -452,8 +1317,8 @@ try {
   const vTimeline = vq(".atc-pb-range");
   const vNotice = vq(".atc-notice");
   const vPagerCount = (side) => {
-    const root = videoNode.__adaptiveVideoCompare.root;
-    return root.querySelector(`.atc-caption[data-side="${side}"] .atc-batch-count`)?.textContent.trim() || "";
+    const vrootNow = videoNode.__adaptiveVideoCompare.root;
+    return vrootNow.querySelector(`.atc-caption[data-side="${side}"] .atc-batch-count`)?.textContent.trim() || "";
   };
 
   const vGotInitial = await waitFor(
@@ -464,6 +1329,8 @@ try {
     vGotInitial, `label=${vFrameButton.textContent} max=${vTimeline.max} disabled=${vTimeline.disabled}`);
   check("video hides fps control", videoViewer.fpsControl.hidden === true,
     `hidden=${videoViewer.fpsControl.hidden}`);
+  const vDlTitle = videoViewer.downloadButtons.a.button.title;
+  check("video download title uses A/B", vDlTitle === L.downloadVideoTitleA, vDlTitle);
   const vMetaA = vq('.atc-caption[data-side="a"] .atc-caption-meta').textContent;
   const vMetaB = vq('.atc-caption[data-side="b"] .atc-caption-meta').textContent;
   check("video caption meta uses each side source range",
@@ -546,7 +1413,7 @@ try {
   // 单侧预览失败（A=error）：错误信息显示，B 仍可正常播放/操作。
   videoNode.onExecuted({
     adaptive_video_compare: [{
-      version: 2,
+      version: 3,
       a: {
         kind: "error", code: "metadata_failed",
         message: "无法读取视频帧数：Invalid data found",

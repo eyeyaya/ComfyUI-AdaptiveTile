@@ -1,4 +1,4 @@
-"""media_preview.py 的单元测试（payload v2 媒体生成与编码降级）。
+"""media_preview.py 的单元测试（payload v3：IMAGE PNG 帧序列 / VIDEO 流式编码）。
 
 运行：python tests/test_media_preview.py
 """
@@ -66,6 +66,23 @@ def _assert_pixel_close(test, actual, expected, tolerance=8):
 
 
 @unittest.skipIf(np is None, "需要 numpy / Pillow（ComfyUI 自带依赖）")
+def _expected_uint8(frame):
+    """测试期望：与规格 §3.1 / frame_to_uint8 一致的 8-bit 转换结果。"""
+    array = np.nan_to_num(
+        np.asarray(frame, dtype=np.float32), nan=0.0, posinf=1.0, neginf=0.0
+    )
+    array = np.clip(array * 255.0, 0, 255).astype(np.uint8)
+    if array.ndim == 3 and array.shape[-1] == 1:
+        return array[..., 0]
+    return array
+
+
+def _read_png(path):
+    with Image.open(path) as image:
+        return image.mode, image.size, np.asarray(image)
+
+
+@unittest.skipIf(np is None, "需要 numpy / Pillow（ComfyUI 自带依赖）")
 class TestMediaPreviewHelpers(unittest.TestCase):
 
     def test_validate_fps(self):
@@ -97,7 +114,7 @@ class TestMediaPreviewHelpers(unittest.TestCase):
         self.assertTrue(np.shares_memory(frames[0], batch))
         self.assertEqual(len(list(mp.iter_preview_frames(tensors, 10))), 4)
 
-    def test_iter_and_sizes_support_start_offset(self):
+    def test_iter_supports_start_offset(self):
         batch = np.zeros((2, 4, 5, 3), dtype=np.float32)
         batch[1] = 0.25
         single = np.full((2, 2, 3), 0.5, dtype=np.float32)
@@ -119,21 +136,26 @@ class TestMediaPreviewHelpers(unittest.TestCase):
         self.assertEqual(tuple(limited[1].shape), (6, 7, 3))
         self.assertEqual(len(list(mp.iter_preview_frames(tensors, 10, start=4))), 1)
         self.assertEqual(list(mp.iter_preview_frames(tensors, 10, start=5)), [])
-
-        self.assertEqual(
-            mp._preview_sizes(tensors, 3, start=1),
-            [(5, 4), (2, 2), (7, 6)],
-        )
-        self.assertEqual(mp._preview_sizes(tensors, 5, start=4), [(7, 6)])
         for bad in (-1, 1.5, True, "x"):
             with self.assertRaisesRegex(ValueError, "start"):
                 mp._coerce_start_offset(bad)
 
-    def test_invalid_rank_raises(self):
-        with self.assertRaisesRegex(ValueError, "IMAGE 输入必须是"):
+    def test_frame_errors_use_named_preview_frame_error(self):
+        # 帧级错误是具名内部类型，不是节点级 ValueError（避免被外层按基类误归 A 类）。
+        self.assertFalse(issubclass(mp.PreviewFrameError, ValueError))
+        with self.assertRaises(mp.PreviewFrameError):
             mp.count_frames([np.zeros((4, 5), dtype=np.float32)])
-        with self.assertRaisesRegex(ValueError, "IMAGE 输入必须是"):
+        with self.assertRaises(mp.PreviewFrameError):
             list(mp.iter_preview_frames([np.zeros((1, 1, 2, 2, 2, 3), dtype=np.float32)], 2))
+        for bad_channels in (0, 5, 6):
+            with self.assertRaisesRegex(mp.PreviewFrameError, "通道数"):
+                mp.count_frames([np.zeros((2, 4, 4, bad_channels), dtype=np.float32)])
+            with self.assertRaisesRegex(mp.PreviewFrameError, "通道数"):
+                mp.frame_to_uint8(np.zeros((4, 8, bad_channels), dtype=np.float32))
+            with self.assertRaisesRegex(mp.PreviewFrameError, "通道数"):
+                list(mp.iter_preview_frames(
+                    [np.zeros((1, 4, 8, bad_channels), dtype=np.float32)], 1
+                ))
 
     def test_frame_to_uint8_clips_and_cleans(self):
         frame = np.array([[[np.nan, -1.0, 2.0]]], dtype=np.float32)
@@ -145,44 +167,20 @@ class TestMediaPreviewHelpers(unittest.TestCase):
         self.assertEqual(int(gray[0, 0]), 127)
         gray_alpha = mp.frame_to_uint8(np.full((2, 3, 2), 0.5, dtype=np.float32))
         self.assertEqual(gray_alpha.shape, (2, 3, 2))
+        rgb = mp.frame_to_uint8(np.full((2, 3, 3), 0.5, dtype=np.float32))
+        self.assertEqual(rgb.shape, (2, 3, 3))
         rgba = mp.frame_to_uint8(np.full((2, 3, 4), 0.5, dtype=np.float32))
         self.assertEqual(rgba.shape, (2, 3, 4))
-        # 超过 4 通道只保留前 4 通道（RGB + Alpha）。
-        extra = mp.frame_to_uint8(np.full((2, 3, 6), 0.5, dtype=np.float32))
-        self.assertEqual(extra.shape, (2, 3, 4))
-
-    def test_to_rgb_composites_alpha_over_black(self):
-        def rgba(r, g, b, a):
-            frame = np.array([[[r, g, b, a]]], dtype=np.float32)
-            return mp._to_rgb(mp.frame_to_uint8(frame))
-
-        # 全透明白 -> 黑；不透明白保持白；半透明红按黑底预乘。
-        self.assertEqual(rgba(1.0, 1.0, 1.0, 0.0)[0, 0].tolist(), [0, 0, 0])
-        self.assertEqual(rgba(1.0, 1.0, 1.0, 1.0)[0, 0].tolist(), [255, 255, 255])
-        half_red = rgba(1.0, 0.0, 0.0, 0.5)[0, 0].tolist()
-        self.assertLessEqual(abs(half_red[0] - 127), 1)
-        self.assertEqual(half_red[1:], [0, 0])
-        # 灰度 + Alpha 同样黑底合成；2 通道不再被当成纯灰度。
-        ga = mp.frame_to_uint8(np.array([[[1.0, 0.0], [0.5, 0.5]]], dtype=np.float32))
-        rgb = mp._to_rgb(ga)
-        self.assertEqual(rgb[0, 0].tolist(), [0, 0, 0])
-        self.assertTrue(all(abs(int(v) - 64) <= 1 for v in rgb[0, 1]))
-        # 3 通道原样输出。
-        rgb3 = mp._to_rgb(np.array([[[1, 2, 3]]], dtype=np.uint8))
-        self.assertEqual(rgb3[0, 0].tolist(), [1, 2, 3])
-
-    def test_fit_preview_size(self):
-        self.assertEqual(mp.fit_preview_size(1280, 720, max_edge=2048), (1280, 720, False))
-        self.assertEqual(mp.fit_preview_size(2048, 1024, max_edge=2048), (2048, 1024, False))
-        # 横图超限：长边缩到上限，另一侧等比
-        self.assertEqual(mp.fit_preview_size(9984, 4992, max_edge=2048), (2048, 1024, True))
-        # 竖图超限
-        self.assertEqual(mp.fit_preview_size(2496, 3344, max_edge=2048)[0], 1529)
-        self.assertEqual(mp.fit_preview_size(2496, 3344, max_edge=2048)[1], 2048)
-        self.assertTrue(mp.fit_preview_size(2496, 3344, max_edge=2048)[2])
-        self.assertEqual(mp.fit_preview_size(4000, 13376, max_edge=2048)[:2], (612, 2048))
-        with self.assertRaises(mp.EncodeError):
-            mp.fit_preview_size(0, 10)
+        # 超过 4 通道不再静默截取前 4 通道（2.8.0 通道规则冻结）。
+        with self.assertRaisesRegex(mp.PreviewFrameError, "通道数"):
+            mp.frame_to_uint8(np.full((2, 3, 6), 0.5, dtype=np.float32))
+        # 2D / 非数值 / 非 3 维同样属于帧错误。
+        with self.assertRaises(mp.PreviewFrameError):
+            mp.frame_to_uint8(np.full((2, 3), 0.5, dtype=np.float32))
+        with self.assertRaises(mp.PreviewFrameError):
+            mp.frame_to_uint8(np.full((2, 3, 3), "abc"))
+        with self.assertRaises(mp.PreviewFrameError):
+            mp.frame_to_uint8(np.full((2, 3, 3), object(), dtype=object))
 
     def test_probe_encoder_shape(self):
         mp._reset_encoder_cache()
@@ -193,564 +191,678 @@ class TestMediaPreviewHelpers(unittest.TestCase):
         # 第二次调用命中缓存
         self.assertEqual(mp.probe_encoder(), (ok, reason))
 
-    def test_canvas_frame_centers_mixed_sizes_within_one_pixel(self):
-        frame = np.ones((5, 7, 3), dtype=np.float32)
-        canvas = mp._canvas_frame(frame, 10, 8)
-        self.assertEqual(canvas.shape, (8, 10, 3))
-        # 7x5 居中进 10x8：左 1 右 2、上 1 下 2，偏差 1px 以内。
-        self.assertTrue((canvas[:, 0] == 0).all())
-        self.assertTrue((canvas[:, 8:] == 0).all())
-        self.assertTrue((canvas[0, :] == 0).all())
-        self.assertTrue((canvas[6:, :] == 0).all())
-        self.assertTrue((canvas[1:6, 1:8] == 255).all())
-        self.assertEqual((canvas > 0).any(axis=(1, 2)).nonzero()[0].tolist()[0], 1)
-        self.assertEqual((canvas > 0).any(axis=(1, 2)).nonzero()[0].tolist()[-1], 5)
-
-    def test_downscaled_mixed_sizes_keep_symmetric_black_bars(self):
-        frame_a = np.ones((8, 16, 3), dtype=np.float32)  # 16x8
-        frame_b = np.ones((16, 8, 3), dtype=np.float32)  # 8x16
-        canvas_a = mp._canvas_frame(frame_a, 16, 16, 8, 8)
-        self.assertTrue((canvas_a[:2] == 0).all())
-        self.assertTrue((canvas_a[2:6] == 255).all())
-        self.assertTrue((canvas_a[6:] == 0).all())
-        canvas_b = mp._canvas_frame(frame_b, 16, 16, 8, 8)
-        self.assertTrue((canvas_b[:, :2] == 0).all())
-        self.assertTrue((canvas_b[:, 2:6] == 255).all())
-        self.assertTrue((canvas_b[:, 6:] == 0).all())
+    def test_legacy_image_encode_path_removed(self):
+        for name in (
+            "MAX_PREVIEW_EDGE",
+            "fit_preview_size",
+            "encode_sequence",
+            "build_side_media",
+            "build_window_media",
+            "_to_rgb",
+            "_composite_black",
+            "_canvas_frame",
+            "_resize_rgb",
+            "_preview_sizes",
+            "_image_payload",
+            "_fallback_image_payload",
+            "_fallback_window_image_payload",
+            "_cleanup_failed",
+        ):
+            self.assertFalse(hasattr(mp, name), name)
+        self.assertEqual(mp.MEDIA_PAYLOAD_VERSION, 3)
+        self.assertEqual(mp.SEQUENCE_TTL_SECONDS, 86400)
+        self.assertEqual(mp.SEQUENCE_CLEANUP_INTERVAL_SECONDS, 3600)
 
 
 @unittest.skipIf(np is None, "需要 numpy / Pillow（ComfyUI 自带依赖）")
-class TestBuildSideMedia(unittest.TestCase):
+class TestBuildImageSequence(unittest.TestCase):
 
     def setUp(self):
-        self.temp_dir = tempfile.mkdtemp(prefix="adaptive_media_test_")
-        self._encoder = mp.probe_encoder()
-        if not self._encoder[0]:
-            self.skipTest(f"PyAV / libx264 不可用：{self._encoder[1]}")
+        self.temp_dir = tempfile.mkdtemp(prefix="adaptive_seq_test_")
+        mp.reset_sequence_cleanup_throttle()
 
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    def _frames(self, count, height=8, width=12, value=0.0):
-        batch = np.full((count, height, width, 3), value, dtype=np.float32)
-        return [batch]
+    def _names(self):
+        return sorted(os.listdir(self.temp_dir))
 
-    def test_empty_input_returns_empty_kind(self):
-        self.assertEqual(mp.build_side_media([], "a", 24, temp_dir=self.temp_dir), {"kind": "empty"})
-        empty_batch = [np.zeros((0, 4, 4, 3), dtype=np.float32)]
+    def test_single_frame_payload_and_png_pixels(self):
+        frame = np.zeros((1, 6, 8, 3), dtype=np.float32)
+        frame[0, 0, 0] = [0.0, 0.5, 1.0]
+        payload = mp.build_image_sequence([frame], "a", 24, temp_dir=self.temp_dir)
+        self.assertEqual(payload["kind"], "image")
+        self.assertEqual(payload["format"], "png_sequence")
+        self.assertEqual(payload["frame_count"], 1)
+        self.assertEqual(payload["total"], 1)
+        self.assertEqual(payload["start"], 0)
+        self.assertEqual(payload["fps"], 24)
+        self.assertEqual(payload["duration"], round(1 / 24, 6))
+        self.assertFalse(payload["truncated"])
+        self.assertFalse(payload["mixed_sizes"])
+        self.assertEqual((payload["width"], payload["height"]), (8, 6))
+        self.assertEqual(payload["subfolder"], "")
+        self.assertEqual(payload["type"], "temp")
+        self.assertIsNone(payload["fallback"])
+        self.assertRegex(payload["run_id"], r"^[0-9a-f]{12}$")
+        self.assertEqual(len(payload["images"]), 1)
+        ref = payload["images"][0]
+        self.assertEqual(ref["index"], 0)
+        self.assertEqual((ref["width"], ref["height"]), (8, 6))
+        self.assertEqual(payload["filename"], ref["filename"])
+        self.assertRegex(
+            ref["filename"], rf"^adaptive_compare_{payload['run_id']}_a_0001\.png$"
+        )
+        for key in ("downscaled", "source_width", "source_height"):
+            self.assertNotIn(key, payload)
+        mode, size, array = _read_png(os.path.join(self.temp_dir, ref["filename"]))
+        self.assertEqual(mode, "RGB")
+        self.assertEqual(size, (8, 6))
+        self.assertTrue(np.array_equal(array, _expected_uint8(frame[0])))
+        self.assertEqual(array[0, 0].tolist(), [0, 127, 255])
+
+    def test_multi_frame_batch_writes_png_sequence_without_mp4(self):
+        batch = np.zeros((3, 4, 5, 3), dtype=np.float32)
+        batch[1] = 0.5
+        batch[2] = 1.0
+        payload = mp.build_image_sequence([batch], "a", 24, temp_dir=self.temp_dir)
+        self.assertEqual(payload["kind"], "image")
+        self.assertEqual(payload["format"], "png_sequence")
+        self.assertEqual(payload["frame_count"], 3)
+        self.assertEqual(payload["total"], 3)
+        self.assertEqual(payload["duration"], round(3 / 24, 6))
+        self.assertFalse(payload["truncated"])
+        self.assertEqual(len(payload["images"]), 3)
+        run_id = payload["run_id"]
         self.assertEqual(
-            mp.build_side_media(empty_batch, "a", 24, temp_dir=self.temp_dir),
+            [ref["filename"] for ref in payload["images"]],
+            [f"adaptive_compare_{run_id}_a_{n:04d}.png" for n in (1, 2, 3)],
+        )
+        self.assertEqual([ref["index"] for ref in payload["images"]], [0, 1, 2])
+        self.assertEqual(self._names(), [ref["filename"] for ref in payload["images"]])
+        self.assertFalse(any(name.endswith(".mp4") for name in self._names()))
+        for ref, expected in zip(payload["images"], batch):
+            mode, size, array = _read_png(os.path.join(self.temp_dir, ref["filename"]))
+            self.assertEqual(mode, "RGB")
+            self.assertEqual(size, (5, 4))
+            self.assertTrue(np.array_equal(array, _expected_uint8(expected)))
+
+    def test_uint8_input_uses_existing_float_conversion_rule(self):
+        # 2.8.0 沿用现有 frame_to_uint8() 规则：先按 float 解释、×255 后 clip 到
+        # [0, 1] 再转 uint8（不按输入 dtype 做直通分支），结果与 _expected_uint8 一致。
+        uint8_batch = np.zeros((2, 2, 2, 3), dtype=np.uint8)
+        uint8_batch[0] = [0, 1, 255]
+        uint8_batch[1] = [0, 0, 0]
+        payload = mp.build_image_sequence([uint8_batch], "a", 24, temp_dir=self.temp_dir)
+        _, _, first = _read_png(os.path.join(self.temp_dir, payload["images"][0]["filename"]))
+        _, _, second = _read_png(os.path.join(self.temp_dir, payload["images"][1]["filename"]))
+        self.assertEqual(first[0, 0].tolist(), [0, 255, 255])
+        self.assertEqual(first[1, 1].tolist(), [0, 255, 255])
+        self.assertEqual(second[0, 0].tolist(), [0, 0, 0])
+        self.assertTrue(np.array_equal(first, _expected_uint8(uint8_batch[0])))
+
+    def test_original_resolution_not_downscaled(self):
+        # 长边超过旧上限 2048 的帧不再缩小：逐帧按自身原始尺寸写出。
+        wide = np.full((1, 1440, 2560, 3), 0.4, dtype=np.float32)
+        tall = np.full((1, 2600, 1440, 3), 0.6, dtype=np.float32)
+        payload = mp.build_image_sequence([wide, tall], "a", 24, temp_dir=self.temp_dir)
+        self.assertEqual(payload["kind"], "image")
+        self.assertTrue(payload["mixed_sizes"])
+        self.assertEqual((payload["width"], payload["height"]), (2560, 1440))
+        dims = [(ref["width"], ref["height"]) for ref in payload["images"]]
+        self.assertEqual(dims, [(2560, 1440), (1440, 2600)])
+        for ref, expected_size in zip(payload["images"], dims):
+            mode, size, _ = _read_png(os.path.join(self.temp_dir, ref["filename"]))
+            self.assertEqual(mode, "RGB")
+            self.assertEqual(size, expected_size)
+
+    def test_spec_named_large_sizes_roundtrip(self):
+        # 规格 §10.1 P0 点名的 3584×4681 与 4096×4096：写出后读回尺寸不变、无 2048 上限。
+        cases = (
+            ("a", (1, 4681, 3584, 3), "RGB"),
+            ("b", (1, 4096, 4096, 4), "RGBA"),
+        )
+        for side, shape, mode in cases:
+            with self.subTest(shape=shape):
+                frame = np.full(shape, 0.4, dtype=np.float32)
+                payload = mp.build_image_sequence([frame], side, 24, temp_dir=self.temp_dir)
+                self.assertEqual(payload["kind"], "image")
+                ref = payload["images"][0]
+                expected_size = (shape[2], shape[1])
+                self.assertEqual((ref["width"], ref["height"]), expected_size)
+                self.assertEqual((payload["width"], payload["height"]), expected_size)
+                saved_mode, size, array = _read_png(
+                    os.path.join(self.temp_dir, ref["filename"])
+                )
+                self.assertEqual(saved_mode, mode)
+                self.assertEqual(size, expected_size)
+                # RGBA 保留原像素与 Alpha（不做黑底合成）。
+                self.assertEqual(int(array[0, 0, 0]), 102)
+                if mode == "RGBA":
+                    self.assertEqual(int(array[0, 0, 3]), 102)
+                del frame, array
+
+    def test_channel_modes_and_pixels_preserved(self):
+        cases = (
+            ("a", 1, "L"),
+            ("b", 2, "LA"),
+            ("a", 3, "RGB"),
+            ("b", 4, "RGBA"),
+        )
+        for side, channels, mode in cases:
+            with self.subTest(channels=channels):
+                if channels == 1:
+                    frame = np.zeros((1, 2, 3, 1), dtype=np.float32)
+                    frame[0, 0, 0, 0] = 0.5
+                    frame[0, 1, 2, 0] = 1.0
+                elif channels == 2:
+                    frame = np.zeros((1, 2, 3, 2), dtype=np.float32)
+                    frame[0, 0, 0] = [0.5, 0.0]
+                    frame[0, 1, 1] = [1.0, 0.5]
+                elif channels == 3:
+                    frame = np.zeros((1, 2, 3, 3), dtype=np.float32)
+                    frame[0, 0, 0] = [0.1, 0.2, 0.3]
+                else:
+                    # 全透明像素仍保留 RGB（不做黑底合成）；半透明保留 Alpha。
+                    frame = np.zeros((1, 2, 3, 4), dtype=np.float32)
+                    frame[0, 0, 0] = [0.2, 0.4, 0.6, 0.0]
+                    frame[0, 1, 1] = [1.0, 0.0, 0.5, 0.5]
+                payload = mp.build_image_sequence([frame], side, 24, temp_dir=self.temp_dir)
+                self.assertEqual(payload["kind"], "image")
+                saved_mode, size, array = _read_png(
+                    os.path.join(self.temp_dir, payload["images"][0]["filename"])
+                )
+                self.assertEqual(saved_mode, mode)
+                self.assertEqual(size, (3, 2))
+                expected = _expected_uint8(frame[0])
+                self.assertEqual(array.shape, expected.shape)
+                self.assertTrue(np.array_equal(array, expected))
+                if channels == 4:
+                    self.assertEqual(array[0, 0].tolist(), [51, 102, 153, 0])
+                    self.assertEqual(array[1, 1].tolist(), [255, 0, 127, 127])
+                if channels == 3:
+                    self.assertEqual(array[0, 0].tolist(), [25, 51, 76])
+                if channels == 2:
+                    self.assertEqual(array[0, 0].tolist(), [127, 0])
+                    self.assertEqual(array[1, 1].tolist(), [255, 127])
+
+    def test_unsupported_channel_count_returns_side_error_and_no_files(self):
+        for bad_channels in (0, 5, 6):
+            with self.subTest(channels=bad_channels):
+                frame = np.zeros((2, 4, 4, bad_channels), dtype=np.float32)
+                payload = mp.build_image_sequence(
+                    [frame], "a", 24, run_id="0123456789ab", temp_dir=self.temp_dir
+                )
+                self.assertEqual(payload["kind"], "error")
+                self.assertEqual(payload["code"], "preview_frame_invalid")
+                self.assertIn("预览帧无效：", payload["message"])
+                self.assertIn("通道数", payload["message"])
+                self.assertEqual(payload["start"], 0)
+                self.assertEqual(payload["total"], 0)
+                self.assertEqual(payload["frame_count"], 0)
+                self.assertIs(payload["truncated"], True)
+                self.assertEqual(payload["run_id"], "0123456789ab")
+                for key in ("images", "filename", "format"):
+                    self.assertNotIn(key, payload)
+                self.assertEqual(self._names(), [])
+
+    def test_rank_and_non_numeric_frame_errors(self):
+        rank2 = mp.build_image_sequence(
+            [np.zeros((4, 5), dtype=np.float32)], "a", 24, temp_dir=self.temp_dir
+        )
+        self.assertEqual(rank2["kind"], "error")
+        self.assertEqual(rank2["code"], "preview_frame_invalid")
+        self.assertIn("预览帧无效：", rank2["message"])
+        strings = mp.build_image_sequence(
+            [np.full((2, 4, 4, 3), "abc")], "b", 24, temp_dir=self.temp_dir
+        )
+        self.assertEqual(strings["code"], "preview_frame_invalid")
+        self.assertEqual(self._names(), [])
+
+    def test_mixed_sizes_saved_independently_without_canvas(self):
+        large = np.full((1, 1024, 2048, 3), 0.5, dtype=np.float32)
+        small = np.full((1, 1024, 1024, 3), 0.25, dtype=np.float32)
+        payload = mp.build_image_sequence([large, small], "a", 24, temp_dir=self.temp_dir)
+        self.assertTrue(payload["mixed_sizes"])
+        self.assertEqual((payload["width"], payload["height"]), (2048, 1024))
+        self.assertEqual(
+            [(ref["width"], ref["height"]) for ref in payload["images"]],
+            [(2048, 1024), (1024, 1024)],
+        )
+        _, size_first, first = _read_png(
+            os.path.join(self.temp_dir, payload["images"][0]["filename"])
+        )
+        _, size_second, second = _read_png(
+            os.path.join(self.temp_dir, payload["images"][1]["filename"])
+        )
+        self.assertEqual(size_first, (2048, 1024))
+        self.assertEqual(size_second, (1024, 1024))
+        self.assertEqual(int(first[0, 0, 0]), 127)
+        self.assertEqual(int(second[0, 0, 0]), 63)
+
+    def test_window_start_clamp_and_limits(self):
+        levels = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
+        batch = np.zeros((6, 4, 6, 3), dtype=np.float32)
+        for index, level in enumerate(levels):
+            batch[index] = level
+        # 起点偏移：start 只应用一次，首帧内容对应全局第 3 帧。
+        offset = mp.build_image_sequence(
+            [batch], "a", 24, start=2, temp_dir=self.temp_dir
+        )
+        self.assertEqual((offset["start"], offset["frame_count"], offset["total"]), (2, 4, 6))
+        self.assertTrue(offset["truncated"])
+        self.assertEqual(offset["duration"], round(4 / 24, 6))
+        self.assertEqual(
+            [ref["filename"][-8:] for ref in offset["images"]],
+            ["0001.png", "0002.png", "0003.png", "0004.png"],
+        )
+        _, _, first = _read_png(os.path.join(self.temp_dir, offset["images"][0]["filename"]))
+        self.assertEqual(int(first[0, 0, 0]), 102)  # 0.4 * 255 = 102
+
+        # 起点越界夹到最后一帧（1 帧）。
+        clamped = mp.build_image_sequence(
+            [batch], "a", 24, start=99, temp_dir=self.temp_dir
+        )
+        self.assertEqual((clamped["start"], clamped["frame_count"], clamped["total"]), (5, 1, 6))
+        self.assertTrue(clamped["truncated"])
+
+        # 末尾剩余不足：从倒数第 2 帧起只有 2 帧。
+        tail = mp.build_image_sequence(
+            [batch], "a", 24, start=4, temp_dir=self.temp_dir
+        )
+        self.assertEqual((tail["start"], tail["frame_count"], tail["total"]), (4, 2, 6))
+
+        # 帧数上限（MAX_PREVIEW_FRAMES）。
+        with unittest.mock.patch.object(mp, "MAX_PREVIEW_FRAMES", 4):
+            capped = mp.build_image_sequence(
+                [np.zeros((10, 2, 2, 3), dtype=np.float32)], "a", 24, temp_dir=self.temp_dir
+            )
+            self.assertEqual((capped["frame_count"], capped["total"]), (4, 10))
+            self.assertTrue(capped["truncated"])
+            self.assertEqual(capped["duration"], round(4 / 24, 6))
+
+        # 时长上限 floor(30 * fps)：fps=5 → 150 帧。
+        many = np.zeros((200, 2, 2, 3), dtype=np.float32)
+        timed = mp.build_image_sequence([many], "b", 5, temp_dir=self.temp_dir)
+        self.assertEqual((timed["frame_count"], timed["total"]), (150, 200))
+        self.assertTrue(timed["truncated"])
+        self.assertEqual(timed["fps"], 5)
+        self.assertEqual(timed["duration"], round(150 / 5, 6))
+
+        # 300 帧上限（不因 PNG 成本降上限）。
+        huge = np.zeros((305, 2, 2, 3), dtype=np.float32)
+        maxed = mp.build_image_sequence([huge], "a", 24, temp_dir=self.temp_dir)
+        self.assertEqual((maxed["frame_count"], maxed["total"]), (300, 305))
+        self.assertTrue(maxed["truncated"])
+        self.assertEqual(len(maxed["images"]), 300)
+        # offset 4 + clamp 1 + tail 2 + cap 4 + timed 150 + max 300
+        self.assertEqual(len(self._names()), 4 + 1 + 2 + 4 + 150 + 300)
+
+    def test_empty_and_invalid_start(self):
+        self.assertEqual(
+            mp.build_image_sequence([], "a", 24, temp_dir=self.temp_dir), {"kind": "empty"}
+        )
+        self.assertEqual(
+            mp.build_image_sequence(
+                [np.zeros((0, 4, 4, 3), dtype=np.float32)], "a", 24, temp_dir=self.temp_dir
+            ),
             {"kind": "empty"},
         )
+        for bad in (-1, 1.5, True, "x"):
+            with self.assertRaisesRegex(ValueError, "start"):
+                mp.build_image_sequence(
+                    [np.zeros((1, 4, 4, 3), dtype=np.float32)],
+                    "a",
+                    24,
+                    start=bad,
+                    temp_dir=self.temp_dir,
+                )
 
-    def test_single_frame_uses_png(self):
-        frames = [np.full((1, 6, 8, 3), 0.5, dtype=np.float32)]
-        side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "image")
-        self.assertEqual(side["total"], 1)
-        self.assertEqual((side["width"], side["height"]), (8, 6))
-        self.assertNotIn("fallback", side)
-        self.assertEqual(len(side["images"]), 1)
-        ref = side["images"][0]
-        self.assertEqual((ref["width"], ref["height"], ref["index"]), (8, 6, 0))
-        path = os.path.join(self.temp_dir, side["filename"])
-        self.assertTrue(os.path.isfile(path))
-        with Image.open(path) as saved:
-            self.assertEqual(saved.format, "PNG")
-            self.assertEqual(saved.size, (8, 6))
-            self.assertEqual(saved.getpixel((0, 0))[0], 127)
+    def test_no_encoder_dependency(self):
+        batch = np.zeros((3, 2, 2, 3), dtype=np.float32)
+        with unittest.mock.patch.object(
+            mp, "probe_encoder", side_effect=AssertionError("IMAGE 序列不应探测编码器")
+        ), unittest.mock.patch.object(
+            mp, "encode_rgb24_sequence", side_effect=AssertionError("IMAGE 序列不应启动编码器")
+        ):
+            payload = mp.build_image_sequence([batch], "a", 24, temp_dir=self.temp_dir)
+        self.assertEqual(payload["kind"], "image")
+        self.assertEqual(payload["frame_count"], 3)
+        self.assertIsNone(payload["fallback"])
+        self.assertEqual(len(self._names()), 3)
 
-    def test_single_frame_rgba_png_keeps_alpha(self):
-        frame = np.zeros((1, 2, 2, 4), dtype=np.float32)
-        frame[0, 0, 0] = [1.0, 1.0, 1.0, 0.0]  # 全透明白
-        frame[0, 1, 1] = [1.0, 0.0, 0.0, 1.0]  # 不透红
-        side = mp.build_side_media([frame], "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "image")
-        with Image.open(os.path.join(self.temp_dir, side["filename"])) as saved:
-            self.assertEqual(saved.mode, "RGBA")
-            self.assertEqual(saved.getpixel((0, 0)), (255, 255, 255, 0))
-            self.assertEqual(saved.getpixel((1, 1)), (255, 0, 0, 255))
-
-    def test_single_frame_gray_alpha_png_keeps_alpha(self):
-        frame = np.zeros((1, 2, 2, 2), dtype=np.float32)
-        frame[0, 0, 0] = [1.0, 0.0]
-        frame[0, 1, 1] = [1.0, 1.0]
-        side = mp.build_side_media([frame], "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "image")
-        with Image.open(os.path.join(self.temp_dir, side["filename"])) as saved:
-            self.assertEqual(saved.mode, "LA")
-            self.assertEqual(saved.getpixel((0, 0)), (255, 0))
-            self.assertEqual(saved.getpixel((1, 1)), (255, 255))
-
-    def test_rgba_multi_frame_composites_alpha_over_black(self):
-        batch = np.zeros((3, 8, 8, 4), dtype=np.float32)
-        batch[0] = [1.0, 1.0, 1.0, 0.0]  # 全透明白 -> 黑
-        batch[1] = [1.0, 0.0, 0.0, 0.5]  # 半透红 -> 暗红
-        batch[2] = [0.0, 1.0, 0.0, 1.0]  # 不透绿 -> 不变
-        side = mp.build_side_media([batch], "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "video")
-        _, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
-        self.assertEqual(len(decoded), 3)
-        _assert_pixel_close(self, decoded[0][4, 4], [0, 0, 0], tolerance=8)
-        _assert_pixel_close(self, decoded[1][4, 4], [127, 0, 0], tolerance=12)
-        _assert_pixel_close(self, decoded[2][4, 4], [0, 255, 0], tolerance=12)
-
-    def test_gray_alpha_multi_frame_composites_alpha_over_black(self):
-        batch = np.zeros((2, 8, 8, 2), dtype=np.float32)
-        batch[0] = [1.0, 0.0]
-        batch[1] = [1.0, 0.5]
-        side = mp.build_side_media([batch], "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "video")
-        _, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
-        self.assertEqual(len(decoded), 2)
-        _assert_pixel_close(self, decoded[0][4, 4], [0, 0, 0], tolerance=8)
-        _assert_pixel_close(self, decoded[1][4, 4], [127, 127, 127], tolerance=12)
-
-    def test_fallback_png_keeps_alpha(self):
-        batch = np.zeros((2, 4, 6, 4), dtype=np.float32)
-        batch[0, 0, 0] = [1.0, 1.0, 1.0, 0.0]
-        batch[1] = [0.0, 1.0, 0.0, 1.0]
-        with unittest.mock.patch.object(mp, "probe_encoder", return_value=(False, "missing")):
-            side = mp.build_side_media([batch], "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "image")
-        self.assertEqual(side["fallback"]["code"], "encoder_missing")
-        with Image.open(os.path.join(self.temp_dir, side["filename"])) as saved:
-            self.assertEqual(saved.mode, "RGBA")
-            self.assertEqual(saved.getpixel((0, 0))[3], 0)
-
-    def test_multi_frame_holds_rgb_unchanged(self):
-        batch = np.zeros((2, 8, 8, 3), dtype=np.float32)
-        batch[..., 0] = 0.2
-        batch[..., 1] = 0.6
-        batch[..., 2] = 1.0
-        side = mp.build_side_media([batch], "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "video")
-        _, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
-        _assert_pixel_close(self, decoded[0][4, 4], [51, 153, 255], tolerance=12)
-
-    def test_multi_frame_encodes_mp4(self):
-        frames = self._frames(3, value=0.5)
-        side = mp.build_side_media(frames, "b", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "video")
-        self.assertEqual(side["filename"].rsplit(".", 1)[-1], "mp4")
-        self.assertEqual((side["width"], side["height"]), (12, 8))
-        self.assertEqual(side["fps"], 24)
-        self.assertEqual(side["frame_count"], 3)
-        self.assertEqual(side["total"], 3)
-        self.assertAlmostEqual(side["duration"], 3 / 24, places=6)
-        self.assertFalse(side["truncated"])
-        self.assertFalse(side["mixed_sizes"])
-        self.assertNotIn("fallback", side)
-
-        path = os.path.join(self.temp_dir, side["filename"])
-        self.assertTrue(os.path.isfile(path))
-        with open(path, "rb") as handle:
-            data = handle.read()
-        self.assertLess(data.find(b"moov"), data.find(b"mdat"))
-        info, decoded = _decode(path)
-        self.assertEqual(len(decoded), 3)
-        self.assertEqual(info["frames"], 3)
-        self.assertEqual(info["pix_fmt"], "yuv420p")
-        self.assertEqual((info["width"], info["height"]), (12, 8))
-        _assert_pixel_close(self, decoded[0][4, 6], [127, 127, 127])
-
-    def test_truncated_by_frame_limit(self):
-        with unittest.mock.patch.object(mp, "MAX_PREVIEW_FRAMES", 5):
-            side = mp.build_side_media(self._frames(7), "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "video")
-        self.assertEqual(side["frame_count"], 5)
-        self.assertEqual(side["total"], 7)
-        self.assertTrue(side["truncated"])
-        self.assertAlmostEqual(side["duration"], 5 / 24, places=6)
-
-    def test_truncated_by_duration_limit(self):
-        with unittest.mock.patch.object(mp, "MAX_PREVIEW_SECONDS", 1):
-            side = mp.build_side_media(self._frames(8), "a", 5, temp_dir=self.temp_dir)
-        self.assertEqual(side["frame_count"], 5)
-        self.assertEqual(side["total"], 8)
-        self.assertTrue(side["truncated"])
-
-    def test_preview_start_offsets_encoded_range(self):
-        # 每帧亮度递增，便于确认编码的是 [start, start + limit) 窗口。
-        levels = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
-        frames = [np.full((1, 8, 12, 3), level, dtype=np.float32) for level in levels]
-        default_side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(default_side["start"], 0)
-        self.assertFalse(default_side["truncated"])
-
-        side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir, start=2)
-        self.assertEqual(side["kind"], "video")
-        self.assertEqual(side["start"], 2)
-        self.assertEqual(side["frame_count"], 4)
-        self.assertEqual(side["total"], 6)
-        self.assertTrue(side["truncated"])
-        self.assertAlmostEqual(side["duration"], 4 / 24, places=6)
-        _, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
-        self.assertEqual(len(decoded), 4)
-        for decoded_frame, expected in zip(decoded, levels[2:]):
-            expected_value = int(round(expected * 255))
-            _assert_pixel_close(self, decoded_frame[4, 6], [expected_value] * 3, tolerance=10)
-
-    def test_preview_start_truncation_and_clamp(self):
-        levels = [0.0, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9, 1.0]
-        frames = [np.full((1, 8, 12, 3), level, dtype=np.float32) for level in levels]
-        with unittest.mock.patch.object(mp, "MAX_PREVIEW_FRAMES", 3):
-            side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir, start=4)
-        self.assertEqual(side["kind"], "video")
-        self.assertEqual((side["start"], side["frame_count"], side["total"]), (4, 3, 8))
-        self.assertTrue(side["truncated"])
-        _, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
-        self.assertEqual(len(decoded), 3)
-        for decoded_frame, expected in zip(decoded, levels[4:7]):
-            expected_value = int(round(expected * 255))
-            _assert_pixel_close(self, decoded_frame[4, 6], [expected_value] * 3, tolerance=10)
-
-        # 起点超出总帧数：夹到最后一帧，按单帧 PNG 输出并保留 total / start。
-        clamped = mp.build_side_media(frames, "b", 24, temp_dir=self.temp_dir, start=99)
-        self.assertEqual(clamped["kind"], "image")
-        self.assertEqual((clamped["start"], clamped["total"]), (7, 8))
-        self.assertNotIn("fallback", clamped)
-        with Image.open(os.path.join(self.temp_dir, clamped["filename"])) as saved:
-            self.assertGreaterEqual(saved.getpixel((0, 0))[0], 245)
-
-        # 单帧输入即使指定起点也固定为第 1 帧。
-        single = mp.build_side_media(frames[:1], "a", 24, temp_dir=self.temp_dir, start=5)
-        self.assertEqual((single["kind"], single["start"], single["total"]), ("image", 0, 1))
-        # 起点落在倒数第 1 帧：窗口仅 1 帧，按 PNG 输出。
-        last_only = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir, start=7)
-        self.assertEqual((last_only["kind"], last_only["start"], last_only["total"]), ("image", 7, 8))
-
-    def test_mixed_sizes_use_max_canvas_with_black_centered_padding(self):
-        first = np.full((1, 4, 8, 3), 0.5, dtype=np.float32)   # 8x4
-        second = np.zeros((1, 8, 4, 3), dtype=np.float32)      # 4x8 红
-        second[..., 0] = 1.0
-        side = mp.build_side_media([first, second], "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "video")
-        self.assertEqual((side["width"], side["height"]), (8, 8))
-        self.assertTrue(side["mixed_sizes"])
-        _, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
-        self.assertEqual(len(decoded), 2)
-
-        frame0 = decoded[0]  # 8x4 居中 -> 上下各 2px 黑边
-        _assert_pixel_close(self, frame0[0, 0], [0, 0, 0], tolerance=4)
-        _assert_pixel_close(self, frame0[2, 0], [127, 127, 127])
-        _assert_pixel_close(self, frame0[7, 0], [0, 0, 0], tolerance=4)
-
-        frame1 = decoded[1]  # 4x8 居中 -> 左右各 2px 黑边
-        _assert_pixel_close(self, frame1[0, 0], [0, 0, 0], tolerance=4)
-        _assert_pixel_close(self, frame1[0, 2], [255, 0, 0])
-        _assert_pixel_close(self, frame1[0, 7], [0, 0, 0], tolerance=4)
-
-    def test_odd_canvas_padded_to_even_for_encoder(self):
-        frames = self._frames(2, height=9, width=15, value=1.0)  # 蓝
-        side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual((side["width"], side["height"]), (15, 9))
-        info, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
-        self.assertEqual((info["width"], info["height"]), (16, 10))
-        self.assertEqual(len(decoded), 2)
-
-    def test_odd_canvas_visible_pixels_unchanged_and_padding_is_one_pixel(self):
-        # 15x9：左 7 列红、右 8 列蓝，验证补边不改变可见区域内容与位置。
-        batch = np.zeros((2, 9, 15, 3), dtype=np.float32)
-        batch[:, :, :7, 0] = 1.0
-        batch[:, :, 7:, 2] = 1.0
-        side = mp.build_side_media([batch], "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "video")
-        self.assertEqual((side["width"], side["height"]), (15, 9))
-        info, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
-        # 流尺寸只比可见尺寸多 1px（奇数补偶），每轴最多补 1px。
-        self.assertEqual(info["width"] - side["width"], 1)
-        self.assertEqual(info["height"] - side["height"], 1)
-        frame = decoded[0]
-        _assert_pixel_close(self, frame[4, 2], [255, 0, 0], tolerance=12)
-        _assert_pixel_close(self, frame[4, 12], [0, 0, 255], tolerance=12)
-        # 补齐行 / 列是边缘像素复制，不是黑边。
-        _assert_pixel_close(self, frame[4, 15], frame[4, 14], tolerance=12)
-        _assert_pixel_close(self, frame[9, 2], frame[8, 2], tolerance=12)
-        _assert_pixel_close(self, frame[9, 12], frame[8, 12], tolerance=12)
-
-    def test_odd_canvas_aspect_error_is_bounded_at_typical_sizes(self):
-        # 常规尺寸（约 400px 以上）下补 1px 带来的宽高比相对误差 < 0.2%，不可察觉。
-        for width, height in ((1023, 1025), (925, 1209), (401, 1001)):
-            self.assertEqual(mp.fit_preview_size(width, height), (width, height, False))
-            enc_w = width + (width & 1)
-            enc_h = height + (height & 1)
-            visible_ratio = width / height
-            encoded_ratio = enc_w / enc_h
-            self.assertLess(abs(encoded_ratio - visible_ratio) / visible_ratio, 0.002)
-
-    def test_downscaled_subject_keeps_center_and_bar_symmetry(self):
-        batch = np.zeros((2, 16, 32, 3), dtype=np.float32)
-        batch[:, 4:12, 12:20, :] = 1.0  # 8x8 白色主体居中
-        with unittest.mock.patch.object(mp, "MAX_PREVIEW_EDGE", 16):
-            side = mp.build_side_media([batch], "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual((side["width"], side["height"]), (16, 8))
-        self.assertTrue(side["downscaled"])
-        _, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
-        frame = decoded[0]
-        bright = frame.mean(axis=-1) > 150
-        ys, xs = bright.nonzero()
-        self.assertGreater(len(xs), 0)
-        center_x = (int(xs.min()) + int(xs.max())) / 2.0
-        center_y = (int(ys.min()) + int(ys.max())) / 2.0
-        self.assertLessEqual(abs(center_x - 7.5), 1.0)
-        self.assertLessEqual(abs(center_y - 3.5), 1.0)
-        left = int(xs.min())
-        right = (16 - 1) - int(xs.max())
-        top = int(ys.min())
-        bottom = (8 - 1) - int(ys.max())
-        self.assertLessEqual(abs(left - right), 1)
-        self.assertLessEqual(abs(top - bottom), 1)
-
-    def test_oversized_preview_geometry_matches_fit_preview_size(self):
-        frames = self._frames(3, height=24, width=40, value=0.5)
-        with unittest.mock.patch.object(mp, "MAX_PREVIEW_EDGE", 16):
-            side_a = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir)
-            side_b = mp.build_side_media(frames, "b", 24, temp_dir=self.temp_dir)
-            expected = mp.fit_preview_size(40, 24, 16)
-        self.assertEqual((side_a["width"], side_a["height"], side_a["downscaled"]), expected)
-        # A / B 相同源画布得到完全相同的预览几何。
-        for key in ("width", "height", "source_width", "source_height", "downscaled"):
-            self.assertEqual(side_a[key], side_b[key])
-        self.assertEqual((side_a["source_width"], side_a["source_height"]), (40, 24))
-        info, decoded = _decode(os.path.join(self.temp_dir, side_a["filename"]))
-        self.assertEqual((info["width"], info["height"]), expected[:2])
-        _assert_pixel_close(self, decoded[0][4, 8], [127, 127, 127])
-
-    def test_encoder_missing_falls_back_to_first_frame_png(self):
-        frames = [np.full((1, 4, 6, 3), 0.5, dtype=np.float32),
-                  np.full((1, 4, 6, 3), 1.0, dtype=np.float32)]
-        with unittest.mock.patch.object(mp, "probe_encoder", return_value=(False, "missing")):
-            side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "image")
-        self.assertEqual(side["total"], 2)
-        self.assertEqual(side["fallback"]["code"], "encoder_missing")
-        self.assertEqual(len(side["images"]), 1)
-        self.assertTrue(side["filename"].endswith(".png"))
-        self.assertTrue(os.path.isfile(os.path.join(self.temp_dir, side["filename"])))
-        mp4_files = [name for name in os.listdir(self.temp_dir) if name.endswith(".mp4")]
-        self.assertEqual(mp4_files, [])
-        with Image.open(os.path.join(self.temp_dir, side["filename"])) as saved:
-            self.assertEqual(saved.getpixel((0, 0))[0], 127)
-
-    def test_encode_failure_falls_back_and_removes_partial_output(self):
-        frames = [np.full((1, 4, 6, 3), 0.5, dtype=np.float32),
-                  np.full((1, 4, 6, 3), 1.0, dtype=np.float32)]
-        with unittest.mock.patch.object(mp, "probe_encoder", return_value=(True, None)), \
-                unittest.mock.patch.object(mp, "encode_sequence", side_effect=mp.EncodeError("boom")):
-            side = mp.build_side_media(frames, "b", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "image")
-        self.assertEqual(side["total"], 2)
-        self.assertEqual(side["fallback"]["code"], "encode_failed")
-        self.assertTrue(side["filename"].endswith(".png"))
-        leftover = [name for name in os.listdir(self.temp_dir) if name.endswith(".mp4")]
-        self.assertEqual(leftover, [])
-
-    def test_fallback_with_preview_start_uses_window_first_frame(self):
-        frames = [np.full((1, 4, 6, 3), 0.0, dtype=np.float32),
-                  np.full((1, 4, 6, 3), 0.5, dtype=np.float32),
-                  np.full((1, 4, 6, 3), 1.0, dtype=np.float32),
-                  np.full((1, 4, 6, 3), 1.0, dtype=np.float32)]
-        with unittest.mock.patch.object(mp, "probe_encoder", return_value=(False, "missing")):
-            side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir, start=2)
-        self.assertEqual(side["kind"], "image")
-        self.assertEqual((side["start"], side["total"]), (2, 4))
-        self.assertEqual(side["fallback"]["code"], "encoder_missing")
-        with Image.open(os.path.join(self.temp_dir, side["filename"])) as saved:
-            self.assertGreaterEqual(saved.getpixel((0, 0))[0], 250)
-
-    def test_single_frame_does_not_require_encoder(self):
-        frames = [np.full((1, 4, 6, 3), 0.5, dtype=np.float32)]
-        with unittest.mock.patch.object(mp, "probe_encoder", return_value=(False, "missing")):
-            side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "image")
-        self.assertNotIn("fallback", side)
-
-    def test_non_oversized_video_is_not_downscaled(self):
-        side = mp.build_side_media(self._frames(2, height=8, width=12), "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "video")
-        self.assertEqual((side["width"], side["height"]), (12, 8))
-        self.assertEqual((side["source_width"], side["source_height"]), (12, 8))
-        self.assertFalse(side["downscaled"])
-
-    def test_oversized_canvas_downscales_video_preview_only(self):
-        frames = self._frames(3, height=16, width=32, value=0.5)
-        with unittest.mock.patch.object(mp, "MAX_PREVIEW_EDGE", 16):
-            side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "video")
-        self.assertEqual((side["width"], side["height"]), (16, 8))
-        self.assertEqual((side["source_width"], side["source_height"]), (32, 16))
-        self.assertTrue(side["downscaled"])
-        info, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
-        self.assertEqual((info["width"], info["height"]), (16, 8))
-        self.assertEqual(len(decoded), 3)
-        _assert_pixel_close(self, decoded[0][4, 8], [127, 127, 127])
-
-    def test_oversized_portrait_downscale_preserves_aspect(self):
-        frames = self._frames(2, height=32, width=16, value=1.0)
-        with unittest.mock.patch.object(mp, "MAX_PREVIEW_EDGE", 16):
-            side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual((side["width"], side["height"]), (8, 16))
-        self.assertTrue(side["downscaled"])
-        info, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
-        self.assertEqual((info["width"], info["height"]), (8, 16))
-        self.assertEqual(len(decoded), 2)
-
-    def test_oversized_mixed_sizes_keep_black_padding_after_downscale(self):
-        first = np.full((1, 8, 16, 3), 0.5, dtype=np.float32)   # 16x8 -> 红? 灰
-        second = np.zeros((1, 16, 8, 3), dtype=np.float32)
-        second[..., 0] = 1.0                                     # 8x16 红
-        with unittest.mock.patch.object(mp, "MAX_PREVIEW_EDGE", 8):
-            side = mp.build_side_media([first, second], "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "video")
-        self.assertEqual((side["width"], side["height"]), (8, 8))
-        self.assertEqual((side["source_width"], side["source_height"]), (16, 16))
-        self.assertTrue(side["downscaled"])
-        self.assertTrue(side["mixed_sizes"])
-        _, decoded = _decode(os.path.join(self.temp_dir, side["filename"]))
-        frame0 = decoded[0]  # 16x8 居中 -> 缩到 8x8 后上下各约 2px 黑边
-        _assert_pixel_close(self, frame0[0, 4], [0, 0, 0], tolerance=6)
-        _assert_pixel_close(self, frame0[4, 4], [127, 127, 127], tolerance=10)
-        _assert_pixel_close(self, frame0[7, 4], [0, 0, 0], tolerance=6)
-        frame1 = decoded[1]  # 8x16 居中 -> 左右各约 2px 黑边
-        _assert_pixel_close(self, frame1[4, 0], [0, 0, 0], tolerance=6)
-        _assert_pixel_close(self, frame1[4, 4], [255, 0, 0], tolerance=10)
-        _assert_pixel_close(self, frame1[4, 7], [0, 0, 0], tolerance=6)
-
-    def test_single_frame_png_is_not_downscaled(self):
-        frames = [np.full((1, 16, 32, 3), 0.5, dtype=np.float32)]
-        with unittest.mock.patch.object(mp, "MAX_PREVIEW_EDGE", 16):
-            side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "image")
-        self.assertEqual((side["width"], side["height"]), (32, 16))
-        with Image.open(os.path.join(self.temp_dir, side["filename"])) as saved:
-            self.assertEqual(saved.size, (32, 16))
-
-    def test_fallback_png_is_not_downscaled(self):
-        frames = [np.full((1, 16, 32, 3), 0.5, dtype=np.float32),
-                  np.full((1, 16, 32, 3), 1.0, dtype=np.float32)]
-        with unittest.mock.patch.object(mp, "MAX_PREVIEW_EDGE", 16), \
-                unittest.mock.patch.object(mp, "probe_encoder", return_value=(False, "missing")):
-            side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir)
-        self.assertEqual(side["kind"], "image")
-        self.assertEqual(side["fallback"]["code"], "encoder_missing")
-        self.assertEqual((side["width"], side["height"]), (32, 16))
-        with Image.open(os.path.join(self.temp_dir, side["filename"])) as saved:
-            self.assertEqual(saved.size, (32, 16))
-
-    def test_output_and_error_kinds_are_explicit(self):
-        frames = [np.full((1, 4, 6, 3), 0.5, dtype=np.float32)]
-        side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir)
-        self.assertIn(side["kind"], {"image"})
-        # 连续两次执行生成不同 token 的临时文件（不复用上一次结果）
-        second = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir)
-        self.assertNotEqual(side["filename"], second["filename"])
-
-    def test_build_side_media_reports_encoding_progress(self):
-        ok, reason = mp.probe_encoder()
-        if not ok:
-            self.skipTest(f"PyAV / libx264 不可用：{reason}")
-        frames = [np.full((1, 4, 4, 3), level, dtype=np.float32) for level in (0.0, 0.5, 1.0)]
+    def test_progress_reports_each_frame_and_ignores_callback_errors(self):
+        batch = np.zeros((3, 2, 2, 3), dtype=np.float32)
         calls = []
-        side = mp.build_side_media(
-            frames, "a", 24, temp_dir=self.temp_dir,
+        payload = mp.build_image_sequence(
+            [batch], "a", 24, temp_dir=self.temp_dir,
             progress=lambda done, total: calls.append((done, total)),
         )
-        self.assertEqual(side["kind"], "video")
-        self.assertEqual(calls[-1], (3, 3))
-        self.assertEqual([done for done, _ in calls], [1, 2, 3])
-        self.assertTrue(all(total == 3 for _, total in calls))
-
-        # 进度回调抛错不影响编码结果。
-        broken_calls = []
+        self.assertEqual(payload["frame_count"], 3)
+        self.assertEqual(calls, [(1, 3), (2, 3), (3, 3)])
 
         def broken(done, total):
-            broken_calls.append(done)
-            raise RuntimeError("progress failed")
+            raise RuntimeError("progress boom")
 
-        side = mp.build_side_media(frames, "a", 24, temp_dir=self.temp_dir, progress=broken)
-        self.assertEqual(side["kind"], "video")
-        self.assertEqual(side["frame_count"], 3)
-        self.assertEqual(broken_calls, [1, 2, 3])
+        payload2 = mp.build_image_sequence(
+            [batch], "a", 24, temp_dir=self.temp_dir, progress=broken
+        )
+        self.assertEqual(payload2["kind"], "image")
+        self.assertEqual(payload2["frame_count"], 3)
+
+    def test_run_id_naming_and_distinct_executions(self):
+        batch = np.zeros((2, 2, 2, 3), dtype=np.float32)
+        payload_a = mp.build_image_sequence(
+            [batch], "a", 24, run_id="0123456789ab", temp_dir=self.temp_dir
+        )
+        payload_b = mp.build_image_sequence(
+            [batch], "b", 24, run_id="0123456789ab", temp_dir=self.temp_dir
+        )
+        self.assertEqual(payload_a["run_id"], "0123456789ab")
+        self.assertEqual(payload_b["run_id"], "0123456789ab")
+        self.assertEqual(
+            [ref["filename"] for ref in payload_a["images"]],
+            [
+                "adaptive_compare_0123456789ab_a_0001.png",
+                "adaptive_compare_0123456789ab_a_0002.png",
+            ],
+        )
+        self.assertEqual(
+            [ref["filename"] for ref in payload_b["images"]],
+            [
+                "adaptive_compare_0123456789ab_b_0001.png",
+                "adaptive_compare_0123456789ab_b_0002.png",
+            ],
+        )
+        first_a = set(self._names())
+        second_a = mp.build_image_sequence([batch], "a", 24, temp_dir=self.temp_dir)
+        second_b = mp.build_image_sequence([batch], "b", 24, temp_dir=self.temp_dir)
+        self.assertNotEqual(second_a["run_id"], second_b["run_id"])
+        self.assertEqual(set(self._names()), first_a | {
+            ref["filename"] for ref in second_a["images"] + second_b["images"]
+        })
+        self.assertEqual(len(self._names()), 8)  # 两次执行的 A / B 文件互不覆盖
+        with self.assertRaisesRegex(ValueError, "run_id"):
+            mp.build_image_sequence([batch], "a", 24, run_id="XYZ", temp_dir=self.temp_dir)
+        with self.assertRaisesRegex(ValueError, "side"):
+            mp.build_image_sequence([batch], "c", 24, temp_dir=self.temp_dir)
+
+    def test_write_failure_rolls_back_group_and_returns_write_error(self):
+        batch = np.zeros((3, 4, 4, 3), dtype=np.float32)
+        # 同 run 的 B 侧与旧执行文件不应受 A 侧回滚影响。
+        other_side = mp.build_image_sequence(
+            [batch], "b", 24, run_id="aaaaaaaaaaaa", temp_dir=self.temp_dir
+        )
+        old_run = mp.build_image_sequence(
+            [batch], "a", 24, run_id="bbbbbbbbbbbb", temp_dir=self.temp_dir
+        )
+        before = set(self._names())
+        original = mp._save_sequence_frame
+
+        def flaky(array, path, filename, index):
+            ref = original(array, path, filename, index)
+            if index == 1:
+                raise OSError("disk full")
+            return ref
+
+        with unittest.mock.patch.object(mp, "_save_sequence_frame", side_effect=flaky):
+            payload = mp.build_image_sequence(
+                [batch], "a", 24, run_id="cccccccccccc", temp_dir=self.temp_dir
+            )
+        self.assertEqual(payload["kind"], "error")
+        self.assertEqual(payload["code"], "preview_write_failed")
+        self.assertIn("PNG 写入失败：disk full", payload["message"])
+        self.assertEqual(payload["start"], 0)
+        self.assertEqual(payload["total"], 3)
+        self.assertEqual(payload["frame_count"], 0)
+        self.assertIs(payload["truncated"], True)
+        self.assertEqual(payload["run_id"], "cccccccccccc")
+        self.assertEqual(set(self._names()), before)
+        self.assertFalse(any("cccccccccccc" in name for name in self._names()))
+        self.assertTrue(all(
+            os.path.isfile(os.path.join(self.temp_dir, ref["filename"]))
+            for ref in other_side["images"] + old_run["images"]
+        ))
+
+    def test_temp_dir_creation_failure_returns_write_error(self):
+        blocker = os.path.join(self.temp_dir, "not_a_dir")
+        with open(blocker, "wb") as handle:
+            handle.write(b"x")
+        payload = mp.build_image_sequence(
+            [np.zeros((2, 2, 2, 3), dtype=np.float32)],
+            "a",
+            24,
+            run_id="dddddddddddd",
+            temp_dir=os.path.join(blocker, "nested"),
+        )
+        self.assertEqual(payload["code"], "preview_write_failed")
+        self.assertIn("PNG 写入失败：", payload["message"])
+        self.assertEqual((payload["start"], payload["total"]), (0, 2))
+        self.assertEqual(payload["run_id"], "dddddddddddd")
+
+    def test_iteration_failure_maps_to_error_code(self):
+        batch = np.zeros((2, 4, 4, 3), dtype=np.float32)
+
+        def broken_iter(tensors, limit, start=0):
+            yield batch[0]
+            raise RuntimeError("boom")
+
+        with unittest.mock.patch.object(mp, "iter_preview_frames", side_effect=broken_iter):
+            payload = mp.build_image_sequence([batch], "a", 24, temp_dir=self.temp_dir)
+        self.assertEqual(payload["kind"], "error")
+        self.assertEqual(payload["code"], "preview_failed")
+        self.assertIn("RuntimeError", payload["message"])
+        self.assertIn("boom", payload["message"])
+        self.assertEqual((payload["start"], payload["total"]), (0, 2))
+        self.assertEqual(self._names(), [])  # 已写出的首帧被回滚
+
+        def frame_error_iter(tensors, limit, start=0):
+            yield batch[0]
+            raise mp.PreviewFrameError("第二帧非法")
+
+        with unittest.mock.patch.object(
+            mp, "iter_preview_frames", side_effect=frame_error_iter
+        ):
+            payload2 = mp.build_image_sequence([batch], "b", 24, temp_dir=self.temp_dir)
+        self.assertEqual(payload2["code"], "preview_frame_invalid")
+        self.assertIn("预览帧无效：", payload2["message"])
+        self.assertIn("第二帧非法", payload2["message"])
+        self.assertEqual(self._names(), [])
+
+    def test_legacy_file_naming_not_produced(self):
+        batch = np.zeros((2, 2, 2, 3), dtype=np.float32)
+        payload = mp.build_image_sequence(
+            [batch], "a", 24, run_id="eeeeeeeeeeee", temp_dir=self.temp_dir
+        )
+        names = self._names()
+        self.assertEqual(names, [ref["filename"] for ref in payload["images"]])
+        for name in names:
+            self.assertRegex(
+                name, r"^adaptive_compare_[0-9a-f]{12}_[ab]_[0-9]{4,}\.png$"
+            )
 
 
 @unittest.skipIf(np is None, "需要 numpy / Pillow（ComfyUI 自带依赖）")
-class TestEncodeSequence(unittest.TestCase):
+class TestCleanupExpiredSequences(unittest.TestCase):
+    NOW = 1_800_000_000.0
+    RUN = "abcdef012345"
+    OTHER = "1234567890ab"
+    KEEP = "fedcba987654"
 
     def setUp(self):
-        ok, reason = mp.probe_encoder()
-        if not ok:
-            self.skipTest(f"PyAV / libx264 不可用：{reason}")
-        self.temp_dir = tempfile.mkdtemp(prefix="adaptive_encode_test_")
+        self.temp_dir = tempfile.mkdtemp(prefix="adaptive_cleanup_test_")
+        mp.reset_sequence_cleanup_throttle()
+        self.old = self.NOW - mp.SEQUENCE_TTL_SECONDS - 100
+        self.fresh = self.NOW - 10
 
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    def test_accepts_generator_and_returns_written_count(self):
-        def gen():
-            for value in (0.0, 0.5, 1.0):
-                yield np.full((4, 6, 3), value, dtype=np.float32)
+    def _touch(self, name, mtime=None, directory=None):
+        base = directory or self.temp_dir
+        path = os.path.join(base, name)
+        with open(path, "wb") as handle:
+            handle.write(b"x")
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        return path
 
-        output = os.path.join(self.temp_dir, "gen.mp4")
-        written = mp.encode_sequence(gen(), output, 12, 6, 4)
-        self.assertEqual(written, 3)
-        info, frames = _decode(output)
-        self.assertEqual(len(frames), 3)
-        self.assertEqual(info["fps"], 12.0)
+    def _names(self, directory=None):
+        return set(os.listdir(directory or self.temp_dir))
 
-    def test_odd_dimensions_are_edge_padded_to_even(self):
-        output = os.path.join(self.temp_dir, "odd.mp4")
-        frames = [np.ones((5, 7, 3), dtype=np.float32), np.ones((5, 7, 3), dtype=np.float32)]
-        written = mp.encode_sequence(iter(frames), output, 24, 7, 5)
-        self.assertEqual(written, 2)
-        info, decoded = _decode(output)
-        self.assertEqual((info["width"], info["height"]), (8, 6))
-        self.assertEqual(len(decoded), 2)
+    def test_deletes_only_expired_plugin_files(self):
+        deletable = [
+            f"adaptive_compare_{self.RUN}_a_0001.png",
+            f"adaptive_compare_{self.RUN}_b_10000.png",
+            f"adaptive_compare_a_{self.RUN}.mp4",
+            f"adaptive_compare_b_{self.RUN}.mp4",
+            f"adaptive_compare_a_{self.RUN}.png",
+            f"adaptive_compare_b_02_{self.RUN}.png",
+            f"adaptive_compare_a_100_{self.RUN}.png",
+            f"adaptive_compare_b_299_{self.RUN}.png",
+        ]
+        kept_matching = [
+            # 未过期：同样匹配命名（新 / 旧）但 mtime 新。
+            f"adaptive_compare_{self.RUN}_a_0100.png",
+            f"adaptive_compare_a_01_{self.OTHER}.png",
+        ]
+        non_matching = [
+            "notes.txt",
+            f"adaptive_compare_a_2_{self.RUN}.png",  # 1 位序号不匹配
+            f"adaptive_compare_{self.RUN[:8]}_a_0001.png",
+            f"adaptive_compare_{self.RUN}_c_0001.png",
+            f"adaptive_compare_{self.RUN}_a_000.png",  # 3 位帧号不匹配新命名
+            f"adaptive_compare_{self.RUN}_a_0001.jpg",
+            f"adaptive_compare_{self.RUN}_a_0001.png.bak",
+            f"x_adaptive_compare_{self.RUN}_a_0001.png",
+            f"adaptive_compare_{self.RUN}_a_0001.mp4",
+            f"adaptive_compare_{self.RUN}_ab_0001.png",
+        ]
+        for name in deletable + non_matching:
+            self._touch(name, self.old)
+        for name in kept_matching:
+            self._touch(name, self.fresh)
+        # 新命名 + 旧命名的 keep_run_id 保护由单独用例覆盖。
+        removed = mp.cleanup_expired_sequences(self.temp_dir, now=self.NOW)
+        self.assertEqual(removed, len(deletable))
+        self.assertEqual(self._names(), set(kept_matching + non_matching))
 
-    def test_failure_cleans_partial_file(self):
-        output = os.path.join(self.temp_dir, "bad.mp4")
-        good = np.zeros((4, 4, 3), dtype=np.float32)
-        bad = np.zeros((4, 4, 0), dtype=np.float32)
-        with self.assertRaises(mp.EncodeError):
-            mp.encode_sequence(iter([good, bad]), output, 24, 4, 4)
-        self.assertFalse(os.path.exists(output))
-
-    def test_preview_size_downscales_stream_dimensions(self):
-        output = os.path.join(self.temp_dir, "small.mp4")
-        frames = [np.ones((16, 32, 3), dtype=np.float32)] * 2
-        written = mp.encode_sequence(
-            iter(frames), output, 24, 32, 16,
-            preview_width=16, preview_height=8,
+    def test_keep_run_id_protects_current_run(self):
+        kept = [
+            f"adaptive_compare_{self.KEEP}_a_0001.png",
+            f"adaptive_compare_{self.KEEP}_b_0002.png",
+            f"adaptive_compare_a_{self.KEEP}.png",
+            f"adaptive_compare_b_{self.KEEP}.mp4",
+        ]
+        removed_names = [f"adaptive_compare_{self.OTHER}_a_0001.png"]
+        for name in kept + removed_names:
+            self._touch(name, self.old)
+        removed = mp.cleanup_expired_sequences(
+            self.temp_dir, now=self.NOW, keep_run_id=self.KEEP
         )
-        self.assertEqual(written, 2)
-        info, decoded = _decode(output)
-        self.assertEqual((info["width"], info["height"]), (16, 8))
-        self.assertEqual(len(decoded), 2)
-        _assert_pixel_close(self, decoded[0][4, 8], [255, 255, 255], tolerance=10)
+        self.assertEqual(removed, 1)
+        self.assertEqual(self._names(), set(kept))
 
-    def test_invalid_canvas_raises(self):
-        output = os.path.join(self.temp_dir, "zero.mp4")
-        with self.assertRaises(mp.EncodeError):
-            mp.encode_sequence(iter([]), output, 24, 0, 4)
-        with self.assertRaises(mp.EncodeError):
-            mp.encode_sequence(iter([]), output, 24, 4, 4, preview_width=0)
+    def test_ttl_is_strict_mtime_threshold(self):
+        cutoff = self.NOW - mp.SEQUENCE_TTL_SECONDS
+        exact = f"adaptive_compare_{self.RUN}_a_0001.png"
+        just_old = f"adaptive_compare_{self.RUN}_a_0002.png"
+        self._touch(exact, cutoff)
+        self._touch(just_old, cutoff - 1)
+        removed = mp.cleanup_expired_sequences(self.temp_dir, now=self.NOW)
+        self.assertEqual(removed, 1)
+        self.assertEqual(self._names(), {exact})
 
-    def test_encode_sequence_reports_progress_per_frame(self):
-        output = os.path.join(self.temp_dir, "progress.mp4")
-        frames = [np.full((4, 4, 3), level, dtype=np.float32) for level in (0.0, 0.5, 1.0)]
-        seen = []
-        written = mp.encode_sequence(
-            iter(frames), output, 12, 4, 4, progress=lambda done: seen.append(done),
+    def test_directories_and_symlinks_never_deleted_or_followed(self):
+        dir_name = f"adaptive_compare_{self.RUN}_a_0001.png"
+        os.mkdir(os.path.join(self.temp_dir, dir_name))
+        os.utime(os.path.join(self.temp_dir, dir_name), (self.old, self.old))
+
+        outer = tempfile.mkdtemp(prefix="adaptive_cleanup_outer_")
+        self.addCleanup(shutil.rmtree, outer, True)
+        target = self._touch("secret.png", self.old, directory=outer)
+        link_name = f"adaptive_compare_{self.RUN}_a_0002.png"
+        link_path = os.path.join(self.temp_dir, link_name)
+        try:
+            os.symlink(target, link_path)
+        except (OSError, NotImplementedError):
+            self.skipTest("当前环境无法创建符号链接")
+
+        removed = mp.cleanup_expired_sequences(self.temp_dir, now=self.NOW)
+        self.assertEqual(removed, 0)
+        self.assertEqual(self._names(), {dir_name, link_name})
+        self.assertTrue(os.path.isfile(target))  # 链接目标未被删除
+
+    def test_directory_boundary_rejects_missing_file_symlink_and_empty(self):
+        outer = tempfile.mkdtemp(prefix="adaptive_cleanup_outer_")
+        self.addCleanup(shutil.rmtree, outer, True)
+        protected = self._touch(
+            f"adaptive_compare_{self.RUN}_a_0001.png", self.old, directory=outer
         )
-        self.assertEqual(written, 3)
-        self.assertEqual(seen, [1, 2, 3])
+        # 不存在路径：不创建目录、不回退扫描上层。
+        missing = os.path.join(outer, "missing_child")
+        self.assertEqual(mp.cleanup_expired_sequences(missing, now=self.NOW), 0)
+        self.assertFalse(os.path.exists(missing))
+        self.assertTrue(os.path.isfile(protected))
+        # 普通文件路径。
+        self.assertEqual(mp.cleanup_expired_sequences(protected, now=self.NOW), 0)
+        self.assertTrue(os.path.isfile(protected))
+        # 符号链接目录：拒绝，且不跟随到目标目录。
+        link_dir = os.path.join(self.temp_dir, "link_to_outer")
+        try:
+            os.symlink(outer, link_dir, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("当前环境无法创建目录符号链接")
+        mp.reset_sequence_cleanup_throttle()
+        self.assertEqual(mp.cleanup_expired_sequences(link_dir, now=self.NOW), 0)
+        self.assertTrue(os.path.isfile(protected))
+        # None / 空串。
+        self.assertEqual(mp.cleanup_expired_sequences(None, now=self.NOW), 0)
+        self.assertEqual(mp.cleanup_expired_sequences("", now=self.NOW), 0)
 
-        # 回调异常不中断编码。
-        def broken(done):
-            raise RuntimeError("boom")
+    def test_throttle_per_process_and_reset(self):
+        self._touch(f"adaptive_compare_{self.RUN}_a_0001.png", self.old)
+        self.assertEqual(mp.cleanup_expired_sequences(self.temp_dir, now=self.NOW), 1)
+        self._touch(f"adaptive_compare_{self.RUN}_a_0002.png", self.old)
+        # 节流窗口内不再扫描。
+        self.assertEqual(mp.cleanup_expired_sequences(self.temp_dir, now=self.NOW + 10), 0)
+        self.assertIn(
+            f"adaptive_compare_{self.RUN}_a_0002.png", self._names()
+        )
+        # 超过间隔后重新扫描。
+        later = self.NOW + mp.SEQUENCE_CLEANUP_INTERVAL_SECONDS + 1
+        self.assertEqual(mp.cleanup_expired_sequences(self.temp_dir, now=later), 1)
+        self._touch(f"adaptive_compare_{self.RUN}_a_0003.png", self.old)
+        self.assertEqual(mp.cleanup_expired_sequences(self.temp_dir, now=later + 1), 0)
+        # 重置后立即允许扫描。
+        mp.reset_sequence_cleanup_throttle()
+        self.assertEqual(mp.cleanup_expired_sequences(self.temp_dir, now=later + 2), 1)
+        self.assertEqual(self._names(), set())
 
-        written = mp.encode_sequence(iter(frames), output, 12, 4, 4, progress=broken)
-        self.assertEqual(written, 3)
+    def test_delete_failure_logs_warning_and_continues(self):
+        first = self._touch(f"adaptive_compare_{self.RUN}_a_0001.png", self.old)
+        second = self._touch(f"adaptive_compare_{self.RUN}_a_0002.png", self.old)
+        real_remove = os.remove
+
+        def flaky_remove(path, *args, **kwargs):
+            if os.path.basename(path) == os.path.basename(first):
+                raise PermissionError("locked")
+            return real_remove(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(mp.os, "remove", side_effect=flaky_remove), \
+                self.assertLogs(mp.logger, level="WARNING") as logs:
+            removed = mp.cleanup_expired_sequences(self.temp_dir, now=self.NOW)
+        self.assertEqual(removed, 1)
+        self.assertEqual(self._names(), {os.path.basename(first)})
+        self.assertTrue(any("locked" in line or os.path.basename(first) in line for line in logs.output))
+
+    def test_never_raises_on_internal_error(self):
+        with unittest.mock.patch.object(
+            mp.os, "scandir", side_effect=OSError("scan boom")
+        ), self.assertLogs(mp.logger, level="WARNING"):
+            self.assertEqual(
+                mp.cleanup_expired_sequences(self.temp_dir, now=self.NOW), 0
+            )
 
 
 class _RecordingStream:

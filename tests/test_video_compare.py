@@ -838,14 +838,21 @@ class TestMediaPreviewVideoAdditions(unittest.TestCase):
                 mp.coerce_positive_fps(bad)
 
     @unittest.skipUnless(ENCODER_OK, f"需要 PyAV / libx264：{ENCODER_REASON}")
-    def test_build_window_media_with_fractional_fps_and_explicit_window(self):
-        frames = _make_frames(4, 8, 6)
-        payload = mp.build_window_media(
-            frames,
+    def test_build_window_media_stream_with_fractional_fps_and_explicit_window(self):
+        frames = [
+            np.full((6, 8, 3), value, dtype=np.uint8)
+            for value in (32, 96, 160, 224)
+        ]
+        payload = mp.build_window_media_stream(
+            iter(frames),
             "a",
             Fraction(24000, 1001),
             total=10,
+            total_frames_exact=True,
             start=3,
+            width=8,
+            height=6,
+            expected_frame_count=4,
             temp_dir=TEMP_DIR,
         )
         self.assertEqual(payload["kind"], "video")
@@ -855,11 +862,36 @@ class TestMediaPreviewVideoAdditions(unittest.TestCase):
         self.assertEqual(payload["start"], 3)
         self.assertEqual(payload["total"], 10)
         self.assertTrue(payload["truncated"])
+        self.assertTrue(payload["total_frames_exact"])
         self.assertAlmostEqual(
             payload["duration"],
             round(float(Fraction(4) / Fraction(24000, 1001)), 6),
             places=6,
         )
+        self.assertTrue(os.path.exists(os.path.join(TEMP_DIR, payload["filename"])))
+
+    def test_legacy_build_window_media_interface_removed(self):
+        # 2.8.0 阶段 1：旧 IMAGE MP4 链路（build_window_media / encode_sequence 等）
+        # 随原始分辨率 PNG 序列替换一并移除；VIDEO 只走 build_window_media_stream。
+        for name in (
+            "build_window_media",
+            "build_side_media",
+            "encode_sequence",
+            "fit_preview_size",
+            "_preview_sizes",
+            "_canvas_frame",
+            "_resize_rgb",
+            "_to_rgb",
+            "_composite_black",
+            "_image_payload",
+            "_fallback_image_payload",
+            "_fallback_window_image_payload",
+            "MAX_PREVIEW_EDGE",
+        ):
+            self.assertFalse(
+                hasattr(mp, name),
+                f"media_preview 不应再保留旧 IMAGE 链路符号 {name}",
+            )
 
 
 # ===========================================================================

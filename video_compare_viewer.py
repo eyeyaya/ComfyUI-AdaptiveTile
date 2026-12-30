@@ -10,7 +10,8 @@
     直接按帧切片（``VideoFromList`` 与其他未注册类型返回 ``streaming_unavailable``）；
     保留源有效分辨率（旋转 + 裁剪后），逐帧解码 / Alpha 黑底合成 / uint8 持续编码，
     不物化整窗帧缓存、不再有 768 MiB 整窗预算；
-  - 预览 payload 复用 v2 结构（``UI_KEY = "adaptive_video_compare"``），在单侧
+  - 预览 payload 使用 v3 信封（仅版本号同步为 3，无 ``run_id``；单侧结构保持
+    2.7.1 / v2 字段不变），``UI_KEY = "adaptive_video_compare"``，在单侧
     结构上增加 ``source_fps`` 有理数、``total_frames_exact``、实际解码帧数等 VIDEO
     诊断字段；``truncated`` 保留 2.6.0 兼容语义（基于 metadata 估算 ``total``）。
 """
@@ -155,7 +156,7 @@ class AdaptiveTileVideoCompare:
         video_b_obj = video_preview.unwrap_single_video(video_b, "video_b")
 
         temp_dir = folder_paths.get_temp_directory()
-        reporter = _build_progress_reporter(unique_id)
+        reporter = _build_progress_reporter(unique_id, media="video")
         payload = {
             "version": media_preview.MEDIA_PAYLOAD_VERSION,
             "a": _build_side(video_a_obj, "a", start_value, temp_dir, reporter),
