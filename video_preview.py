@@ -162,8 +162,8 @@ class VideoFrame:
     width: int                                  # 有效显示宽（= metadata.width）
     height: int                                 # 有效显示高（= metadata.height）
     source_index: int                           # 有效视频内 0 起始帧序号
-    pts: int | None                             # 容器原始 pts（未减 trim 起点；Components 为 None）
-    time: float | None                          # 有效视频相对时间（秒）
+    pts: int | None                             # 容器原始 pts（未减 trim 起点；合成时间轴/Components 为 None）
+    time: float | None                          # 源时间轴时间戳 − trim 起点（仅诊断；不保证未 trim 首帧为 0；合成时间轴为 None）
 
 
 @dataclass(frozen=True)
@@ -453,15 +453,84 @@ def _validate_index_and_count(start_index, count):
         raise ValueError(f"count 必须是非负整数，收到 {count!r}")
 
 
-def _iter_source_raw_frames(source, trim_start, frame_rate, start_index, count=None):
-    """共享解码逻辑：有效 trim 起点定位 + pts 过滤 + 帧计数/EOF 停止（不检查终点）。
+def _to_exact_seconds(value):
+    """秒值转精确 Fraction：Fraction 原样，其他数值经十进制字符串转换。"""
+    if isinstance(value, Fraction):
+        return value
+    return Fraction(str(float(value)))
 
-    产出 ``(av.VideoFrame, time_base)``；生成器关闭/异常时容器在 ``finally`` 中关闭。
+
+def fraction_ceil(value):
+    """精确向上取整（Fraction，支持负数；不使用 float 除法与 int() 截断）。"""
+    value = Fraction(value)
+    return -(-value.numerator // value.denominator)
+
+
+def _resolve_effective_window(trim_start, trim_duration, frame_rate, start_index):
+    """统一有效视频窗口（v6 r2）：计数与 iter_frames 共用同一份 Trim 窗口定义。
+
+    返回 ``(trim_start_time, trim_end_time, start_time)``，全部为精确 Fraction 秒；
+    ``trim_end_time`` 仅在 ``trim_duration > 0`` 时非 None（到流末尾）。
+    """
+    trim_start_time = _to_exact_seconds(trim_start)
+    if trim_duration is not None and trim_duration > 0:
+        trim_end_time = trim_start_time + _to_exact_seconds(trim_duration)
+    else:
+        trim_end_time = None
+    start_time = trim_start_time + Fraction(int(start_index)) / Fraction(frame_rate)
+    return trim_start_time, trim_end_time, start_time
+
+
+def _resolve_pts_bounds(trim_start, trim_duration, frame_rate, start_index, time_base):
+    """PTS 时间轴的有效窗口 tick 边界：起点/终点均精确向上取整（v6 r2）。
+
+    纳入条件：``pts >= start_pts`` 且（``end_pts is None`` 或 ``pts < end_pts``），
+    终点为独占上界；``end_pts`` 仅在 ``trim_duration > 0`` 时非 None。
+    """
+    _trim_start_time, trim_end_time, start_time = _resolve_effective_window(
+        trim_start, trim_duration, frame_rate, start_index
+    )
+    time_base = Fraction(time_base)
+    start_pts = fraction_ceil(start_time / time_base)
+    end_pts = (
+        fraction_ceil(trim_end_time / time_base)
+        if trim_end_time is not None
+        else None
+    )
+    return start_pts, end_pts
+
+
+def _missing_pts_error():
+    return VideoPreviewError(
+        "decode_failed",
+        "视频帧缺失 PTS（时间轴中途变化不受支持）",
+        details={"reason": "missing_pts_mid_stream"},
+    )
+
+
+def _iter_source_raw_frames(source, trim_start, trim_duration, frame_rate, start_index, count=None):
+    """共享解码逻辑：时间轴模式判定 + 有效窗口过滤 + 计数/EOF 停止。
+
+    时间轴模式由从流起点解码的首个视频帧固定（先于任何 seek）：
+    - 首帧 ``pts is None`` → 整段合成时间轴 ``t_k = Fraction(k) / frame_rate``
+      （不 seek，从流起点顺序解码，产出 ``time_base=None``）；
+    - 首帧有 ``pts`` → 整段 PTS 时间轴（``pts >= start_pts`` 且
+      ``pts < end_pts``，终点为独占上界；中途出现 ``pts is None`` 报
+      ``decode_failed`` / ``missing_pts_mid_stream``，不切换时间轴）。
+
+    产出 ``(av.VideoFrame, time_base | None)``；生成器关闭/异常时容器在 ``finally`` 中关闭。
     """
     import av
 
     if isinstance(source, io.BytesIO):
-        source.seek(0)
+        try:
+            source.seek(0)
+        except Exception as exc:
+            raise VideoPreviewError(
+                "decode_failed",
+                f"视频解码失败：{exc}",
+                details={"reason": "unsupported_stream_source"},
+            ) from exc
     try:
         container = av.open(source, mode="r")
     except Exception as exc:
@@ -476,19 +545,72 @@ def _iter_source_raw_frames(source, trim_start, frame_rate, start_index, count=N
             if tb_raw is None:
                 raise ValueError("视频流缺少 time_base")
             time_base = Fraction(tb_raw)
-            decode_start_time = trim_start + float(Fraction(int(start_index)) / frame_rate)
-            start_pts = int(decode_start_time / time_base)
-            if start_pts != 0:
-                container.seek(start_pts, stream=stream)
+            _trim_start_time, trim_end_time, start_time = _resolve_effective_window(
+                trim_start, trim_duration, frame_rate, start_index
+            )
+
+            def _decoded_frames():
+                for packet in container.demux(stream):
+                    for frame in packet.decode():
+                        yield frame
+                        # REV-9：请求下一帧前释放上一帧引用，避免跨 yield 保留解码缓冲。
+                        frame = None
+                    packet = None
+
+            frames_iter = _decoded_frames()
+            mode = None                 # None | "pts" | "synthetic"
+            start_pts = None
+            end_pts = None
+            synthetic_index = 0
             produced = 0
-            for packet in container.demux(stream):
-                for frame in packet.decode():
-                    if frame.pts is not None and frame.pts < start_pts:
+            while True:
+                try:
+                    frame = next(frames_iter)
+                except StopIteration:
+                    return
+                if mode is None:
+                    if frame.pts is None:
+                        mode = "synthetic"
+                    else:
+                        mode = "pts"
+                        start_pts, end_pts = _resolve_pts_bounds(
+                            trim_start, trim_duration, frame_rate, start_index, time_base
+                        )
+                        if start_pts != 0:
+                            # 需要从起点 seek：丢弃当前解码会话，重新定位后顺序解码
+                            try:
+                                frames_iter.close()
+                            except Exception:
+                                pass
+                            container.seek(start_pts, stream=stream)
+                            frames_iter = _decoded_frames()
+                            continue
+                if mode == "synthetic":
+                    current_index = synthetic_index
+                    synthetic_index += 1
+                    t_k = Fraction(current_index) / Fraction(frame_rate)
+                    if t_k < start_time:
                         continue
-                    yield frame, time_base
+                    if trim_end_time is not None and t_k >= trim_end_time:
+                        return
+                    yield frame, None
+                    frame = None
                     produced += 1
                     if count is not None and produced >= count:
                         return
+                    continue
+                if frame.pts is None:
+                    raise _missing_pts_error()
+                if frame.pts < start_pts:
+                    frame = None
+                    continue
+                if end_pts is not None and frame.pts >= end_pts:
+                    return
+                yield frame, time_base
+                frame = None
+                produced += 1
+                if count is not None and produced >= count:
+                    return
         except VideoPreviewError:
             raise
         except Exception as exc:
@@ -502,15 +624,26 @@ def _iter_source_raw_frames(source, trim_start, frame_rate, start_index, count=N
 
 def _open_source_container(av_module, source):
     if isinstance(source, io.BytesIO):
-        source.seek(0)
+        try:
+            source.seek(0)
+        except Exception as exc:
+            raise _meta_failed(
+                "unsupported_stream_source",
+                f"视频流来源不可读（BytesIO 可能已关闭）：{exc}",
+            ) from exc
     container = av_module.open(source, mode="r")
     try:
-        if len(container.streams.video) == 0:
+        video_streams = container.streams.video
+        if len(video_streams) == 0:
             raise ValueError("未找到视频流")
+        stream = video_streams[0]
     except Exception:
-        container.close()
+        try:
+            container.close()
+        except Exception:
+            logger.warning("AdaptiveTile failed to close video container", exc_info=True)
         raise
-    return container, container.streams.video[0]
+    return container, stream
 
 
 def _resolve_crop_rect(raw, decoded_width, decoded_height):
@@ -563,7 +696,13 @@ class StreamSourceAdapter(VideoFrameAdapter):
                 details={"reason": "unsupported_stream_source"},
             ) from exc
         if isinstance(source, io.BytesIO):
-            source.seek(0)
+            try:
+                source.seek(0)
+            except Exception as exc:
+                raise _meta_failed(
+                    "unsupported_stream_source",
+                    f"视频流来源不可读（BytesIO 可能已关闭）：{exc}",
+                ) from exc
             return source
         if isinstance(source, str):
             return source
@@ -633,31 +772,30 @@ class StreamSourceAdapter(VideoFrameAdapter):
             )
         return tuple(int(v) for v in raw)
 
-    def _stream_count_frames(self, source, trim_start, frame_rate, raw_duration):
-        """流式计数回退：返回 ``(count, exact)``。
+    def _stream_count_frames(self, source, trim_start, trim_duration, frame_rate):
+        """帧解码流式计数回退（步骤 3）：返回 ``(count, exact)``。
 
-        - 容器提供时长元数据但缺少可用的 ``stream.frames`` / ``stream.duration`` 时，
-          沿用 2.6.0 / ComfyUI ``get_frame_count`` 的流式计数口径（按解复用项计数，
-          可能含末尾刷新项多 1 帧），已知可能不精确，故 ``exact=False``；
-        - 时长完全无法确定时，按逐帧解码计数（与 ``iter_frames`` 相同的起点定位与
-          pts 过滤），正常读到 EOF 才返回，``exact=True``；
-        - 任一路径遇到解码/读取异常都抛 ``metadata_failed``（``stream_count_failed``），
-          不返回部分计数。
+        与 ``iter_frames`` 共用同一有效窗口逻辑（``_iter_source_raw_frames``：
+        时间轴模式判定、trim 起点/终点过滤、合成时间轴）；正常遍历完有效窗口
+        （到达 trim 终点或流末尾 EOF）才 ``exact=True``；任一路径异常都抛
+        ``metadata_failed``（``stream_count_failed``），不返回部分计数。
         """
         started = time.perf_counter()
         try:
-            if raw_duration is not None:
-                count = self._count_packets_compat(source, trim_start, frame_rate)
-                exact = False
-                mode = "packets"
-            else:
-                count = 0
-                for _frame, _time_base in _iter_source_raw_frames(
-                    source, trim_start, frame_rate, 0, count=None
-                ):
+            count = 0
+            frame_iter = _iter_source_raw_frames(
+                source, trim_start, trim_duration, frame_rate, 0, count=None
+            )
+            try:
+                for _frame, _time_base in frame_iter:
                     count += 1
-                exact = True
-                mode = "frames"
+                    _frame = None
+            finally:
+                close = getattr(frame_iter, "close", None)
+                if callable(close):
+                    close()
+            exact = True
+            mode = "frames"
         except VideoPreviewError as exc:
             raise _meta_failed("stream_count_failed", f"流式帧计数失败：{exc}") from exc
         except Exception as exc:
@@ -669,28 +807,6 @@ class StreamSourceAdapter(VideoFrameAdapter):
             count, mode, elapsed,
         )
         return count, exact
-
-    def _count_packets_compat(self, source, trim_start, frame_rate):
-        import av
-
-        if isinstance(source, io.BytesIO):
-            source.seek(0)
-        with av.open(source, mode="r") as container:
-            if len(container.streams.video) == 0:
-                raise ValueError("未找到视频流")
-            stream = container.streams.video[0]
-            time_base = Fraction(stream.time_base)
-            start_pts = int(trim_start / time_base)
-            container.seek(start_pts, stream=stream)
-            count = 0
-            started = False
-            for packet in container.demux(stream):
-                if not started:
-                    if packet.pts is not None and packet.pts < start_pts:
-                        continue
-                    started = True
-                count += 1
-            return count
 
     def metadata(self):
         if self._metadata is not None:
@@ -718,6 +834,7 @@ class StreamSourceAdapter(VideoFrameAdapter):
                 stream_duration = stream.duration
                 average_rate = stream.average_rate
                 container_duration = container.duration
+                video_stream_count = len(container.streams.video)
                 raw_width = int(stream.width or 0)
                 raw_height = int(stream.height or 0)
                 tb_raw = stream.time_base
@@ -767,20 +884,24 @@ class StreamSourceAdapter(VideoFrameAdapter):
         if width <= 0 or height <= 0:
             raise _invalid_video(f"无效的有效视频尺寸：{width}x{height}。")
 
-        raw_duration = None
+        # 源时长 source_duration：仅容器/流元数据实际观测（v6 r2），供计数优先级 2 判定。
+        source_duration = None
         if stream_duration is not None:
             try:
-                raw_duration = float(Fraction(stream_duration) * time_base)
+                source_duration = float(Fraction(stream_duration) * time_base)
             except Exception:
-                raw_duration = None
-        if raw_duration is None and container_duration is not None:
+                source_duration = None
+        if source_duration is None and container_duration is not None and video_stream_count == 1:
             try:
-                raw_duration = float(container_duration / av.time_base)
+                source_duration = float(container_duration / av.time_base)
             except Exception:
-                raw_duration = None
-        if raw_duration is not None and (not math.isfinite(raw_duration) or raw_duration < 0):
+                source_duration = None
+        if source_duration is not None and (
+            not math.isfinite(source_duration) or source_duration < 0
+        ):
             raise _meta_failed(
-                "invalid_duration", f"视频时长非法：{raw_duration!r}（stream.duration={stream_duration!r}）"
+                "invalid_duration",
+                f"视频时长非法：{source_duration!r}（stream.duration={stream_duration!r}）",
             )
 
         rate = None
@@ -789,34 +910,46 @@ class StreamSourceAdapter(VideoFrameAdapter):
                 rate = media_preview.coerce_positive_fps(Fraction(average_rate))
             except Exception:
                 rate = None
-        if rate is None and stream_frames > 0 and raw_duration and raw_duration > 0:
+        if rate is None and stream_frames > 0 and source_duration and source_duration > 0:
             try:
                 rate = media_preview.coerce_positive_fps(
-                    Fraction(stream_frames / raw_duration).limit_denominator()
+                    Fraction(stream_frames / source_duration).limit_denominator()
                 )
             except Exception:
                 rate = None
         estimated_rate = rate
         frame_rate = rate if rate is not None else Fraction(1)
 
+        # 有效时长（VideoMetadata.duration）：source_duration 可用时按 trim 裁剪；
+        # source_duration 缺失且带 trim 时取 trim_duration（仅展示/合成时间轴终点，
+        # 不表示源时长可用，不得据此进入计数步骤 2）。
         duration = None
-        if raw_duration is not None:
+        if source_duration is not None:
             if trim_duration > 0:
-                duration = min(trim_duration, max(0.0, raw_duration - trim_start))
+                duration = min(trim_duration, max(0.0, source_duration - trim_start))
             else:
-                duration = max(0.0, raw_duration - trim_start)
+                duration = max(0.0, source_duration - trim_start)
+        elif trim_duration > 0:
+            duration = float(trim_duration)
 
         trim_active = trim_start != 0 or trim_duration != 0
         total = None
         exact = False
         if not trim_active and stream_frames > 0:
+            # 步骤 1：可信精确帧数（仅 mov 白名单标 exact=True）
             total = int(stream_frames)
             exact = is_exact_frame_count_container(container_format)
-        elif stream_duration is not None and duration is not None and estimated_rate is not None:
+        elif source_duration is not None and estimated_rate is not None:
+            # 步骤 2：源时长 + 帧率元数据估算（不解码；仅 trim_duration 得到的有效时长不进入）
+            if duration is None or duration <= 0:
+                raise _invalid_video("视频没有有效帧。")
             total = max(1, int(round(duration * float(estimated_rate))))
             exact = False
         else:
-            total, exact = self._stream_count_frames(source, trim_start, frame_rate, raw_duration)
+            # 步骤 3：帧解码流式计数回退（与 iter_frames 同一有效窗口 helper）
+            total, exact = self._stream_count_frames(
+                source, trim_start, trim_duration, frame_rate
+            )
             if total <= 0:
                 raise _invalid_video("视频没有有效帧。")
         if duration is None:
@@ -857,7 +990,12 @@ class StreamSourceAdapter(VideoFrameAdapter):
         reader = _OrientationReader() if apng else None
         produced = 0
         raw_iter = _iter_source_raw_frames(
-            source, metadata.trim_start, metadata.frame_rate, start_index, count=count
+            source,
+            metadata.trim_start,
+            metadata.trim_duration,
+            metadata.frame_rate,
+            start_index,
+            count=count,
         )
         try:
             for raw_frame, time_base in raw_iter:
@@ -893,12 +1031,18 @@ class StreamSourceAdapter(VideoFrameAdapter):
                             alpha = alpha[cy:cy + ch, cx:cx + cw]
                     image_rgb = np.ascontiguousarray(rgb)
                     alpha_out = None if alpha is None else np.ascontiguousarray(alpha)
-                    pts = int(raw_frame.pts) if raw_frame.pts is not None else None
-                    frame_time = (
-                        float(pts * time_base) - metadata.trim_start
-                        if pts is not None
-                        else None
-                    )
+                    if time_base is None:
+                        # 合成时间轴模式（首帧无 pts）：pts/time 均为 None，不合成诊断时间
+                        pts = None
+                        frame_time = None
+                    else:
+                        pts = int(raw_frame.pts) if raw_frame.pts is not None else None
+                        # REV-4：源时间轴时间戳 − trim 起点，仅诊断用途；不保证未 trim 首帧为 0
+                        frame_time = (
+                            float(pts * time_base) - metadata.trim_start
+                            if pts is not None
+                            else None
+                        )
                     frame = VideoFrame(
                         image_rgb=image_rgb,
                         alpha=alpha_out,
@@ -919,11 +1063,14 @@ class StreamSourceAdapter(VideoFrameAdapter):
                     ) from exc
                 produced += 1
                 yield frame
+                # REV-9：yield 后释放上一帧全部局部引用（含 RGBA 整帧缓冲与原始帧）。
                 frame = None
                 image_rgb = None
                 alpha_out = None
                 rgb = None
                 alpha = None
+                array = None
+                raw_frame = None
         finally:
             try:
                 raw_iter.close()
@@ -988,24 +1135,26 @@ def _component_to_uint8(value):
 
 
 class ComponentsAdapter(VideoFrameAdapter):
-    """``VideoFromComponents`` 的流式适配器：逐帧切片读取 Tensor 输入。"""
+    """``VideoFromComponents`` 的流式适配器：逐帧切片读取 Tensor 输入。
+
+    REV-10：实例不保存 ``images`` / ``alpha`` 张量引用（不克隆输入）；``metadata()``
+    仅用局部引用校验，``iter_frames`` 生成器内按需调用 ``get_components()`` 并在
+    ``finally`` 释放，``close()`` 幂等并清空缓存引用。
+    """
 
     def __init__(self, video):
         self._video = video
         self._metadata = None
-        self._images = None
-        self._alpha = None
-        self._alpha_mode = "none"
-        self._rgb_kind = "float"
-        self._alpha_kind = "float"
-        self._fps = None
 
     def close(self) -> None:
-        return None
+        self._video = None
+        self._metadata = None
 
     def metadata(self):
         if self._metadata is not None:
             return self._metadata
+        if self._video is None:
+            raise _meta_failed("components_unavailable", "VIDEO 适配器已关闭，无法读取视频组件。")
         get_components = getattr(self._video, "get_components", None)
         if not callable(get_components):
             raise _meta_failed("components_unavailable", "VIDEO 对象缺少 get_components()。")
@@ -1094,12 +1243,6 @@ class ComponentsAdapter(VideoFrameAdapter):
             container_format=None,
             time_base=None,
         )
-        self._images = images
-        self._alpha = alpha
-        self._alpha_mode = alpha_mode
-        self._rgb_kind = rgb_kind
-        self._alpha_kind = alpha_kind
-        self._fps = frame_rate
         self._metadata = metadata
         return metadata
 
@@ -1114,36 +1257,71 @@ class ComponentsAdapter(VideoFrameAdapter):
         total = metadata.total_frames
         begin = min(max(0, start_index), total)
         end = min(total, begin + count)
-        fps_float = float(self._fps)
-        for index in range(begin, end):
+        if begin >= end:
+            return
+        fps_float = float(metadata.frame_rate)
+        components = None
+        images = None
+        alpha = None
+        frame = None
+        try:
             try:
-                frame = self._convert_frame(index, metadata, fps_float)
-            except VideoPreviewError:
-                raise
+                video = self._video
+                get_components = getattr(video, "get_components", None) if video is not None else None
+                if not callable(get_components):
+                    raise ValueError("VIDEO 对象缺少 get_components()")
+                components = get_components()
+                images = getattr(components, "images", None)
+                alpha = getattr(components, "alpha", None)
+                if images is None:
+                    raise ValueError("视频组件缺少 images")
+                image_shape = _shape_of(images)
+                alpha_mode = "separate" if alpha is not None else (
+                    "fourth" if len(image_shape) == 4 and image_shape[3] == 4 else "none"
+                )
             except Exception as exc:
                 raise VideoPreviewError(
                     "decode_failed",
                     f"Components 帧转换失败：{exc}",
-                    details={"source_index": index},
+                    details={"source_index": begin},
                 ) from exc
-            yield frame
+            for index in range(begin, end):
+                try:
+                    frame = self._convert_frame(
+                        index, metadata, fps_float, images, alpha, alpha_mode
+                    )
+                except VideoPreviewError:
+                    raise
+                except Exception as exc:
+                    raise VideoPreviewError(
+                        "decode_failed",
+                        f"Components 帧转换失败：{exc}",
+                        details={"source_index": index},
+                    ) from exc
+                yield frame
+                frame = None
+        finally:
+            # 生成器结束/提前关闭时释放全部输入与帧引用（REV-10 / 规格 §7.2.6–7）。
             frame = None
+            images = None
+            alpha = None
+            components = None
 
-    def _convert_frame(self, index, metadata, fps_float):
+    def _convert_frame(self, index, metadata, fps_float, images, alpha, alpha_mode):
         height, width = metadata.height, metadata.width
-        rgb_full = _component_to_uint8(self._images[index])
+        rgb_full = _component_to_uint8(images[index])
         if rgb_full.ndim != 3 or rgb_full.shape[0] != height or rgb_full.shape[1] != width:
             raise ValueError(
                 f"images[{index}] shape={rgb_full.shape} 与有效尺寸 {(height, width)} 不一致"
             )
-        if self._alpha_mode == "fourth":
+        if alpha_mode == "fourth":
             if rgb_full.shape[2] != 4:
                 raise ValueError(
                     f"images[{index}] 应有 4 个通道（第四通道为 Alpha），实际 {rgb_full.shape[2]}"
                 )
             rgb = np.ascontiguousarray(rgb_full[..., :3])
-            alpha = np.ascontiguousarray(rgb_full[..., 3])
-        elif self._alpha_mode == "separate":
+            alpha_out = np.ascontiguousarray(rgb_full[..., 3])
+        elif alpha_mode == "separate":
             if rgb_full.shape[2] == 4:
                 rgb = np.ascontiguousarray(rgb_full[..., :3])
             elif rgb_full.shape[2] == 3:
@@ -1152,24 +1330,24 @@ class ComponentsAdapter(VideoFrameAdapter):
                 raise ValueError(
                     f"images[{index}] 通道数不受支持：{rgb_full.shape[2]}"
                 )
-            alpha_full = _component_to_uint8(self._alpha[index])
+            alpha_full = _component_to_uint8(alpha[index])
             if alpha_full.ndim == 3 and alpha_full.shape[2] == 1:
                 alpha_full = alpha_full[..., 0]
             if alpha_full.shape != (height, width):
                 raise ValueError(
                     f"alpha[{index}] shape={alpha_full.shape} 与有效尺寸 {(height, width)} 不一致"
                 )
-            alpha = np.ascontiguousarray(alpha_full)
+            alpha_out = np.ascontiguousarray(alpha_full)
         else:
             if rgb_full.shape[2] != 3:
                 raise ValueError(
                     f"images[{index}] 应有 3 个通道，实际 {rgb_full.shape[2]}"
                 )
             rgb = rgb_full
-            alpha = None
+            alpha_out = None
         frame = VideoFrame(
             image_rgb=np.ascontiguousarray(rgb),
-            alpha=alpha,
+            alpha=alpha_out,
             width=width,
             height=height,
             source_index=index,
@@ -1284,6 +1462,9 @@ def build_video_side_preview(
                     if frame.alpha is not None:
                         rgb = composite_on_black(rgb, frame.alpha)
                     yield rgb
+                    # REV-9：yield 后释放上一帧引用，再请求下一帧。
+                    rgb = None
+                    frame = None
             except VideoPreviewError as exc:
                 raise VideoPreviewError(
                     exc.code,

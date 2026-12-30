@@ -385,8 +385,8 @@ def _remove_quietly(path):
     try:
         if path and os.path.exists(path):
             os.remove(path)
-    except OSError:
-        pass
+    except Exception as exc:
+        logger.warning("AdaptiveTile failed to remove file %s: %s", path, exc)
 
 
 def _cleanup_failed(container, output_path):
@@ -520,8 +520,8 @@ def _validate_rgb24_frame(frame, width, height):
         )
 
 
-def _cleanup_encode_failure(container, output_path):
-    """清理失败的编码容器与半成品文件；任何清理异常只记 warning，不向外抛出。"""
+def _cleanup_encode_failure(container, output_path, iterator=None):
+    """清理失败的编码容器、半成品文件与帧迭代器；异常只记 warning，不向外抛出。"""
     if container is not None:
         try:
             container.close()
@@ -532,6 +532,13 @@ def _cleanup_encode_failure(container, output_path):
             os.remove(output_path)
     except Exception as exc:
         logger.warning("AdaptiveTile encode cleanup failed (remove output): %s", exc)
+    if iterator is not None:
+        close = getattr(iterator, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception as exc:
+                logger.warning("AdaptiveTile encode cleanup failed (iterator.close): %s", exc)
 
 
 def encode_rgb24_sequence(
@@ -576,6 +583,7 @@ def encode_rgb24_sequence(
     import av
 
     container = None
+    iterator = None
     written = 0
     try:
         try:
@@ -651,7 +659,8 @@ def encode_rgb24_sequence(
         return written
     except BaseException:
         # 清理异常一律只记 warning，绝不覆盖正在传播的原始异常。
-        _cleanup_encode_failure(container, output_path)
+        # 显式关闭帧迭代器（REV-6）：容器关闭、半成品删除之后调用，不依赖引用计数。
+        _cleanup_encode_failure(container, output_path, iterator)
         raise
 
 
@@ -672,7 +681,13 @@ def _save_png(array, temp_dir, side, token, index=None):
     else:
         filename = f"{TEMP_PREFIX}_{side}_{index + 1:02d}_{token}.png"
     path = os.path.join(temp_dir, filename)
-    Image.fromarray(array).save(path, format="PNG", compress_level=4)
+    try:
+        Image.fromarray(array).save(path, format="PNG", compress_level=4)
+    except Exception:
+        # REV-7：写出失败（磁盘满/权限/编码异常）时清理已部分写入的目标文件，
+        # 清理自身失败仅记 warning，原始异常按既有路径继续传播。
+        _remove_quietly(path)
+        raise
     height, width = array.shape[:2]
     return {
         "filename": filename,
@@ -1035,6 +1050,7 @@ def _track_frames(source, state):
             except StopIteration:
                 return
             yield frame
+            frame = None
     except GeneratorExit:
         raise
     except BaseException as exc:
@@ -1042,21 +1058,17 @@ def _track_frames(source, state):
             state["error"] = exc
         raise
     finally:
-        close = getattr(iterator, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:
-                pass
+        _close_quietly(iterator, "frame source")
 
 
-def _close_quietly(generator):
+def _close_quietly(generator, what="frame iterator"):
+    """受保护地关闭帧迭代器；关闭失败只记 warning，不覆盖正在传播的异常。"""
     close = getattr(generator, "close", None)
     if callable(close):
         try:
             close()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("AdaptiveTile failed to close %s: %s", what, exc)
 
 
 def _fallback_stream_image_payload(
@@ -1245,6 +1257,12 @@ def build_window_media_stream(
                     raise
                 raise source_error
             # 仅编码侧异常进入首帧 PNG 降级。
+            # REV-6：保存降级 PNG 之前先显式关闭帧源迭代器/底层解码容器（4K/8K 场景避免
+            # PNG 写出期间仍持有解码缓冲）；关闭异常仅 warning，不改变 fallback.code。
+            _close_quietly(tracked, "frame source")
+            stream_frames = None
+            first = None
+            second = None
             return _fallback_stream_image_payload(
                 first_for_fallback,
                 video_path,

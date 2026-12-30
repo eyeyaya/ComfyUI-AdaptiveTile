@@ -41,15 +41,18 @@ ComfyUI 需正在运行并已加载本插件目录。脚本会检查节点注册
 
 ### 2.4 CI
 
-- `unittest` 作业：全量单测 + 前端语法检查。
+`Tests` 工作流包含三个作业，**三者全部通过才允许发布**：
+
+- `unittest` 作业：同样检出上述固定提交的 ComfyUI 并加入 `PYTHONPATH`，运行全量单测（含 5 项真实 ComfyUI 契约测试，共 84 项 `test_video_compare.py` 全部真实执行）+ 前端语法检查；任何用例被跳过（输出含 `skipped=`）即失败。
+- `comfy-contract` 作业：只运行真实 ComfyUI 契约测试（`TestPhase21RealComfyContract` 3 项 + `TestPhase23RealComfyBackend` 2 项，共 5 项）；要求输出为 `Ran 5 tests` 且不含 `skipped=`，跳过任何一项或选择性收集失效即失败。该作业不改变普通单测的零跳过门禁。
 - `ui-smoke` 作业：无头 Chrome 界面冒烟（`scripts/ui_smoke/`，中英文各一遍）。
 
-任何用例被跳过都会导致作业失败。
+本地没有 ComfyUI 时，`unittest discover` 中这 5 项真实契约测试会显示为跳过（`skipped=5`，属本地无 ComfyUI 环境的预期）；发布前请用 `PYTHONPATH=<ComfyUI 根目录> python -m unittest discover -s tests -p "test_video_compare.py"` 确认它们真实执行，CI 的两个作业会强制覆盖。
 
 ## 3. 版本发布步骤
 
 1. **版本号**：更新 `pyproject.toml` 的 `version`、README 徽章与更新日志（未发布段落改为 `### vX.Y.Z（当前版本）` 并移除旧版本的“当前版本”字样）、`docs/USAGE.md` 的适用版本与对应说明（含新节点章节、章节交叉引用与迁移说明）。
-2. **检查**：运行 `python scripts/release_check.py`；如有真实 ComfyUI 环境，再运行 `python scripts/comfyui_smoke_test.py --url ...`。
+2. **检查**：运行 `python scripts/release_check.py`；如有真实 ComfyUI 环境，再运行 `python scripts/comfyui_smoke_test.py --url ...`；推送后确认 GitHub Actions `Tests` 的 `unittest`、`comfy-contract`、`ui-smoke` 三个作业全部成功（任一失败或跳过均不得发布）。
 3. **同步本机插件目录**（维护者环境）：把改动文件复制到 ComfyUI 的 `custom_nodes/eyeya-adaptive-tile/`，逐文件核对 md5 一致。
 4. **提交与标签**：
    ```bash

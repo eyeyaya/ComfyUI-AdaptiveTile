@@ -1170,6 +1170,74 @@ class TestPhase21PlanAndHelpers(unittest.TestCase):
         for value in ("matroska,webm", "avi", "mp4", "webm", "movement", "isom", "mp4,m4a", "", None):
             self.assertFalse(vp.is_exact_frame_count_container(value), msg=repr(value))
 
+    def test_effective_window_fraction_ceil_tick_boundaries(self):
+        # fraction_ceil：精确向上取整（替代 int() 向零截断）
+        self.assertEqual(vp.fraction_ceil(Fraction(500)), 500)
+        self.assertEqual(vp.fraction_ceil(Fraction(4995, 10)), 500)  # 499.5 → 500
+        self.assertEqual(int(Fraction(4995, 10)), 499)                # 旧 int() 截断会选错帧
+        self.assertEqual(vp.fraction_ceil(Fraction(499, 1)), 499)
+        self.assertEqual(vp.fraction_ceil(Fraction(-3, 2)), -1)
+        for num in range(-40, 80):
+            for den in (1, 2, 3, 4, 10, 1001):
+                value = Fraction(num, den)
+                self.assertEqual(vp.fraction_ceil(value), math.ceil(value), msg=repr(value))
+
+        # 统一有效窗口：trim 起点/终点与起点时间均为精确 Fraction
+        start_t, end_t, start_at = vp._resolve_effective_window(0.25, 0.0, Fraction(24), 0)
+        self.assertEqual(start_t, Fraction(1, 4))
+        self.assertIsNone(end_t)
+        self.assertEqual(start_at, Fraction(1, 4))
+        start_t, end_t, start_at = vp._resolve_effective_window(0.25, 0.25, Fraction(24), 3)
+        self.assertEqual(end_t, Fraction(1, 2))
+        self.assertEqual(start_at, Fraction(1, 4) + Fraction(3, 24))
+        self.assertIsNone(vp._resolve_effective_window(0.0, 0.0, Fraction(24), 0)[1])
+
+        tb = Fraction(1, 1000)
+        # ① 正好落在整数 tick：边界语义不变
+        start_pts, end_pts = vp._resolve_pts_bounds(0.0, 0.25, Fraction(12), 2, Fraction(1, 12288))
+        self.assertEqual(start_pts, 2048)  # 2/12 s = 1/6 s → 2048 tick 整数
+        self.assertEqual(end_pts, 3072)    # 0.25 s → 3072 tick 整数
+        self.assertEqual(vp._resolve_pts_bounds(0.0, 0.0, Fraction(24), 0, tb), (0, None))
+
+        # ② 起点落在两个 tick 之间：499.5 → start_pts=500，不纳入 pts=499
+        start_pts, end_pts = vp._resolve_pts_bounds(0.4995, 0.0, Fraction(24), 0, tb)
+        self.assertEqual((start_pts, end_pts), (500, None))
+        self.assertLess(499, start_pts)   # pts=499 × tb < start_time → 排除
+        self.assertGreaterEqual(500, start_pts)
+
+        # ③ 终点落在两个 tick 之间：end_pts=500，保留 pts=499、排除 pts>=500
+        start_pts, end_pts = vp._resolve_pts_bounds(0.0, 0.4995, Fraction(24), 0, tb)
+        self.assertEqual((start_pts, end_pts), (0, 500))
+        self.assertTrue(499 >= start_pts and 499 < end_pts)   # 窗口内最后一帧保留
+        self.assertFalse(500 < end_pts)                       # 终点为独占上界
+
+        # 8000 组抽样（无 trim + 带 trim 各一组）：断言与独立 math.ceil(Fraction) 一致，
+        # 且满足 start_pts - 1 < time/tb <= start_pts（不含早于起点的帧、不排除窗口内末帧）
+        fps_values = (Fraction(24000, 1001), Fraction(30000, 1001), Fraction(60000, 1001),
+                      Fraction(24), Fraction(12))
+        time_bases = (Fraction(1, 90000), Fraction(1, 1000), Fraction(1, 12288), Fraction(1, 24000))
+        checked = 0
+        for fps in fps_values:
+            for time_base in time_bases:
+                for index in range(400):
+                    for trim_start, trim_duration in ((0.0, 0.0), (0.123, 0.75)):
+                        start_pts, end_pts = vp._resolve_pts_bounds(
+                            trim_start, trim_duration, fps, index, time_base
+                        )
+                        start_time = vp._to_exact_seconds(trim_start) + Fraction(index) / fps
+                        ratio = start_time / time_base
+                        self.assertEqual(start_pts, math.ceil(ratio))
+                        self.assertTrue(start_pts - 1 < ratio <= start_pts, msg=repr(ratio))
+                        if trim_duration > 0:
+                            trim_end = vp._to_exact_seconds(trim_start) + vp._to_exact_seconds(trim_duration)
+                            end_ratio = trim_end / time_base
+                            self.assertEqual(end_pts, math.ceil(end_ratio))
+                            self.assertTrue(end_pts - 1 < end_ratio <= end_pts, msg=repr(end_ratio))
+                        else:
+                            self.assertIsNone(end_pts)
+                        checked += 1
+        self.assertEqual(checked, 16000)
+
     def test_registry_exact_type_and_streaming_unavailable(self):
         error = _assert_vp_error(
             self, "streaming_unavailable", vp.open_video_adapter, _Phase21UnregisteredVideo()
@@ -1268,18 +1336,19 @@ class TestPhase21PlanAndHelpers(unittest.TestCase):
         self.assertEqual(plan.frame_limit, 300)
 
     def test_plan_truncated_metadata_compat_vfr(self):
+        # v6：VFR 样本步骤 2 估算 total=49（实际 30 帧）；兼容公式基于 metadata total
         metadata = _phase21_metadata(
-            total_frames=31, frame_rate=Fraction(24), duration=31 / 24, total_frames_exact=False
+            total_frames=49, frame_rate=Fraction(24), duration=49 / 24, total_frames_exact=False
         )
         plan = vp.plan_preview_window(metadata, 1)
-        self.assertEqual((plan.start_index, plan.expected_frame_count), (0, 31))
-        self.assertFalse(plan.truncated)  # 0 + 31 < 31 为假：计划窗口覆盖 metadata total
+        self.assertEqual((plan.start_index, plan.expected_frame_count), (0, 49))
+        self.assertFalse(plan.truncated)  # 0 + 49 < 49 为假：计划窗口覆盖 metadata total
         self.assertTrue(plan.end_clamped)
         plan = vp.plan_preview_window(metadata, 5)
-        self.assertEqual((plan.start_index, plan.expected_frame_count), (4, 27))
+        self.assertEqual((plan.start_index, plan.expected_frame_count), (4, 45))
         self.assertTrue(plan.truncated)
         plan = vp.plan_preview_window(metadata, 30)
-        self.assertEqual((plan.start_index, plan.expected_frame_count), (29, 2))
+        self.assertEqual((plan.start_index, plan.expected_frame_count), (29, 20))
         self.assertTrue(plan.truncated)
         self.assertTrue(plan.end_clamped)
 
@@ -1508,6 +1577,18 @@ class TestPhase21StreamSourceAdapter(unittest.TestCase):
                 options={"crf": "14", "preset": "veryfast", "g": "4"},
             )
 
+            # 无 pts 流（v6 r2 规格样本：48 帧、声明平均帧率 25 fps、无时长/帧数元数据）
+            cls.raw_h264_25 = os.path.join(cls.tmp, "raw_64x48_25fps_48.h264")
+            _phase21_encode(
+                cls.raw_h264_25,
+                [_phase21_frame(i, 64, 48) for i in range(48)],
+                25,
+                codec="libx264",
+                pix_fmt="yuv420p",
+                fmt="h264",
+                options={"crf": "14", "preset": "veryfast", "g": "4"},
+            )
+
             cls.fmp4 = os.path.join(cls.tmp, "frag_64x48_12fps_10.mp4")
             _phase21_encode(
                 cls.fmp4,
@@ -1679,17 +1760,20 @@ class TestPhase21StreamSourceAdapter(unittest.TestCase):
         self.assertAlmostEqual(frames[2].time, 2 * 1001 / 24000, places=6)
 
     def test_odd_dimensions_mkv_multi_count(self):
-        adapter, metadata = self._metadata(self.odd_mkv, expect_warning="mode=packets")
+        # v6：MKV 有容器时长 → 步骤 2 估算（total=6、exact=False），不进入流式计数回退
+        with unittest.mock.patch.object(vp.logger, "warning") as warn:
+            adapter, metadata = self._metadata(self.odd_mkv)
+        self.assertFalse(warn.called, msg="MKV 步骤 2 估算不应触发流式计数回退 warning")
         self.assertEqual((metadata.width, metadata.height), (33, 25))
         self.assertEqual(metadata.container_format, "matroska,webm")
-        self.assertEqual(metadata.total_frames, 7)  # 6 帧 + 末尾刷新包
+        self.assertEqual(metadata.total_frames, 6)
         self.assertFalse(metadata.total_frames_exact)
         self.assertEqual(metadata.frame_rate, Fraction(12))
         plan = vp.plan_preview_window(metadata, 1)
-        self.assertEqual((plan.start_index, plan.expected_frame_count), (0, 7))
+        self.assertEqual((plan.start_index, plan.expected_frame_count), (0, 6))
         self.assertFalse(plan.truncated)
         frames = list(adapter.iter_frames(plan.start_index, plan.expected_frame_count))
-        self.assertEqual(len(frames), 6)  # 估算多 1 帧，实际解码 6 帧
+        self.assertEqual(len(frames), 6)
         for index, frame in enumerate(frames):
             vp.validate_frame_geometry(frame, metadata)
             self.assertEqual(frame.image_rgb.shape, (25, 33, 3))
@@ -1727,23 +1811,26 @@ class TestPhase21StreamSourceAdapter(unittest.TestCase):
             self.assertAlmostEqual(frame.time, offset / 12.0, places=6)
 
     def test_vfr_index_conversion_and_regression(self):
-        adapter, metadata = self._metadata(self.vfr, expect_warning="mode=packets")
+        # v6：MKV 走步骤 2 估算（container.duration 2.042 s × average_rate 24 → 49），不包计数
+        with unittest.mock.patch.object(vp.logger, "warning") as warn:
+            adapter, metadata = self._metadata(self.vfr)
+        self.assertFalse(warn.called, msg="VFR 步骤 2 估算不应触发流式计数回退 warning")
         self.assertEqual(metadata.container_format, "matroska,webm")
         self.assertEqual(metadata.frame_rate, Fraction(24))
-        self.assertEqual(metadata.total_frames, 31)
+        self.assertEqual(metadata.total_frames, 49)
         self.assertFalse(metadata.total_frames_exact)
         self.assertEqual(metadata.time_base, Fraction(1, 1000))
         self.assertAlmostEqual(metadata.duration, 2.042, places=6)
 
-        # preview_start=1：start_index=0，expected=31，实际解码到 EOF 得 30 帧（shortfall 1）
+        # preview_start=1：start_index=0，expected=49，实际解码到 EOF 得 30 帧（shortfall 19）
         plan = vp.plan_preview_window(metadata, 1)
-        self.assertEqual((plan.start_index, plan.expected_frame_count), (0, 31))
-        self.assertFalse(plan.truncated)  # 0 + 31 < 31 为假
+        self.assertEqual((plan.start_index, plan.expected_frame_count), (0, 49))
+        self.assertFalse(plan.truncated)  # 0 + 49 < 49 为假
         self.assertTrue(plan.end_clamped)
         frames = list(adapter.iter_frames(plan.start_index, plan.expected_frame_count))
         self.assertEqual(len(frames), 30)
-        self.assertEqual(plan.expected_frame_count - len(frames), 1)
-        # payload 兼容语义：按实际 frame_count 计算 0 + 30 < 31 → True（不代表存在未预览帧）
+        self.assertEqual(plan.expected_frame_count - len(frames), 19)
+        # payload 兼容语义：按实际 frame_count 计算 0 + 30 < 49 → True（不代表存在未预览帧）
         self.assertTrue(0 + len(frames) < metadata.total_frames)
         self.assertEqual((frames[0].pts, frames[0].time), (125, 0.125))
         self.assertAlmostEqual(frames[-1].time, 2.0, places=6)
@@ -1751,16 +1838,18 @@ class TestPhase21StreamSourceAdapter(unittest.TestCase):
         for frame in frames:
             vp.validate_frame_geometry(frame, metadata)
 
+        # v6 r2：start_pts 向上取整（4/24 → ceil(166.67)=167；14/24 → ceil(583.33)=584；
+        # 29/24 → ceil(1208.33)=1209），因此首帧为 167/625/1292，实际产出 29/22/12 帧
         cases = (
-            (5, 4, 27, 167, 0.167),
-            (15, 14, 17, 583, 0.583),
-            (30, 29, 2, 1208, 1.208),
+            (5, 4, 45, 29, 167, 0.167),
+            (15, 14, 35, 22, 625, 0.625),
+            (30, 29, 20, 12, 1292, 1.292),
         )
-        for preview_start, start_index, produced, first_pts, first_time in cases:
+        for preview_start, start_index, expected, produced, first_pts, first_time in cases:
             with self.subTest(preview_start=preview_start):
                 plan = vp.plan_preview_window(metadata, preview_start)
                 self.assertEqual(plan.start_index, start_index)
-                self.assertEqual(plan.expected_frame_count, produced)
+                self.assertEqual(plan.expected_frame_count, expected)
                 self.assertTrue(plan.truncated)
                 frames = list(adapter.iter_frames(plan.start_index, plan.expected_frame_count))
                 self.assertEqual(len(frames), produced)
@@ -1768,11 +1857,48 @@ class TestPhase21StreamSourceAdapter(unittest.TestCase):
                 self.assertEqual(frames[0].pts, first_pts)
                 self.assertAlmostEqual(frames[0].time, first_time, places=6)
 
+    def test_vfr_trim_window_uses_same_effective_window(self):
+        # v6：trim 终点同时约束计数与帧产出（VFR 样本 tb=1/1000，首 pts=125）
+        with unittest.mock.patch.object(vp.logger, "warning") as warn:
+            adapter, metadata = self._metadata(self.vfr, trim=(0.0, 1.0))
+        self.assertFalse(warn.called)
+        self.assertAlmostEqual(metadata.duration, 1.0, places=6)
+        self.assertEqual(metadata.total_frames, 24)  # round(1.0 × 24) 估算，非包计数
+        self.assertFalse(metadata.total_frames_exact)
+        plan = vp.plan_preview_window(metadata, 1)
+        self.assertEqual((plan.start_index, plan.expected_frame_count), (0, 24))
+        frames = list(adapter.iter_frames(plan.start_index, plan.expected_frame_count))
+        self.assertEqual(len(frames), 14)
+        self.assertEqual((frames[0].pts, frames[0].time), (125, 0.125))
+        self.assertEqual((frames[-1].pts, frames[-1].time), (917, 0.917))
+        self.assertTrue(all(frame.pts < 1000 for frame in frames))
+        for frame in frames:
+            vp.validate_frame_geometry(frame, metadata)
+
+        with unittest.mock.patch.object(vp.logger, "warning") as warn2:
+            adapter2, metadata2 = self._metadata(self.vfr, trim=(0.25, 0.25))
+        self.assertFalse(warn2.called)
+        self.assertAlmostEqual(metadata2.duration, 0.25, places=6)
+        self.assertEqual(metadata2.total_frames, 6)
+        self.assertFalse(metadata2.total_frames_exact)
+        frames2 = list(adapter2.iter_frames(0, 6))
+        self.assertEqual([frame.pts for frame in frames2], [292, 333, 375, 458])
+        # VideoFrame.time = pts × time_base − trim_start（REV-4）：0.292..0.458 − 0.25
+        for offset, frame in enumerate(frames2):
+            self.assertEqual(frame.source_index, offset)
+            self.assertAlmostEqual(
+                frame.time, [292, 333, 375, 458][offset] / 1000.0 - 0.25, places=6
+            )
+
     def test_nonzero_pts_time_basis(self):
-        adapter, metadata = self._metadata(self.nonzero, expect_warning="mode=packets")
+        # R22（v6 裁定）：time 为源时间轴时间戳 − trim 起点，不保证未 trim 首帧为 0
+        with unittest.mock.patch.object(vp.logger, "warning") as warn:
+            adapter, metadata = self._metadata(self.nonzero)
+        self.assertFalse(warn.called, msg="非零 pts MKV 走步骤 2 估算，不应进入计数回退")
         self.assertEqual(metadata.trim_start, 0.0)
         self.assertEqual(metadata.time_base, Fraction(1, 1000))
         self.assertFalse(metadata.total_frames_exact)
+        self.assertEqual(metadata.total_frames, 30)  # container.duration 1.25 s × 24 估算
         frames = list(adapter.iter_frames(0, 3))
         self.assertEqual(len(frames), 3)
         # 实测：首帧 pts=1000（= 1.0 s，对应容器 start_time=1.0），时间轴原点非零
@@ -1785,8 +1911,11 @@ class TestPhase21StreamSourceAdapter(unittest.TestCase):
         self.assertAlmostEqual(frames[1].time, 1.042, places=6)
 
         # trim_start 与 pts 使用同一时间基准：time = pts×time_base − trim_start，不出现负偏移
-        trimmed, metadata_trimmed = self._metadata(self.nonzero, trim=(0.5, 0.0))
+        with unittest.mock.patch.object(vp.logger, "warning") as warn_trim:
+            trimmed, metadata_trimmed = self._metadata(self.nonzero, trim=(0.5, 0.0))
+        self.assertFalse(warn_trim.called)
         self.assertEqual(metadata_trimmed.trim_start, 0.5)
+        self.assertEqual(metadata_trimmed.total_frames, 18)  # (1.25 − 0.5) × 24 估算
         trim_frames = list(trimmed.iter_frames(0, 2))
         self.assertEqual(len(trim_frames), 2)
         first = trim_frames[0]
@@ -1870,13 +1999,158 @@ class TestPhase21StreamSourceAdapter(unittest.TestCase):
             error = _assert_vp_error(self, "invalid_video", self._adapter(self.raw_h264).metadata)
         self.assertIn("没有有效帧", str(error))
 
-        # 解复用包计数路径（有容器时长但无 stream.frames/duration）异常 → metadata_failed / stream_count_failed
-        with unittest.mock.patch.object(
-            vp.StreamSourceAdapter, "_count_packets_compat", side_effect=RuntimeError("demux boom")
-        ):
-            error = _assert_vp_error(self, "metadata_failed", self._adapter(self.vfr).metadata)
+        # v6 REV-3：包计数兼容分支已彻底删除，不再存在包计数路径
+        self.assertFalse(hasattr(vp.StreamSourceAdapter, "_count_packets_compat"))
+
+    def test_raw_h264_no_pts_synthetic_timeline_and_trim(self):
+        # raw H.264（无 pts、source_duration None）：整段合成时间轴 t_k = k / frame_rate
+        adapter, metadata = self._metadata(self.raw_h264_25, expect_warning="mode=frames")
+        self.assertEqual(metadata.container_format, "h264")
+        self.assertEqual(metadata.frame_rate, Fraction(25))
+        self.assertEqual(metadata.total_frames, 48)
+        self.assertTrue(metadata.total_frames_exact)
+        self.assertAlmostEqual(metadata.duration, 48 / 25, places=6)
+
+        frames = list(adapter.iter_frames(0, 60))
+        self.assertEqual(len(frames), 48)
+        for index, frame in enumerate(frames):
+            vp.validate_frame_geometry(frame, metadata)
+            self.assertEqual(frame.source_index, index)
+            self.assertIsNone(frame.pts)
+            self.assertIsNone(frame.time)
+        # preview_start 偏移在合成时间轴上同样生效（k >= start_index）
+        offset = list(adapter.iter_frames(10, 5))
+        self.assertEqual([frame.source_index for frame in offset], [10, 11, 12, 13, 14])
+
+        # trim=(0, 1.0)：metadata.duration 来自 trim_duration，但 source_duration is None，
+        # 不进入步骤 2 估算，仍走步骤 3 合成时间轴计数 → total=25（k=0..24）、exact=True
+        trimmed, metadata_trim = self._metadata(
+            self.raw_h264_25, trim=(0.0, 1.0), expect_warning="mode=frames"
+        )
+        self.assertAlmostEqual(metadata_trim.duration, 1.0, places=6)
+        self.assertEqual(metadata_trim.total_frames, 25)
+        self.assertTrue(metadata_trim.total_frames_exact)  # 非 round(1.0 × 25) 估算
+        plan = vp.plan_preview_window(metadata_trim, 1)
+        self.assertEqual((plan.start_index, plan.expected_frame_count), (0, 25))
+        trimmed_frames = list(trimmed.iter_frames(0, 30))  # 请求超过 trim 窗口：在 t=1.0 停止
+        self.assertEqual(len(trimmed_frames), 25)
+        for frame in trimmed_frames:
+            self.assertIsNone(frame.pts)
+            self.assertIsNone(frame.time)
+            vp.validate_frame_geometry(frame, metadata_trim)
+
+        # trim=(0.5, 0.5)：只产出 t ∈ [0.5, 1.0) 的帧（k=13..24，共 12 帧）
+        half, metadata_half = self._metadata(
+            self.raw_h264_25, trim=(0.5, 0.5), expect_warning="mode=frames"
+        )
+        self.assertAlmostEqual(metadata_half.duration, 0.5, places=6)
+        self.assertEqual(metadata_half.total_frames, 12)
+        self.assertTrue(metadata_half.total_frames_exact)
+        half_frames = list(half.iter_frames(0, 30))
+        self.assertEqual(len(half_frames), 12)
+        for frame in half_frames:
+            self.assertIsNone(frame.pts)
+            self.assertIsNone(frame.time)
+
+    def test_missing_pts_mid_stream_raises_without_axis_switch(self):
+        import av as av_module
+
+        class _FakePacket:
+            def __init__(self, frames):
+                self._frames = frames
+
+            def decode(self):
+                return list(self._frames)
+
+        class _FakeStream:
+            time_base = Fraction(1, 1000)
+            thread_type = None
+
+        class _FakeContainer:
+            """桩接解码帧序列的假容器：batches 为 [(frame_index, pts | None), ...] 列表。"""
+
+            def __init__(self, frame_batches):
+                self.streams = types.SimpleNamespace(video=[_FakeStream()])
+                batches = []
+                for batch in frame_batches:
+                    batch_frames = []
+                    for index, pts in batch:
+                        frame = av_module.VideoFrame.from_ndarray(
+                            _phase21_frame(index, 64, 48), format="rgb24"
+                        )
+                        frame.pts = None if pts is None else int(pts)
+                        batch_frames.append(frame)
+                    batches.append(batch_frames)
+                self._batches = batches
+                self.closed = False
+
+            def demux(self, stream):
+                for frames in self._batches:
+                    yield _FakePacket(frames)
+
+            def close(self):
+                self.closed = True
+
+        metadata = _phase21_metadata(
+            width=64,
+            height=48,
+            decoded_width=64,
+            decoded_height=48,
+            total_frames=10,
+            total_frames_exact=False,
+            frame_rate=Fraction(24),
+            trim_start=0.0,
+            trim_duration=0.0,
+        )
+        source = self.base
+
+        # ① 首帧有 pts、第 3 帧 pts=None：iter_frames 抛 decode_failed / missing_pts_mid_stream，
+        # 不产出该帧及后续帧，不回退 k / fps
+        fake = _FakeContainer([[(0, 0)], [(1, 42)], [(2, None)], [(3, 125)]])
+        adapter = self._adapter(source)
+        adapter._metadata = metadata
+        with unittest.mock.patch("av.open", return_value=fake):
+            generator = adapter.iter_frames(0, 5)
+            first = next(generator)
+            second = next(generator)
+            self.assertEqual((first.source_index, first.pts), (0, 0))
+            self.assertEqual((second.source_index, second.pts), (1, 42))
+            error = _assert_vp_error(self, "decode_failed", next, generator)
+            self.assertEqual(error.details.get("reason"), "missing_pts_mid_stream")
+            self.assertIn("视频帧缺失 PTS", str(error))
+            generator.close()
+        self.assertTrue(fake.closed)
+
+        # ② metadata() 步骤 3 计数路径对同一样本 → metadata_failed / stream_count_failed，
+        # 不返回部分计数（这里直接走 _stream_count_frames 的同一样本与包装逻辑）
+        fake2 = _FakeContainer([[(0, 0)], [(1, 42)], [(2, None)], [(3, 125)]])
+        adapter2 = self._adapter(source)
+        with unittest.mock.patch("av.open", return_value=fake2):
+            error = _assert_vp_error(
+                self,
+                "metadata_failed",
+                adapter2._stream_count_frames,
+                source,
+                0.0,
+                0.0,
+                Fraction(24),
+            )
         self.assertEqual(error.details.get("reason"), "stream_count_failed")
-        self.assertIn("demux boom", str(error))
+        self.assertIn("流式帧计数失败", str(error))
+        self.assertIn("视频帧缺失 PTS", str(error))
+        self.assertTrue(fake2.closed)
+
+        # ③ 首帧 pts=None 的合成时间轴样本即使后续帧有 pts 也按合成时间轴整段处理（不切换）
+        fake3 = _FakeContainer([[(0, None)], [(1, 42)], [(2, 83)], [(3, 125)]])
+        adapter3 = self._adapter(source)
+        adapter3._metadata = metadata
+        with unittest.mock.patch("av.open", return_value=fake3):
+            frames = list(adapter3.iter_frames(0, 4))
+        self.assertEqual(len(frames), 4)
+        for index, frame in enumerate(frames):
+            self.assertEqual(frame.source_index, index)
+            self.assertIsNone(frame.pts)
+            self.assertIsNone(frame.time)
 
     def test_interface_missing_or_invalid_errors(self):
         def expect(stub, code, reason, cause_type=None):
@@ -2002,6 +2276,123 @@ class TestPhase21StreamSourceAdapter(unittest.TestCase):
             self.assertFalse(os.path.exists(broken))
         finally:
             shutil.rmtree(work, ignore_errors=True)
+
+    def test_generator_releases_previous_frame_buffers(self):
+        # REV-9：_generate_frames 在 yield 后释放上一帧全部局部引用（帧/RGB/Alpha），
+        # 请求下一帧前不保留上一帧输出缓冲。
+        adapter = self._adapter(self.alpha_mov)
+        self.assertTrue(adapter.metadata().has_alpha)
+        generator = adapter.iter_frames(0, 4)
+        first = next(generator)
+        self.assertIsNotNone(first.alpha)
+        previous_refs = (
+            weakref.ref(first),
+            weakref.ref(first.image_rgb),
+            weakref.ref(first.alpha),
+        )
+        del first
+        second = next(generator)
+        gc.collect()
+        for ref in previous_refs:
+            self.assertIsNone(ref())
+        self.assertEqual(second.source_index, 1)
+        frames = list(generator)
+        self.assertEqual(len(frames), 2)
+
+    def test_generate_frames_releases_raw_frame_and_rgba_buffer(self):
+        # REV-9：_generate_frames 跨 yield 释放 raw_frame 与 RGBA 整帧缓冲 array。
+        metadata = _phase21_metadata(
+            width=8,
+            height=6,
+            decoded_width=8,
+            decoded_height=6,
+            total_frames=2,
+            total_frames_exact=True,
+            frame_rate=Fraction(12),
+            has_alpha=True,
+        )
+
+        class _RawFormat:
+            components = [types.SimpleNamespace(is_alpha=True)]
+
+        class _FakeRawFrame:
+            def __init__(self, index, tracker):
+                self.pts = index * 1000
+                self.format = _RawFormat()
+                self._index = index
+                self._tracker = tracker
+
+            def to_ndarray(self, format=None):
+                rgba = np.zeros((6, 8, 4), dtype=np.uint8)
+                rgba[..., 0] = self._index * 30
+                rgba[..., 3] = 255
+                self._tracker.append(weakref.ref(rgba))
+                return rgba
+
+        refs = []
+
+        def fake_raw_frames(*args, **kwargs):
+            for index in range(2):
+                raw = _FakeRawFrame(index, refs)
+                refs.append(weakref.ref(raw))
+                yield raw, Fraction(1, 1000)
+
+        adapter = vp.StreamSourceAdapter(types.SimpleNamespace(get_stream_source=lambda: "fake.mp4",
+                                                               get_active_trim_window=lambda: (0.0, 0.0),
+                                                               get_active_crop_rect=lambda: None))
+        adapter._metadata = metadata
+        with unittest.mock.patch.object(vp, "_iter_source_raw_frames", side_effect=fake_raw_frames):
+            generator = adapter.iter_frames(0, 2)
+            first = next(generator)
+            self.assertEqual(first.source_index, 0)
+            self.assertIsNotNone(first.alpha)
+            first_ref = weakref.ref(first)
+            del first
+            second = next(generator)
+            gc.collect()
+            self.assertIsNone(first_ref())
+            # 第一次迭代的原始帧与 RGBA 缓冲均已释放（第二次迭代仍有各自的新对象）
+            self.assertIsNone(refs[0]())
+            self.assertIsNone(refs[1]())
+            self.assertEqual(second.source_index, 1)
+            generator.close()
+
+    def test_closed_bytesio_maps_to_metadata_failed(self):
+        # REV-13：已关闭 BytesIO 的 seek(0) 映射为 metadata_failed / unsupported_stream_source
+        import av as av_module
+
+        stream = io.BytesIO(b"closed")
+        stream.close()
+        adapter = self._adapter(stream)
+        error = _assert_vp_error(self, "metadata_failed", adapter.metadata)
+        self.assertEqual(error.details.get("reason"), "unsupported_stream_source")
+        self.assertIn("BytesIO", str(error))
+
+        error2 = _assert_vp_error(
+            self, "metadata_failed", vp._open_source_container, av_module, stream
+        )
+        self.assertEqual(error2.details.get("reason"), "unsupported_stream_source")
+
+        # 首流访问异常时关闭容器并向上传播
+        class _BadStreams:
+            @property
+            def video(self):
+                raise RuntimeError("streams boom")
+
+        class _FakeContainer:
+            def __init__(self):
+                self.streams = _BadStreams()
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        fake = _FakeContainer()
+        fake_av = types.SimpleNamespace(open=lambda *a, **k: fake)
+        with self.assertRaises(RuntimeError) as ctx:
+            vp._open_source_container(fake_av, "fake.mp4")
+        self.assertIn("streams boom", str(ctx.exception))
+        self.assertTrue(fake.closed)
 
     def test_open_video_adapter_with_registered_stream_type(self):
         try:
@@ -2358,6 +2749,55 @@ class TestPhase21ComponentsAdapter(unittest.TestCase):
         self.assertIsNone(refs[1]())
         self.assertIsNone(refs[2]())
         self.assertEqual(calls, [])
+
+    def test_adapter_does_not_hold_input_tensors_and_close_clears_refs(self):
+        # REV-10：metadata() 只用局部引用（不写入实例字段）；iter_frames 生成器内按需
+        # get_components() 并在 finally 释放；close() 幂等并清空缓存引用；无未使用字段。
+        refs = []
+
+        def get_components():
+            images = _phase21_components_images(3, 8, 8, dtype="uint8", seed=61)
+            alpha = _phase21_components_images(3, 8, 8, channels=1, dtype="uint8", seed=62)[..., 0]
+            refs.append((weakref.ref(images), weakref.ref(alpha)))
+            return types.SimpleNamespace(images=images, alpha=alpha, frame_rate=12)
+
+        video = types.SimpleNamespace(get_components=get_components)
+        adapter = vp.ComponentsAdapter(video)
+        metadata = adapter.metadata()
+        self.assertEqual(metadata.total_frames, 3)
+        gc.collect()
+        self.assertEqual(len(refs), 1)
+        self.assertIsNone(refs[0][0]())
+        self.assertIsNone(refs[0][1]())
+        for field in ("_images", "_alpha", "_rgb_kind", "_alpha_kind", "_fps", "_alpha_mode"):
+            self.assertFalse(hasattr(adapter, field), field)
+
+        generator = adapter.iter_frames(0, 3)
+        first = next(generator)
+        self.assertEqual(len(refs), 2)
+        frame_ref = weakref.ref(first)
+        rgb_ref = weakref.ref(first.image_rgb)
+        alpha_ref = weakref.ref(first.alpha)
+        del first
+        second = next(generator)
+        gc.collect()
+        self.assertIsNone(frame_ref())
+        self.assertIsNone(rgb_ref())
+        self.assertIsNone(alpha_ref())
+        # iter_frames 生成器存活期间允许按需持有输入引用
+        self.assertIsNotNone(refs[1][0]())
+        generator.close()
+        del second
+        gc.collect()
+        self.assertIsNone(refs[1][0]())
+        self.assertIsNone(refs[1][1]())
+
+        adapter.close()
+        adapter.close()  # 幂等
+        self.assertIsNone(adapter._video)
+        self.assertIsNone(adapter._metadata)
+        closed_error = _assert_vp_error(self, "metadata_failed", adapter.metadata)
+        self.assertEqual(closed_error.details.get("reason"), "components_unavailable")
 
     def test_long_sequence_rss_subprocess(self):
         script = textwrap.dedent(
@@ -2742,20 +3182,20 @@ class TestPhase23VideoIntegration(unittest.TestCase):
 
     @unittest.skipUnless(ENCODER_OK, f"需要 PyAV / libx264：{ENCODER_REASON}")
     def test_vfr_payload_compat_and_total_frames_exact(self):
-        # 估算 total=31 但实际只有 30 帧（读至 EOF）：truncated 兼容公式为 True，
+        # v6：VFR 样本估算 total=49 但实际只有 30 帧（读至 EOF）：truncated 兼容公式为 True，
         # 但 shortfall_reason=end_of_stream 且 total_frames_exact=False，不代表仍有未预览帧。
-        video = FakeVideo(_make_frames(30, 8, 8), 12, total_frames=31, total_frames_exact=False)
+        video = FakeVideo(_make_frames(30, 8, 8), 12, total_frames=49, total_frames_exact=False)
         result = self.node.compare(video_a=[video])
         side = self._payload(result)["a"]
         self.assertEqual(side["kind"], "video")
         self.assertEqual(side["frame_count"], 30)
-        self.assertEqual(side["expected_frame_count"], 31)
+        self.assertEqual(side["expected_frame_count"], 49)
         self.assertEqual(side["decoded_frame_count"], 30)
         self.assertEqual(side["trimmed_tail_frames"], 0)
-        self.assertEqual(side["shortfall_frames"], 1)
+        self.assertEqual(side["shortfall_frames"], 19)
         self.assertEqual(side["shortfall_reason"], "end_of_stream")
         self.assertFalse(side["total_frames_exact"])
-        self.assertTrue(side["truncated"])  # 0 + 30 < 31
+        self.assertTrue(side["truncated"])  # 0 + 30 < 49
         self.assertEqual(side["duration"], round(30 / 12, 6))
         self.assertIs(result["result"][0][0], video)
         self.assertEqual(video.get_components_calls, 0)
@@ -2962,6 +3402,80 @@ class TestPhase23VideoIntegration(unittest.TestCase):
         self.assertEqual(payload["kind"], "image")
         self.assertEqual(sum(1 for e in ok_video.events if e == ("A", "close")), 1)
         self.assertEqual(sum(1 for e in ok_video.events if e == ("A", "iter_close")), 1)
+
+
+    def test_composited_frames_releases_previous_frame_before_next(self):
+        # REV-9：composited_frames() 在 yield rgb 后、请求下一帧前释放上一帧引用。
+        metadata = _phase21_metadata(
+            width=8,
+            height=6,
+            decoded_width=8,
+            decoded_height=6,
+            total_frames=3,
+            total_frames_exact=True,
+            frame_rate=Fraction(12),
+        )
+
+        class _SourceVideo:
+            pass
+
+        class _LifecycleAdapter(vp.VideoFrameAdapter):
+            def __init__(self, video):
+                self.video = video
+                self.previous_alive = []
+                self.closed = False
+
+            def metadata(self):
+                return metadata
+
+            def iter_frames(self, start_index, count):
+                def gen():
+                    previous_ref = None
+                    for offset in range(int(count)):
+                        if previous_ref is not None:
+                            gc.collect()
+                            self.previous_alive.append(previous_ref() is not None)
+                        frame = vp.VideoFrame(
+                            image_rgb=np.full((6, 8, 3), offset * 40, dtype=np.uint8),
+                            alpha=None,
+                            width=8,
+                            height=6,
+                            source_index=start_index + offset,
+                            pts=start_index + offset,
+                            time=float(start_index + offset) / 12.0,
+                        )
+                        previous_ref = weakref.ref(frame)
+                        yield frame
+                        frame = None
+
+                return gen()
+
+            def close(self):
+                self.closed = True
+
+        adapter = _LifecycleAdapter(_SourceVideo())
+        consumed = []
+
+        def fake_build_stream(frames, side, fps, **kwargs):
+            for rgb in frames:
+                consumed.append(rgb.shape)
+            return {
+                "kind": "video",
+                "filename": "fake.mp4",
+                "subfolder": "",
+                "type": "temp",
+                "frame_count": len(consumed),
+            }
+
+        with unittest.mock.patch.object(vp, "open_video_adapter", return_value=adapter), \
+                unittest.mock.patch.object(
+                    vp.media_preview, "build_window_media_stream", side_effect=fake_build_stream
+                ):
+            payload = vp.build_video_side_preview(_SourceVideo(), "a", 1)
+        self.assertEqual(payload["kind"], "video")
+        self.assertEqual(consumed, [(6, 8, 3)] * 3)
+        self.assertEqual(adapter.previous_alive, [False, False])
+        self.assertTrue(adapter.closed)
 
 
 @unittest.skipUnless(

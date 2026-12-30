@@ -1124,6 +1124,86 @@ class TestEncodeRgb24Sequence(unittest.TestCase):
         self.assertIn("close boom", str(ctx.exception.__cause__))
         self.assertFalse(os.path.exists(output))
 
+    def test_failure_explicitly_closes_frame_iterator(self):
+        events = []
+
+        class _TrackingIterator:
+            def __init__(self, items):
+                self._items = list(items)
+                self._index = 0
+                self.closed = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self._index >= len(self._items):
+                    raise StopIteration
+                item = self._items[self._index]
+                self._index += 1
+                return item
+
+            def close(self):
+                self.closed = True
+                events.append("iterator_close")
+                raise RuntimeError("iter close boom")
+
+        good = np.zeros((4, 6, 3), dtype=np.uint8)
+        iterator = _TrackingIterator([good, np.zeros((4, 6, 3), dtype=np.float32)])
+        output = os.path.join(self.temp_dir, "iter_close.mp4")
+
+        def container_wrapper(real):
+            return _RecordingContainer(real, on_close=lambda stats: events.append("container_close"))
+
+        with _patch_av_open(container_wrapper):
+            with self.assertLogs(mp.logger, level="WARNING") as logs:
+                with self.assertRaises(mp.EncodeError) as ctx:
+                    mp.encode_rgb24_sequence(iterator, output, 12, 6, 4)
+        # REV-6：失败清理中显式关闭帧迭代器（容器关闭、半成品删除之后）；关闭异常只记
+        # warning，不覆盖原始 EncodeError。
+        self.assertTrue(iterator.closed)
+        self.assertIn("dtype", str(ctx.exception))
+        self.assertNotIn("iter close boom", str(ctx.exception))
+        self.assertIn("iter close boom", "\n".join(logs.output))
+        self.assertIn("iterator_close", events)
+        self.assertIn("container_close", events)
+        self.assertLess(events.index("container_close"), events.index("iterator_close"))
+        self.assertFalse(os.path.exists(output))
+
+        # 帧源异常同样在清理中显式关闭迭代器并原样传播
+        class _SourceError(Exception):
+            pass
+
+        source_error = _SourceError("source boom")
+
+        class _RaisingIterator:
+            def __init__(self):
+                self.step = 0
+                self.closed = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                self.step += 1
+                if self.step == 1:
+                    return good
+                raise source_error
+
+            def close(self):
+                self.closed = True
+                events.append("source_iterator_close")
+
+        raising = _RaisingIterator()
+        output2 = os.path.join(self.temp_dir, "source_iter_close.mp4")
+        with _patch_av_open(lambda real: _RecordingContainer(real)):
+            with self.assertRaises(_SourceError) as ctx2:
+                mp.encode_rgb24_sequence(raising, output2, 12, 6, 4)
+        self.assertIs(ctx2.exception, source_error)
+        self.assertTrue(raising.closed)
+        self.assertIn("source_iterator_close", events)
+        self.assertFalse(os.path.exists(output2))
+
 
 @unittest.skipIf(np is None or _av is None, "需要 numpy / PyAV（ComfyUI 自带依赖）")
 class TestBuildWindowMediaStream(unittest.TestCase):
@@ -1221,7 +1301,7 @@ class TestBuildWindowMediaStream(unittest.TestCase):
                 "truncated", "mixed_sizes", "total_frames_exact",
             },
         )
-        self.assertEqual(payload["side"] if "side" in payload else "b", "b")
+        self.assertNotIn("side", payload)  # payload 不输出 side 字段（REV-11：删除恒真断言）
         self.assertEqual((payload["width"], payload["height"]), (6, 4))
         self.assertEqual((payload["source_width"], payload["source_height"]), (6, 4))
         self.assertFalse(payload["downscaled"])
@@ -1695,6 +1775,169 @@ class TestBuildWindowMediaStream(unittest.TestCase):
         self.assertEqual((payload["start"], payload["total"]), (2, 3))
         self.assertTrue(payload["truncated"])
         self.assertEqual(closed, [True])
+
+    def test_encode_failure_closes_frame_source_before_fallback_png(self):
+        events = []
+        frames = [_rgb_plane(4, 6, r, g, b) for r, g, b in ((30, 130, 250), (100, 30, 200), (240, 10, 90))]
+
+        class _TrackingIterator:
+            def __init__(self, items):
+                self._items = list(items)
+                self._index = 0
+                self.closed = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self._index >= len(self._items):
+                    raise StopIteration
+                item = self._items[self._index]
+                self._index += 1
+                return item
+
+            def close(self):
+                self.closed = True
+                events.append("source_close")
+                raise RuntimeError("iter close boom")
+
+        iterator = _TrackingIterator(frames)
+        real_save_png = mp._save_png
+
+        def recording_save_png(*args, **kwargs):
+            events.append("save_png")
+            return real_save_png(*args, **kwargs)
+
+        def stream_wrapper(real):
+            def on_encode(stats, is_frame):
+                if is_frame and stats["frame_calls"] == 2:
+                    raise RuntimeError("encoder boom")
+
+            return _RecordingStream(real, on_encode=on_encode)
+
+        def container_wrapper(real):
+            return _RecordingContainer(real, stream_wrapper=stream_wrapper)
+
+        with _patch_av_open(container_wrapper), \
+                unittest.mock.patch.object(mp, "_save_png", side_effect=recording_save_png):
+            with self.assertLogs(mp.logger, level="WARNING") as logs:
+                payload = mp.build_window_media_stream(
+                    iterator, "a", 24, total=3, total_frames_exact=True,
+                    start=0, width=6, height=4, expected_frame_count=3,
+                    temp_dir=self.temp_dir,
+                )
+        # REV-6：降级 PNG 保存前必须先显式关闭帧源迭代器（不依赖 GC）；关闭异常只记
+        # warning，不改变 fallback.code。
+        self.assertEqual(payload["kind"], "image")
+        self.assertEqual(payload["fallback"]["code"], "encode_failed")
+        self.assertTrue(iterator.closed)
+        self.assertIn("source_close", events)
+        self.assertIn("save_png", events)
+        self.assertLess(events.index("source_close"), events.index("save_png"))
+        self.assertIn("iter close boom", "\n".join(logs.output))
+        self.assertEqual([n for n in os.listdir(self.temp_dir) if n.endswith(".mp4")], [])
+        with Image.open(os.path.join(self.temp_dir, payload["filename"])) as saved:
+            self.assertEqual(saved.convert("RGB").getpixel((0, 0)), (30, 130, 250))
+
+    def test_encoder_missing_closes_frame_source_before_fallback_png(self):
+        events = []
+
+        class _TrackingIterator:
+            def __init__(self, items):
+                self._items = list(items)
+                self._index = 0
+                self.closed = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if self._index >= len(self._items):
+                    raise StopIteration
+                item = self._items[self._index]
+                self._index += 1
+                return item
+
+            def close(self):
+                self.closed = True
+                events.append("source_close")
+
+        iterator = _TrackingIterator([_rgb_plane(4, 6, 10, 20, 30), _rgb_plane(4, 6, 40, 50, 60)])
+        real_save_png = mp._save_png
+
+        def recording_save_png(*args, **kwargs):
+            events.append("save_png")
+            return real_save_png(*args, **kwargs)
+
+        with unittest.mock.patch.object(mp, "probe_encoder", return_value=(False, "missing")), \
+                unittest.mock.patch.object(mp, "_save_png", side_effect=recording_save_png):
+            with self.assertLogs(mp.logger, level="WARNING"):
+                payload = mp.build_window_media_stream(
+                    iterator, "a", 24, total=2, total_frames_exact=False,
+                    start=1, width=6, height=4, expected_frame_count=1,
+                    temp_dir=self.temp_dir,
+                )
+        self.assertEqual(payload["kind"], "image")
+        self.assertEqual(payload["fallback"]["code"], "encoder_missing")
+        self.assertTrue(iterator.closed)
+        self.assertLess(events.index("source_close"), events.index("save_png"))
+
+    def test_save_png_cleans_partial_file_and_cleanup_failure_warns(self):
+        array = np.zeros((4, 6, 3), dtype=np.uint8)
+
+        class _PartialImage:
+            def save(self, path, format=None, compress_level=None):
+                with open(path, "wb") as handle:
+                    handle.write(b"partial-png")
+                raise OSError("disk full")
+
+        with unittest.mock.patch.object(mp.Image, "fromarray", return_value=_PartialImage()):
+            with self.assertRaises(OSError) as ctx:
+                mp._save_png(array, self.temp_dir, "a", "tok")
+        self.assertIn("disk full", str(ctx.exception))
+        self.assertEqual(os.listdir(self.temp_dir), [])
+
+        # 清理半成品本身失败只记 warning，原始 OSError 保持
+        with unittest.mock.patch.object(mp.Image, "fromarray", return_value=_PartialImage()), \
+                unittest.mock.patch.object(mp.os.path, "exists", return_value=True), \
+                unittest.mock.patch.object(mp.os, "remove", side_effect=OSError("remove boom")):
+            with self.assertLogs(mp.logger, level="WARNING") as logs:
+                with self.assertRaises(OSError) as ctx2:
+                    mp._save_png(array, self.temp_dir, "a", "tok2")
+        self.assertIn("disk full", str(ctx2.exception))
+        self.assertIn("remove boom", "\n".join(logs.output))
+
+    def test_remove_quietly_logs_warning_on_failure(self):
+        target = os.path.join(self.temp_dir, "exists.tmp")
+        with open(target, "wb") as handle:
+            handle.write(b"x")
+        with unittest.mock.patch.object(mp.os, "remove", side_effect=OSError("remove boom")):
+            with self.assertLogs(mp.logger, level="WARNING") as logs:
+                self.assertIsNone(mp._remove_quietly(target))
+        self.assertIn("remove boom", "\n".join(logs.output))
+        self.assertTrue(os.path.exists(target))
+
+    def test_fallback_png_partial_write_cleans_and_returns_error_payload(self):
+        frames = [_rgb_plane(4, 6, 10, 20, 30), _rgb_plane(4, 6, 40, 50, 60)]
+
+        class _PartialImage:
+            def save(self, path, format=None, compress_level=None):
+                with open(path, "wb") as handle:
+                    handle.write(b"partial")
+                raise OSError("disk full")
+
+        with unittest.mock.patch.object(mp, "probe_encoder", return_value=(False, "missing")), \
+                unittest.mock.patch.object(mp.Image, "fromarray", return_value=_PartialImage()):
+            with self.assertLogs(mp.logger, level="WARNING"):
+                payload = mp.build_window_media_stream(
+                    iter(frames), "a", 24, total=2, total_frames_exact=False,
+                    start=1, width=6, height=4, expected_frame_count=1,
+                    temp_dir=self.temp_dir,
+                )
+        self.assertEqual(payload["kind"], "error")
+        self.assertEqual(payload["code"], "encoder_missing")
+        self.assertEqual(payload["message"], "Video preview unavailable")
+        self.assertEqual(os.listdir(self.temp_dir), [])
 
 
 if __name__ == "__main__":

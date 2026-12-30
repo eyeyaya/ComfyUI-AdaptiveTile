@@ -20,16 +20,27 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Check out ComfyUI at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: Comfy-Org/ComfyUI
+          ref: cf82f2ac9899a04303c1b7cdbbfb17e5c74d0733
+          path: ComfyUI
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install dependencies (CPU torch, numpy, Pillow, PyAV)
+      - name: Install dependencies (CPU torch + ComfyUI import chain)
         run: |
           python -m pip install --upgrade pip
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install numpy pillow av
+          # 固定 ComfyUI 提交 cf82f2ac9 的最小导入链依赖（与 comfy-contract 作业一致）；
+          # 全量测试含 5 项真实 ComfyUI 契约测试，缺少 ComfyUI 会触发 skipped= 门禁失败。
+          python -m pip install numpy pillow scipy "av>=17.1.0" safetensors tqdm einops psutil typing_extensions packaging "comfy-aimdo==0.6.2" "comfy-kitchen==0.2.45"
 
       - name: Verify PyAV / libx264 availability
         run: |
@@ -40,12 +51,70 @@ jobs:
 
       - name: Run all tests in one process
         shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}/ComfyUI
         run: |
           set -o pipefail
           python -m unittest discover -s tests -p "test_*.py" -v 2>&1 | tee unittest.log
-          # 任何用例被静默跳过都视为失败：CI 必须真实跑完 torch / 像素级测试。
+          # 任何用例被静默跳过都视为失败：CI 必须真实跑完 torch / 像素级 / ComfyUI 契约测试。
           if grep -q "skipped=" unittest.log; then
             echo "::error::Some tests were skipped; CI requires the full suite to run."
+            exit 1
+          fi
+
+  comfy-contract:
+    name: Real ComfyUI contract tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check out ComfyUI at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: Comfy-Org/ComfyUI
+          ref: cf82f2ac9899a04303c1b7cdbbfb17e5c74d0733
+          path: ComfyUI
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies (CPU torch + ComfyUI import chain)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          # 固定 ComfyUI 提交 cf82f2ac9 的最小导入链依赖：其 requirements.txt 中的
+          # av / comfy-aimdo==0.6.2 / comfy-kitchen==0.2.45，以及 comfy_api.latest 导入
+          # 所需的 numpy / Pillow / SciPy / safetensors / tqdm / einops / psutil /
+          # typing_extensions / packaging（sympy / networkx 由 torch 带入）。
+          python -m pip install numpy pillow scipy "av>=17.1.0" safetensors tqdm einops psutil typing_extensions packaging "comfy-aimdo==0.6.2" "comfy-kitchen==0.2.45"
+
+      - name: Verify ComfyUI import and PyAV / libx264 availability
+        env:
+          PYTHONPATH: ${{ github.workspace }}/ComfyUI
+        run: |
+          python -c "from comfy_api.latest import InputImpl; print('ComfyUI InputImpl OK:', InputImpl.VideoFromFile)"
+          python -c "import av; from av.codec import Codec; Codec('libx264', 'w'); print('PyAV', av.__version__)"
+
+      - name: Run real ComfyUI contract tests (no skips allowed)
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}/ComfyUI
+        run: |
+          set -o pipefail
+          python -m unittest discover -s tests -p "test_video_compare.py" \
+            -k TestPhase21RealComfyContract \
+            -k TestPhase23RealComfyBackend -v 2>&1 | tee comfy_contract.log
+          if grep -q "skipped=" comfy_contract.log; then
+            echo "::error::Real ComfyUI contract tests were skipped; this job requires all of them to run."
+            exit 1
+          fi
+          if ! grep -q "^Ran 5 tests in " comfy_contract.log; then
+            echo "::error::Expected exactly 5 real ComfyUI contract tests to run."
             exit 1
           fi
 
