@@ -56,8 +56,20 @@ jobs:
         run: |
           set -o pipefail
           python -m unittest discover -s tests -p "test_*.py" -v 2>&1 | tee unittest.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            # 把失败/错误用例名与断言摘要写入工作流注解，便于在检查结果里直接看到。
+            grep -nE "^(FAIL|ERROR): |AssertionError|^Ran |^FAILED" unittest.log \
+              | head -8 | while IFS= read -r line; do
+                echo "::error::${line}"
+              done
+            exit "$status"
+          fi
           # 任何用例被静默跳过都视为失败：CI 必须真实跑完 torch / 像素级 / ComfyUI 契约测试。
           if grep -q "skipped=" unittest.log; then
+            grep -n "skipped" unittest.log | head -8 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
             echo "::error::Some tests were skipped; CI requires the full suite to run."
             exit 1
           fi
