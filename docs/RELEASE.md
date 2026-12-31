@@ -48,17 +48,18 @@ ComfyUI 需正在运行并已加载本插件目录。脚本会检查节点注册
   - 常量：`SEQUENCE_PNG_COMPRESS_LEVEL = 4`、`SEQUENCE_MAX_TOTAL_BYTES = 2 GiB`、`SEQUENCE_MAX_RUN_GROUPS = 16`、`SEQUENCE_CAPACITY_MIN_GROUP_AGE_SECONDS = 60`、`SEQUENCE_CAPACITY_INTERVAL_SECONDS = 60`、`_FINITE_CHECK_ROWS = 256`、`PIXEL_ZOOM_MIN = 0.25` 等实测后复核；环境变量 `ADAPTIVE_TILE_SEQUENCE_MAX_BYTES` / `ADAPTIVE_TILE_SEQUENCE_MAX_GROUPS` 非法值只 warning 一次并回落常量；
   - 行为变化：直方图匹配 tie 区（纯黑背景 / 过曝高光）输出由颗粒噪点变为常值，属预期修复；IMAGE 与 VIDEO 量化口径（截断 vs `rint`）与 IMAGE 多帧 `image-a_01.png` 两位命名保持 2.8.0 / 2.7.1 契约不变（见 `docs/USAGE.md` §7.20.3 / §7.20.4）；
   - 未做项：`padStart(2)` → `4`、量化口径统一、`_reference` 跳过逐块放大的直接统计均不纳入 2.9.0（见 2.9.0 规格 §1.2）；
+- 2.9.1 为 2.9.0 的测试与 CI 补丁（`tests/test_media_preview.py` 守卫路径测试改为 patch `mp._capacity_limit` 注入异常；`.github/workflows/test.yml` 增加失败 / 跳过注解），运行时代码与 2.9.0 完全相同，不新增行为项；发布前只需重跑 `python scripts/release_check.py`（478 项、本机 `skipped=2`、UI 冒烟 zh / en 各 145 项、Node 逻辑测试 25 项）与带 `PYTHONPATH` 的 `test_video_compare.py`（95 项），真实 ComfyUI 冒烟、基准与 E2E 沿用 2.9.0 数据（`artifacts/2.9.0_bench/`）。
 - 单帧资源预检常量（`MAX_FRAME_PIXELS` / `MAX_FRAME_WORKING_SET_BYTES`）的阈值调整必须附 4K 与 8K 实测数据，并在 README / `docs/USAGE.md` 中说明其为解码前预检门槛而非 RSS 上限。
 
 ### 2.4 CI
 
 `Tests` 工作流包含三个作业，**三者全部通过才允许发布**：
 
-- `unittest` 作业：同样检出上述固定提交的 ComfyUI 并加入 `PYTHONPATH`，运行全量单测（2.9.0 起 **478 项**，含 5 项真实 ComfyUI 契约测试，共 95 项 `test_video_compare.py` 全部真实执行）+ 前端语法与纯逻辑检查（`node --check web/compare_viewer.js && node --check web/compare_logic.js && node tests/test_compare_logic.js`，2.9.0 起合并为一步）；任何用例被跳过（输出含 `skipped=`）即失败。
+- `unittest` 作业：同样检出上述固定提交的 ComfyUI 并加入 `PYTHONPATH`，运行全量单测（2.9.0 起 **478 项**，含 5 项真实 ComfyUI 契约测试，共 95 项 `test_video_compare.py` 全部真实执行）+ 前端语法与纯逻辑检查（`node --check web/compare_viewer.js && node --check web/compare_logic.js && node tests/test_compare_logic.js`，2.9.0 起合并为一步）；任何用例被跳过（输出含 `skipped=`）即失败。2.9.1 起该作业的测试步骤以 `set +e` 捕获退出码后再判断，失败时把 `FAIL:` / `ERROR:` / `AssertionError` / `Ran` / `FAILED` 行输出为 `::error::` 工作流注解，出现 `skipped=` 时把跳过行与原因同样输出为注解。
 - `comfy-contract` 作业：只运行真实 ComfyUI 契约测试（`TestPhase21RealComfyContract` 3 项 + `TestPhase23RealComfyBackend` 2 项，共 5 项）；要求输出为 `Ran 5 tests` 且不含 `skipped=`，跳过任何一项或选择性收集失效即失败。该作业不改变普通单测的零跳过门禁。
 - `ui-smoke` 作业：无头 Chrome 界面冒烟（`scripts/ui_smoke/`，中英文各一遍；2.9.0 起各 145 项检查，fixtures 为 v3 PNG 序列 + 1:1 契约 + 2.8.1 重跑时钟同步 / `preview_start` 归零 / 预取失败不占缓存行为用例 + 2.9.0 `loop=false` 拖到末帧暂停 / 1:1 `ResizeObserver` 重夹取行为用例）。
 
-本地没有 ComfyUI 时，`unittest discover` 中这 5 项真实契约测试会显示为跳过（`skipped=5`，属本地无 ComfyUI 环境的预期；另有 3 项 Windows 无符号链接权限用例固定跳过，故本机为 `skipped=8`、带 `PYTHONPATH` 时为 `skipped=3`）；发布前请用 `PYTHONPATH=<ComfyUI 根目录> python -m unittest discover -s tests -p "test_video_compare.py"` 确认它们真实执行，CI 的两个作业会强制覆盖。
+本地没有 ComfyUI 时，`unittest discover` 中这 5 项真实契约测试会显示为跳过（`skipped=5`，属本地无 ComfyUI 环境的预期；另有 2 项 Windows 无符号链接权限用例固定跳过（2.9.1 起 `test_guard_paths_never_raise` 只跳过链接断言而不再整例跳过），故本机为 `skipped=7`、带 `PYTHONPATH` 时为 `skipped=2`）；发布前请用 `PYTHONPATH=<ComfyUI 根目录> python -m unittest discover -s tests -p "test_video_compare.py"` 确认它们真实执行，CI 的两个作业会强制覆盖。
 
 ## 3. 版本发布步骤
 
