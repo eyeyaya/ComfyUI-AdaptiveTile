@@ -218,8 +218,12 @@ def _normalize_coords(raw, source_w, source_h, tile_w, tile_h):
     return coords
 
 
-def _check_coverage(coords, source_w, source_h, tile_w, tile_h):
-    """逐行 / 逐列扫描坐标区间，确认无空洞、无越界地覆盖整个源画布。"""
+def _check_coverage(coords, source_w, source_h):
+    """逐行 / 逐列扫描坐标区间，确认无空洞、无越界地覆盖整个源画布。
+
+    单块尺寸严格等于 tile_w x tile_h 由 `_normalize_coords()` 前置保证，
+    此处只检查行 / 列方向的连续覆盖与边界。
+    """
     ys = sorted({y0 for (_, y0, _, _) in coords})
     xs = sorted({x0 for (x0, _, _, _) in coords})
 
@@ -262,9 +266,6 @@ def _check_coverage(coords, source_w, source_h, tile_w, tile_h):
                 f'tile_info 第 x={x} 列未覆盖到原图下边界：'
                 f"实际到 y={prev_end}，应为 {source_h}。"
             )
-
-    if any(x1 - x0 != tile_w or y1 - y0 != tile_h for (x0, y0, x1, y1) in coords):
-        raise ValueError("tile_info 存在尺寸不等于块尺寸的坐标。")
 
 
 def validate_tile_info(tile_info):
@@ -360,7 +361,7 @@ def validate_tile_info(tile_info):
                 f"tile_info 第 x={x} 列的行位置 {col_ys} 与其他列 {tuple(ys)} 不一致。"
             )
 
-    _check_coverage(coords, source_w, source_h, tile_w, tile_h)
+    _check_coverage(coords, source_w, source_h)
 
     return {
         "version": version,
@@ -457,7 +458,7 @@ def _compute_neighbors(out_coords):
     return neighbor_flags, has_overlap
 
 
-def _grid_boundary_overlaps(tile_info, regions):
+def _grid_boundary_overlaps(tile_info, regions, *, validate=True):
     """按 tile_info 的行列网格邻接关系计算相邻 Region 的接缝重叠像素。
 
     与 regions[i]["neighbors"] 不同，这里只把网格中同一行相邻列（水平边界）
@@ -471,7 +472,7 @@ def _grid_boundary_overlaps(tile_info, regions):
       horizontal / vertical = [(前块索引, 后块索引, 重叠像素), ...]，
       水平方向前块在左、垂直方向前块在上。
     """
-    meta = validate_tile_info(tile_info)
+    meta = validate_tile_info(tile_info) if validate else tile_info
     coords = meta["coords"]
     if len(regions) != len(coords):
         raise ValueError(
@@ -516,7 +517,7 @@ def _grid_boundary_overlaps(tile_info, regions):
     }
 
 
-def actual_overlap_stats(tile_info, regions):
+def actual_overlap_stats(tile_info, regions, *, validate=True, bounds=None):
     """统计映射后网格边界的实际重叠情况，供 Merge info 提示使用。
 
     返回 dict：
@@ -525,7 +526,8 @@ def actual_overlap_stats(tile_info, regions):
       - has_zero_overlap_boundary：存在重叠为 0 的网格边界；
       - has_thin_overlap：存在 0 < 重叠 < 2px 的网格边界（羽化退化为均值融合）。
     """
-    bounds = _grid_boundary_overlaps(tile_info, regions)
+    if bounds is None:
+        bounds = _grid_boundary_overlaps(tile_info, regions, validate=validate)
     horizontal = bounds["horizontal"]
     vertical = bounds["vertical"]
     boundary_values = [ov for _, _, ov in horizontal] + [
@@ -661,7 +663,7 @@ def _check_mapped_coverage(out_coords, out_w, out_h, scale):
             )
 
 
-def resolve_output_geometry(tile_info, in_h, in_w, output_scale):
+def resolve_output_geometry(tile_info, in_h, in_w, output_scale, *, validate=True):
     """Merge / ColorMatch 共用的唯一几何解析入口。
 
     参数：
@@ -673,8 +675,9 @@ def resolve_output_geometry(tile_info, in_h, in_w, output_scale):
     返回已通过全部合法性检查的完整几何结果：
       mode / scale / out_w / out_h / out_coords / regions / has_actual_overlap
     其中 regions[i] 含矩形、宽高与 neighbors 布尔标记（仅正面积重叠才算邻接）。
+    validate=False 时跳过 validate_tile_info，调用方必须保证 tile_info 已经过校验。
     """
-    meta = validate_tile_info(tile_info)
+    meta = validate_tile_info(tile_info) if validate else tile_info
     in_h = _require_int(in_h, "输入块高度", minimum=1)
     in_w = _require_int(in_w, "输入块宽度", minimum=1)
 

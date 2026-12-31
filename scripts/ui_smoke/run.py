@@ -248,6 +248,8 @@ def _make_handler(tmp: Path, result_path: Path):
                 target = HARNESS_DIR / "scripts" / "api.js"
             elif path == "/web/compare_viewer.js":
                 target = ROOT / "web" / "compare_viewer.js"
+            elif path == "/web/compare_logic.js":
+                target = ROOT / "web" / "compare_logic.js"
             elif path == "/view":
                 query = urllib.parse.parse_qs(parsed.query)
                 filename = (query.get("filename") or [""])[0]

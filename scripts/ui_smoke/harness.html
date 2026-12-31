@@ -633,6 +633,32 @@ try {
     viewer.loaders.a.cache.size <= 4 && viewer.loaders.b.cache.size <= 4,
     `A=${viewer.loaders.a.cache.size} B=${viewer.loaders.b.cache.size}`);
 
+  // B7：loop=false 播放中把时间轴拖到末帧松手 → 保持暂停在末帧，不重播回第 1 帧。
+  if (loopButton.getAttribute("aria-pressed") === "true") loopButton.click();
+  check("scrub-to-end prep: loop off and slow speed",
+    loopButton.getAttribute("aria-pressed") === "false" && setSpeed("0.25×"),
+    `loop=${loopButton.getAttribute("aria-pressed")} speed=${speedButton.textContent.trim()}`);
+  seekTimeline(1);
+  await waitFor(() => frameButton.textContent.trim() === "2/9" && viewer.loaders.a.displayedIndex === 1, 5000);
+  playButton.click();
+  const scrubStartedPlaying = await waitFor(() => viewer.playback.playing === true, 2000);
+  timeline.value = "8";
+  timeline.dispatchEvent(new Event("input", { bubbles: true }));
+  const scrubbedToEnd = await waitFor(() => frameButton.textContent.trim() === "9/9"
+    && viewer.loaders.a.displayedIndex === 8 && viewer.loaders.b.displayedIndex === 8, 5000);
+  timeline.dispatchEvent(new Event("change", { bubbles: true }));
+  const pausedAfterScrub = await waitFor(() => viewer.playback.playing === false
+    && frameButton.textContent.trim() === "9/9"
+    && viewer.loaders.a.displayedIndex === 8 && viewer.loaders.b.displayedIndex === 8
+    && playButton.getAttribute("aria-pressed") === "false", 3000);
+  await wait(350);
+  check("scrubbing to last frame while playing stops at end when loop off",
+    scrubStartedPlaying && scrubbedToEnd && pausedAfterScrub
+      && viewer.playback.playing === false && frameButton.textContent.trim() === "9/9"
+      && viewer.loaders.a.displayedIndex === 8,
+    `playing=${viewer.playback.playing} label=${frameButton.textContent} idxA=${viewer.loaders.a.displayedIndex} started=${scrubStartedPlaying} paused=${pausedAfterScrub}`);
+  check("speed reset to 1x after scrub", setSpeed("1×"), speedButton.textContent.trim());
+
   // ---- 两侧帧数不同（5 与 9）：短侧停末帧；循环回绕两侧同回 1 ----
   const fiveA = seqSide({
     runId: "333333333333", side: "a", count: 5,
@@ -1049,6 +1075,43 @@ try {
     `pan=${tbPan.panX.toFixed(1)},${tbPan.panY.toFixed(1)} relA=${(tbImgA.x - tbPaneA.x).toFixed(1)},${(tbImgA.y - tbPaneA.y).toFixed(1)} relB=${(tbImgB.x - tbPaneB.x).toFixed(1)},${(tbImgB.y - tbPaneB.y).toFixed(1)}`);
   viewer.modeButtons.slide.click();
   await waitFor(() => viewer.mode === "slide" && viewer.overlay.hidden === false, 3000);
+
+  // B7：宿主尺寸变化触发 ResizeObserver → clampView + renderImages，按新视口重算 1:1 平移夹取与元素位置。
+  const mount = document.getElementById("mount");
+  dragStage(420, 1150);
+  const resizePanBefore = { x: viewer.views.slide.panX, y: viewer.views.slide.panY };
+  const vrBeforeResize = viewRect();
+  mount.style.width = "3800px";
+  mount.style.height = "3400px";
+  const resizedViewport = await waitFor(() => {
+    const rect = viewRect();
+    return rect.width > vrBeforeResize.width + 1500
+      && rect.height > vrBeforeResize.height + 1500
+      && viewer.views.slide.panX !== resizePanBefore.x;
+  }, 3000);
+  const vrResized = viewRect();
+  const expRangeX = Math.max(0, (4096 - vrResized.width) / 2);
+  const expRangeY = Math.max(0, (4096 - vrResized.height) / 2);
+  const resizedPan = viewer.views.slide;
+  const resizedCenterB = centerOf(imgRect(activeImg("b")));
+  const vrResizedCenter = { x: vrResized.left + vrResized.width / 2, y: vrResized.top + vrResized.height / 2 };
+  check("1:1 stage resize reapplies clamped pan and re-renders images",
+    resizedViewport
+      && resizePanBefore.x === 420 && resizePanBefore.y === 1150
+      && closeTo(resizedPan.panX, Math.min(resizePanBefore.x, expRangeX), 0.01)
+      && closeTo(resizedPan.panY, Math.min(resizePanBefore.y, expRangeY), 0.01)
+      && resizedPan.panX < resizePanBefore.x && resizedPan.panY < resizePanBefore.y
+      && closeTo(resizedCenterB.x - vrResizedCenter.x, resizedPan.panX)
+      && closeTo(resizedCenterB.y - vrResizedCenter.y, resizedPan.panY),
+    `before=${resizePanBefore.x.toFixed(1)},${resizePanBefore.y.toFixed(1)} after=${resizedPan.panX.toFixed(1)},${resizedPan.panY.toFixed(1)} viewport=${vrResized.width.toFixed(0)}x${vrResized.height.toFixed(0)} exp=${Math.min(resizePanBefore.x, expRangeX).toFixed(1)},${Math.min(resizePanBefore.y, expRangeY).toFixed(1)}`);
+  mount.style.width = "";
+  mount.style.height = "";
+  await waitFor(() => {
+    const rect = viewRect();
+    return Math.abs(rect.width - vrBeforeResize.width) < 1 && Math.abs(rect.height - vrBeforeResize.height) < 1;
+  }, 3000);
+  viewer.resetButton.click();
+  await waitFor(() => viewer.views.slide.panX === 0 && viewer.views.slide.panY === 0, 2000);
 
   // 混合尺寸帧在 1:1 模式下：切帧保持 zoom、重新居中并按新尺寸重算元素宽高。
   const pxMixedA = seqSide({

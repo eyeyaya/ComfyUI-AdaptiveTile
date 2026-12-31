@@ -282,6 +282,10 @@ class AdaptiveTileCompare:
             media_preview.cleanup_expired_sequences(temp_dir, keep_run_id=run_id)
         except Exception as exc:
             logger.warning("AdaptiveTile compare sequence cleanup failed: %s", exc)
+        try:
+            media_preview.enforce_sequence_capacity(temp_dir, keep_run_id=run_id)
+        except Exception as exc:
+            logger.warning("AdaptiveTile compare sequence capacity cleanup failed: %s", exc)
 
         payload = {
             "version": media_preview.MEDIA_PAYLOAD_VERSION,

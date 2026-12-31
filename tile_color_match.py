@@ -76,6 +76,11 @@ def _region_stats(region):
     return flat.mean(dim=0), flat.std(dim=0, unbiased=False)
 
 
+def _region_mean(region):
+    """返回区域 [..., C] 的逐通道均值（float32），与 `_region_stats()[0]` 同口径。"""
+    return region.reshape(-1, region.shape[-1]).float().mean(dim=0)
+
+
 def _local_rect(coord, overlap_rect, tile_h, tile_w):
     """把最终图坐标下的重叠区域换算成某一真实块内的像素范围。"""
     ax0, ay0, ax1, ay1 = coord
@@ -262,6 +267,45 @@ def _match_frame(tile, target, strength):
     return out, gain, bias
 
 
+def _reference_region_rect(ref_h, ref_w, meta, regions, out_w, out_h, p):
+    """返回参考图坐标系下第 p 块对应的矩形 ``(x0, y0, x1, y1)``（左闭右开）。
+
+    不再把整张参考图放大到输出画布再裁剪，而是按参考图尺寸分三档取矩形：
+
+      - T1 参考图尺寸 == 输出画布：直接取 ``regions[p]``（输出画布坐标），
+        与旧「整图拉伸到输出画布再裁剪」逐像素同源；
+      - T2 参考图尺寸 == 原图尺寸：直接取 ``meta["coords"][p]``（原图坐标），
+        避免经 ``regions`` 逆映射产生二次取整偏差；
+      - T3 其他尺寸：从输出画布矩形按比例逆映射（floor 起点 / ceil 终点，
+        clamp 至参考图范围，宽高至少 1px），复刻旧实现的几何语义。
+
+    全程整数有理数运算（``//`` 与取负 ``//`` 实现 floor / ceil），
+    避免大尺寸下浮点误差导致 1px 漂移。
+    """
+    if ref_w == out_w and ref_h == out_h:
+        region = regions[p]
+        return region["x0"], region["y0"], region["x1"], region["y1"]
+    if ref_w == meta["source_width"] and ref_h == meta["source_height"]:
+        x0, y0, x1, y1 = meta["coords"][p]
+        return x0, y0, x1, y1
+    region = regions[p]
+    rx0 = (region["x0"] * ref_w) // out_w
+    ry0 = (region["y0"] * ref_h) // out_h
+    rx1 = -((-(region["x1"] * ref_w)) // out_w)
+    ry1 = -((-(region["y1"] * ref_h)) // out_h)
+    rx0 = max(0, min(rx0, ref_w))
+    ry0 = max(0, min(ry0, ref_h))
+    rx1 = max(0, min(rx1, ref_w))
+    ry1 = max(0, min(ry1, ref_h))
+    if rx1 <= rx0:
+        rx0 = min(rx0, ref_w - 1)
+        rx1 = rx0 + 1
+    if ry1 <= ry0:
+        ry0 = min(ry0, ref_h - 1)
+        ry1 = ry0 + 1
+    return rx0, ry0, rx1, ry1
+
+
 def _format_ranges(gains, biases):
     if not gains:
         return ""
@@ -313,7 +357,7 @@ def _color_match_core(
             "请确认输入来自同一次 split，且模型链没有改变 batch 大小或块数。"
         )
 
-    geometry = _geometry.resolve_output_geometry(meta, in_h, in_w, output_scale)
+    geometry = _geometry.resolve_output_geometry(meta, in_h, in_w, output_scale, validate=False)
     mode = geometry["mode"]
     scale = geometry["scale"]
     out_final_w = geometry["out_w"]
@@ -365,9 +409,17 @@ def _color_match_core(
     with torch.no_grad():
         if resolved == "reference":
             ref_tensor = _as_image_tensor(reference)
-            ref_text = f" | 参考图 {int(ref_tensor.shape[2])}x{int(ref_tensor.shape[1])}"
-            if ref_tensor.shape[1] != out_final_h or ref_tensor.shape[2] != out_final_w:
-                ref_tensor = _scale_image(ref_tensor, out_final_w, out_final_h, scale_method)
+            ref_h = int(ref_tensor.shape[1])
+            ref_w = int(ref_tensor.shape[2])
+            ref_text = f" | 参考图 {ref_w}x{ref_h}"
+            # 不再整图缩放到输出画布（4K × 4x 会分配 16K² FP32 整图），
+            # 逐块按参考图坐标切出目标区域，仅对切片做必要缩放。
+            ref_rects = [
+                _reference_region_rect(
+                    ref_h, ref_w, meta, regions, out_final_w, out_final_h, p
+                )
+                for p in range(positions)
+            ]
             ref_batch = int(ref_tensor.shape[0])
             if ref_batch != 1 and ref_batch != batch_size:
                 notes.append(
@@ -384,14 +436,12 @@ def _color_match_core(
                     ref_index = b
                 else:
                     ref_index = b % ref_batch
-                for p, region in enumerate(regions):
+                for p in range(positions):
                     index = b * positions + p
                     tile = frames[index]
+                    rx0, ry0, rx1, ry1 = ref_rects[p]
                     target = ref_tensor[
-                        ref_index:ref_index + 1,
-                        region["y0"]:region["y1"],
-                        region["x0"]:region["x1"],
-                        :,
+                        ref_index:ref_index + 1, ry0:ry1, rx0:rx1, :
                     ]
                     if target.shape[1] != out_tile_h or target.shape[2] != out_tile_w:
                         target = _scale_image(target, out_tile_w, out_tile_h, scale_method)
@@ -427,19 +477,32 @@ def _color_match_core(
                 skipped += positions - used
                 gain_raw = gain
                 gain_clamped = gain_raw.clamp(1.0 / GAIN_LIMIT, GAIN_LIMIT)
-                if bool((gain_raw != gain_clamped).any()):
-                    notes.append("增益已限幅并按块均值补偿偏置")
+                clamped_rows = (gain_raw != gain_clamped).any(dim=-1)
                 # 最小二乘解可能出现「高增益 + 负偏置」，只钳 gain 会使块均值骤降甚至截黑。
                 # 按块自身均值补偿 bias：gain_clamped * tile_mu + bias_adj == gain_raw * tile_mu + bias_raw，
                 # 再乘 strength 混合后均值与未钳制解一致（仅标准差受增益限幅影响）。
-                tile_mu = torch.stack([
-                    _region_stats(frames[b * positions + p][0])[0].to(
-                        device=gain.device, dtype=gain.dtype
+                # 仅对实际被限幅的块计算均值；中间量提升到至少 float32（float16 输入避免低精度累积）。
+                calc_dtype = torch.promote_types(gain_raw.dtype, torch.float32)
+                gain_raw_calc = gain_raw.to(calc_dtype)
+                gain_clamped_calc = gain_clamped.to(calc_dtype)
+                bias_calc = bias.to(calc_dtype)
+                if bool(clamped_rows.any()):
+                    clamp_note = "增益已限幅并按块均值补偿偏置"
+                    if clamp_note not in notes:
+                        notes.append(clamp_note)
+                    tile_mu = torch.zeros(
+                        (positions, gain_raw.shape[-1]),
+                        device=gain_raw.device, dtype=calc_dtype,
                     )
-                    for p in range(positions)
-                ], dim=0)
-                gain = 1.0 + (gain_clamped - 1.0) * strength
-                bias = ((gain_raw - gain_clamped) * tile_mu + bias) * strength
+                    for p in clamped_rows.nonzero(as_tuple=False).flatten().tolist():
+                        tile_mu[p] = _region_mean(frames[b * positions + p][0]).to(
+                            device=gain_raw.device, dtype=calc_dtype
+                        )
+                    bias_calc = (
+                        (gain_raw_calc - gain_clamped_calc) * tile_mu + bias_calc
+                    )
+                gain = (1.0 + (gain_clamped_calc - 1.0) * strength).to(gain_raw.dtype)
+                bias = (bias_calc * strength).to(gain_raw.dtype)
                 solutions.append((gain, bias))
                 gains.append(gain)
                 biases.append(bias)

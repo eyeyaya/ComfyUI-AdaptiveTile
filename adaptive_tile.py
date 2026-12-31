@@ -474,7 +474,7 @@ class AdaptiveTileSplitList(AdaptiveTileSplit):
 OUTPUT_SCALES = _geometry.OUTPUT_SCALES
 
 
-def _mask_edge_flags(tile_info, regions):
+def _mask_edge_flags(tile_info, regions, bounds=None):
     """根据网格邻接重叠量计算每个 Region 四条边是否启用羽化。
 
     regions[i]["neighbors"] 只表示「存在正面积重叠」；羽化还需要安全的重叠宽度：
@@ -486,7 +486,8 @@ def _mask_edge_flags(tile_info, regions):
     行列网格邻接计算，水平只取 X 重叠、垂直只取 Y 重叠），与 actual_overlap_stats
     共用同一数据源。
     """
-    bounds = _geometry._grid_boundary_overlaps(tile_info, regions)
+    if bounds is None:
+        bounds = _geometry._grid_boundary_overlaps(tile_info, regions)
     directional = bounds["directional"]
     flags = []
     for index, region in enumerate(regions):
@@ -578,6 +579,56 @@ def _get_region_mask(
     return mask
 
 
+_FINITE_CHECK_ROWS = 256  # 合并结果有限性检测的行分块大小（临时值）
+
+
+def _validate_merge_accumulation(canvas, weights, out_w, out_h, *, chunk_rows=_FINITE_CHECK_ROWS):
+    """校验合并累加结果：权重严格为正且有限，canvas 所有通道有限。
+
+    按 batch 与行块分片计算坏点掩码并累计坏点数与包围盒，只保留块内临时 bool 张量，
+    避免 8K–16K 画布下分配整幅 `[B,H,W,C]` 布尔掩码；错误文案与全量掩码实现逐字一致。
+    """
+    height = int(weights.shape[1])
+    batch_size = int(weights.shape[0])
+    step = int(chunk_rows)
+    if step <= 0:
+        raise ValueError(f"chunk_rows 必须为正整数，收到 {chunk_rows!r}。")
+    bad_pixels = 0
+    y_min = y_max = x_min = x_max = None
+    for b in range(batch_size):
+        for y0 in range(0, height, step):
+            y1 = min(height, y0 + step)
+            w_chunk = weights[b, y0:y1]
+            c_chunk = canvas[b, y0:y1]
+            invalid = (
+                (~torch.isfinite(w_chunk))
+                | (w_chunk <= 0)
+                | (~torch.isfinite(c_chunk)).any(dim=-1, keepdim=True)
+            )
+            if not bool(invalid.any()):
+                continue
+            indices = invalid.nonzero(as_tuple=False)  # [K, 3]：(行内 y, x, 权重通道 0)
+            bad_pixels += int(indices.shape[0])
+            ys = indices[:, 0]
+            xs = indices[:, 1]
+            cy_min = int(ys.min().item())
+            cy_max = int(ys.max().item()) + 1
+            cx_min = int(xs.min().item())
+            cx_max = int(xs.max().item()) + 1
+            y_min = cy_min + y0 if y_min is None else min(y_min, cy_min + y0)
+            y_max = cy_max + y0 if y_max is None else max(y_max, cy_max + y0)
+            x_min = cx_min if x_min is None else min(x_min, cx_min)
+            x_max = cx_max if x_max is None else max(x_max, cx_max)
+    if bad_pixels == 0:
+        return
+    raise ValueError(
+        f"合并失败：{bad_pixels} 个输出像素权重无效（<= 0 或非有限值）或结果非有限，"
+        f"包围盒 x=[{x_min}, {x_max})、y=[{y_min}, {y_max})，"
+        f"输出画布 {out_w}x{out_h}。"
+        "请检查 tile_info 的块几何与 output_scale 设置。"
+    )
+
+
 def _merge_impl(
     tiles, tile_info, blend_mode="sine", feather_strength=1.0,
     output_scale="split", resample_method="lanczos",
@@ -626,7 +677,9 @@ def _merge_impl(
             "来自同一次 split。"
         )
 
-    geometry = _geometry.resolve_output_geometry(meta, in_h, in_w, output_scale)
+    geometry = _geometry.resolve_output_geometry(
+        meta, in_h, in_w, output_scale, validate=False
+    )
     mode = geometry["mode"]
     scale = geometry["scale"]
     out_w = geometry["out_w"]
@@ -642,8 +695,13 @@ def _merge_impl(
         (batch_size, out_h, out_w, 1), device=device, dtype=accum_dtype
     )
 
-    edge_flags = _mask_edge_flags(meta, regions)
-    overlap_stats = _geometry.actual_overlap_stats(meta, regions)
+    # 单次 Merge 只校验一次 tile_info：几何、羽化边与重叠统计共用同一份
+    # 已校验 meta 与同一次 _grid_boundary_overlaps 结果。
+    overlap_bounds = _geometry._grid_boundary_overlaps(meta, regions, validate=False)
+    edge_flags = _mask_edge_flags(meta, regions, bounds=overlap_bounds)
+    overlap_stats = _geometry.actual_overlap_stats(
+        meta, regions, validate=False, bounds=overlap_bounds
+    )
     mask_cache = {}
     mismatched_regions = sum(
         1 for region in regions
@@ -690,26 +748,7 @@ def _merge_impl(
                 weights[slot, y0:y1, x0:x1, :] += mask
 
     # 逐像素检查：权重必须严格为正且有限，累加结果也必须是有限值。
-    invalid = (
-        (~torch.isfinite(weights))
-        | (weights <= 0)
-        | (~torch.isfinite(canvas)).any(dim=-1, keepdim=True)
-    )
-    if bool(invalid.any()):
-        indices = invalid.nonzero(as_tuple=False)  # [K, 4]，最后一维为权重通道 0
-        bad_pixels = int(indices.shape[0])
-        ys = indices[:, 1]
-        xs = indices[:, 2]
-        y_min = int(ys.min().item())
-        y_max = int(ys.max().item()) + 1
-        x_min = int(xs.min().item())
-        x_max = int(xs.max().item()) + 1
-        raise ValueError(
-            f"合并失败：{bad_pixels} 个输出像素权重无效（<= 0 或非有限值）或结果非有限，"
-            f"包围盒 x=[{x_min}, {x_max})、y=[{y_min}, {y_max})，"
-            f"输出画布 {out_w}x{out_h}。"
-            "请检查 tile_info 的块几何与 output_scale 设置。"
-        )
+    _validate_merge_accumulation(canvas, weights, out_w, out_h)
 
     merged = (canvas / weights).to(dtype)
 

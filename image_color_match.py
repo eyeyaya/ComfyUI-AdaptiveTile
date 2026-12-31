@@ -66,8 +66,32 @@ def _histogram_match_frame(frame, target, strength, sorted_target=None):
             pos = pos * ((m - 1) / float(n - 1))
             idx = torch.round(pos).long().clamp_(0, m - 1)
 
+        # 一次排序同时拿到有序值与索引（与 argsort 同代价，免去额外 gather）。
+        sorted_src, order = torch.sort(src_vals)
         mapped_sorted = ref_sorted[idx]
-        order = torch.argsort(src_vals)
+        if n > 1 and bool((sorted_src[1:] == sorted_src[:-1]).any()):
+            # tie 感知：源图同值像素（纯黑背景 / 过曝高光等）排序后顺序任意，
+            # 直接映射会落到不同参考分位产生颗粒噪点；同值组内取旧分位映射的均值。
+            # 无 tie 时只多一次相邻比较，与旧实现逐位一致。
+            if bool(sorted_src[0] == sorted_src[-1]):
+                # 全图同一值：单组直接取整体均值，避免整幅分组索引。
+                mapped_sorted.fill_(
+                    mapped_sorted.to(torch.float64).mean().to(ref_sorted.dtype)
+                )
+            else:
+                _, inverse, counts = torch.unique_consecutive(
+                    sorted_src, return_inverse=True, return_counts=True
+                )
+                sums = torch.zeros(
+                    counts.shape[0], dtype=torch.float64, device=src_vals.device
+                )
+                sums.index_add_(0, inverse, mapped_sorted.to(torch.float64))
+                grouped = (sums / counts.to(torch.float64)).to(ref_sorted.dtype)
+                # 仅替换 tie 组（counts > 1），非 tie 组保留旧 mapped_sorted 原值。
+                tie_mask = counts > 1
+                mapped_sorted = torch.where(
+                    tie_mask[inverse], grouped[inverse], mapped_sorted
+                )
         mapped = torch.empty_like(src_vals)
         mapped[order] = mapped_sorted
         if strength < 1.0:

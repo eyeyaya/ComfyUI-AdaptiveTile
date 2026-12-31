@@ -57,6 +57,15 @@ SEQUENCE_TTL_SECONDS = 86400
 SEQUENCE_CLEANUP_INTERVAL_SECONDS = 3600
 SUPPORTED_CHANNELS = (1, 2, 3, 4)
 
+# 2.9.0 PNG 序列容量治理与写出压缩级别（compress_level=4 经阶段 3 四档基准后维持）。
+SEQUENCE_PNG_COMPRESS_LEVEL = 4
+SEQUENCE_MAX_TOTAL_BYTES = 2 * 1024 ** 3  # 2 GiB；0 = 关闭字节上限
+SEQUENCE_MAX_RUN_GROUPS = 16  # 保留最近 16 组 run_id；0 = 关闭组数上限
+SEQUENCE_CAPACITY_MIN_GROUP_AGE_SECONDS = 60  # 整组最新 mtime 距今不足该值视为可能在用
+SEQUENCE_CAPACITY_INTERVAL_SECONDS = 60  # 容量扫描独立节流窗口
+SEQUENCE_MAX_BYTES_ENV = "ADAPTIVE_TILE_SEQUENCE_MAX_BYTES"
+SEQUENCE_MAX_GROUPS_ENV = "ADAPTIVE_TILE_SEQUENCE_MAX_GROUPS"
+
 # 文件名安全模式（完整锚定匹配）：新 PNG 序列 / VIDEO 当前 MP4 / 历史遗留 PNG。
 _RUN_ID_PATTERN = re.compile(r"^[0-9a-f]{12}$")
 _SEQUENCE_FILENAME_PATTERN = re.compile(
@@ -69,9 +78,21 @@ _LEGACY_MP4_FILENAME_PATTERN = _VIDEO_MP4_FILENAME_PATTERN
 _LEGACY_PNG_FILENAME_PATTERN = re.compile(
     r"^adaptive_compare_[ab](_[0-9]{2,})?_[0-9a-f]{12}\.png$"
 )
+# 容量治理分组：捕获 12 位十六进制 run_id（参数化 PNG 序列 / VIDEO MP4 / 遗留 PNG）。
+_SEQUENCE_RUN_ID_PATTERN = re.compile(
+    r"^adaptive_compare_([0-9a-f]{12})_[ab]_[0-9]{4,}\.png$"
+)
+_VIDEO_MP4_RUN_ID_PATTERN = re.compile(
+    r"^adaptive_compare_[ab]_([0-9a-f]{12})\.mp4$"
+)
+_LEGACY_PNG_RUN_ID_PATTERN = re.compile(
+    r"^adaptive_compare_[ab](?:_[0-9]{2,})?_([0-9a-f]{12})\.png$"
+)
 
 _ENCODER_STATUS = None
 _SEQUENCE_CLEANUP_LAST_BY_DIR = {}
+_SEQUENCE_CAPACITY_LAST_BY_DIR = {}
+_SEQUENCE_CAPACITY_ENV_WARNED = set()
 
 
 class EncoderUnavailable(RuntimeError):
@@ -394,7 +415,7 @@ def encode_rgb24_sequence(
     preset=VIDEO_PRESET,
     progress=None,
 ):
-    """把 uint8 RGB 帧序列持续写入同一个 H.264 编码器（2.7.0 视频预览编码入口）。
+    """把 uint8 RGB 帧序列持续写入同一个 H.264 编码器（VIDEO 流式编码入口，2.7.0 起）。
 
     契约：
       - 每帧必须严格为 ``(height, width, 3)`` 的 ``np.uint8`` 数组；不做 dtype
@@ -536,7 +557,9 @@ class _SequenceWriteError(Exception):
 def _save_sequence_frame(array, path, filename, index):
     """把 uint8 帧数组无损写成 PNG 并返回帧引用；写出失败清理半成品后原样抛出。"""
     try:
-        Image.fromarray(array).save(path, format="PNG", compress_level=4)
+        Image.fromarray(array).save(
+            path, format="PNG", compress_level=SEQUENCE_PNG_COMPRESS_LEVEL
+        )
     except Exception:
         _remove_quietly(path)
         raise
@@ -723,8 +746,10 @@ def build_image_sequence(
 
 
 def reset_sequence_cleanup_throttle():
-    """重置每进程清理节流状态（主要供测试 / 阶段验证使用）。"""
+    """重置每进程清理 / 容量节流状态（主要供测试 / 阶段验证使用）。"""
     _SEQUENCE_CLEANUP_LAST_BY_DIR.clear()
+    _SEQUENCE_CAPACITY_LAST_BY_DIR.clear()
+    _SEQUENCE_CAPACITY_ENV_WARNED.clear()
 
 
 def _is_sequence_cleanup_candidate(name):
@@ -823,6 +848,263 @@ def cleanup_expired_sequences(
         return 0
 
 
+def _empty_capacity_stats():
+    return {
+        "removed_groups": 0,
+        "removed_files": 0,
+        "freed_bytes": 0,
+        "remaining_bytes": 0,
+        "remaining_groups": 0,
+    }
+
+
+def _sequence_file_run_id(name):
+    """从候选预览文件名解析 12 位 run_id 组键；非候选返回 None。"""
+    for pattern in (
+        _SEQUENCE_RUN_ID_PATTERN,
+        _VIDEO_MP4_RUN_ID_PATTERN,
+        _LEGACY_PNG_RUN_ID_PATTERN,
+    ):
+        matched = pattern.fullmatch(name)
+        if matched is not None:
+            return matched.group(1)
+    return None
+
+
+def _capacity_env_override(env_name, default):
+    """读取容量环境变量覆盖；未设置 / 空串回落默认值，非法值 warning 一次后回落。"""
+    raw = os.environ.get(env_name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        value = None
+    if value is None or value < 0:
+        key = (env_name, str(raw))
+        if key not in _SEQUENCE_CAPACITY_ENV_WARNED:
+            _SEQUENCE_CAPACITY_ENV_WARNED.add(key)
+            logger.warning(
+                "AdaptiveTile sequence capacity env %s=%r is invalid; using default %r.",
+                env_name,
+                raw,
+                default,
+            )
+        return default
+    return value
+
+
+def _capacity_limit(explicit, env_name, default):
+    if explicit is None:
+        return _capacity_env_override(env_name, default)
+    if isinstance(explicit, bool):
+        return default
+    try:
+        value = int(explicit)
+    except (TypeError, ValueError):
+        return default
+    return max(0, value)
+
+
+def enforce_sequence_capacity(
+    temp_dir,
+    *,
+    keep_run_id=None,
+    now=None,
+    max_total_bytes=None,
+    max_run_groups=None,
+    min_group_age_seconds=None,
+):
+    """按总字节 / 组数上限淘汰最旧的 adaptive_compare_* 预览文件组（整组删除）。
+
+    安全边界与 :func:`cleanup_expired_sequences` 一致：``temp_dir`` 只接受已确认
+    的 ComfyUI 临时目录（存在且为真实目录，不跟随符号链接）；只扫顶层、只动普通
+    文件（``follow_symlinks=False``）、文件名完整匹配新 PNG 序列 / VIDEO MP4 /
+    遗留 PNG 三类候选；删除失败仅 warning、永不抛出。
+
+    分组：从文件名解析 12 位十六进制 ``run_id`` 作为组键，同组包含两侧 a/b、
+    全部帧与同 run 的 MP4。超出 ``max_total_bytes``（``0`` 关闭）或
+    ``max_run_groups``（``0`` 关闭）时按组最新 mtime 从旧到新整组删除；受保护组：
+    ``run_id == keep_run_id``、最新 mtime 距今 ``< min_group_age_seconds``；软上限：
+    最新组永不删除（全部可删组删完仍超限时只 warning，由 24h TTL 兜底）。
+
+    ``max_total_bytes`` / ``max_run_groups`` 为 ``None`` 时依次取环境变量
+    ``ADAPTIVE_TILE_SEQUENCE_MAX_BYTES`` / ``ADAPTIVE_TILE_SEQUENCE_MAX_GROUPS``
+    覆盖（非法值 warning 一次后回落常量），否则取模块常量。每个目录最多每
+    ``SEQUENCE_CAPACITY_INTERVAL_SECONDS`` 扫描一次（独立节流表，仅 ``scandir``
+    成功后记录；窗口内不扫描直接返回全 0 统计）。
+
+    返回 ``dict(removed_groups, removed_files, freed_bytes, remaining_bytes,
+    remaining_groups)``。
+    """
+    stats = _empty_capacity_stats()
+    try:
+        if temp_dir is None:
+            return stats
+        try:
+            path = os.fspath(temp_dir)
+        except TypeError:
+            return stats
+        if not path:
+            return stats
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return stats
+        if not stat.S_ISDIR(info.st_mode):
+            # 不存在 / 普通文件 / 符号链接（即使指向目录）均拒绝扫描。
+            return stats
+        try:
+            current = time.time() if now is None else float(now)
+        except (TypeError, ValueError):
+            return stats
+
+        max_bytes = _capacity_limit(
+            max_total_bytes, SEQUENCE_MAX_BYTES_ENV, SEQUENCE_MAX_TOTAL_BYTES
+        )
+        max_groups = _capacity_limit(
+            max_run_groups, SEQUENCE_MAX_GROUPS_ENV, SEQUENCE_MAX_RUN_GROUPS
+        )
+        if max_bytes == 0 and max_groups == 0:
+            return stats
+        if min_group_age_seconds is None:
+            min_age = float(SEQUENCE_CAPACITY_MIN_GROUP_AGE_SECONDS)
+        else:
+            try:
+                min_age = float(min_group_age_seconds)
+            except (TypeError, ValueError):
+                min_age = float(SEQUENCE_CAPACITY_MIN_GROUP_AGE_SECONDS)
+
+        dir_key = os.path.normcase(os.path.abspath(path))
+        last = _SEQUENCE_CAPACITY_LAST_BY_DIR.get(dir_key)
+        if last is not None:
+            try:
+                elapsed = current - last
+            except TypeError:
+                elapsed = None
+            if elapsed is not None and 0 <= elapsed < SEQUENCE_CAPACITY_INTERVAL_SECONDS:
+                return stats
+
+        groups = {}
+        with os.scandir(path) as entries:
+            for entry in entries:
+                try:
+                    name = entry.name
+                    run_id = _sequence_file_run_id(name)
+                    if run_id is None:
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        # 目录 / 符号链接 / 设备等非普通文件一律跳过，不跟随链接。
+                        continue
+                    entry_stat = entry.stat(follow_symlinks=False)
+                    bucket = groups.get(run_id)
+                    if bucket is None:
+                        bucket = {
+                            "files": [],
+                            "bytes": 0,
+                            "max_mtime": entry_stat.st_mtime,
+                        }
+                        groups[run_id] = bucket
+                    bucket["files"].append(
+                        (entry.path, name, int(entry_stat.st_size), entry_stat.st_mtime)
+                    )
+                    bucket["bytes"] += int(entry_stat.st_size)
+                    if entry_stat.st_mtime > bucket["max_mtime"]:
+                        bucket["max_mtime"] = entry_stat.st_mtime
+                except Exception as exc:
+                    logger.warning(
+                        "AdaptiveTile sequence capacity skipped %s: %s",
+                        getattr(entry, "name", "?"),
+                        exc,
+                    )
+        # 仅在 scandir 成功完成后记录节流时间，避免瞬时 I/O 异常导致整窗口跳过。
+        _SEQUENCE_CAPACITY_LAST_BY_DIR[dir_key] = current
+
+        remaining_bytes = sum(bucket["bytes"] for bucket in groups.values())
+        remaining_groups = len(groups)
+
+        def _over_bytes(value):
+            return max_bytes > 0 and value > max_bytes
+
+        def _over_groups(value):
+            return max_groups > 0 and value > max_groups
+
+        if not (_over_bytes(remaining_bytes) or _over_groups(remaining_groups)):
+            stats["remaining_bytes"] = remaining_bytes
+            stats["remaining_groups"] = remaining_groups
+            return stats
+
+        keep = str(keep_run_id) if keep_run_id else None
+        ordered = sorted(
+            groups.items(), key=lambda item: (item[1]["max_mtime"], item[0])
+        )
+        newest_id = ordered[-1][0] if ordered else None
+        removed_groups = 0
+        removed_files = 0
+        freed_bytes = 0
+        for run_id, bucket in ordered:
+            if not (_over_bytes(remaining_bytes) or _over_groups(remaining_groups)):
+                break
+            if run_id == newest_id:
+                # 软上限：最新组保持不动（单次运行本身超限时由 TTL 24h 兜底）。
+                continue
+            if keep is not None and run_id == keep:
+                continue
+            if current - bucket["max_mtime"] < min_age:
+                continue
+            group_removed_any = False
+            group_all_removed = True
+            for file_path, file_name, file_bytes, _ in bucket["files"]:
+                try:
+                    os.remove(file_path)
+                except Exception as exc:
+                    group_all_removed = False
+                    logger.warning(
+                        "AdaptiveTile sequence capacity delete failed (%s): %s",
+                        file_name,
+                        exc,
+                    )
+                    continue
+                removed_files += 1
+                freed_bytes += file_bytes
+                remaining_bytes -= file_bytes
+                group_removed_any = True
+            if group_removed_any:
+                removed_groups += 1
+            if group_all_removed:
+                remaining_groups -= 1
+
+        stats["removed_groups"] = removed_groups
+        stats["removed_files"] = removed_files
+        stats["freed_bytes"] = freed_bytes
+        stats["remaining_bytes"] = remaining_bytes
+        stats["remaining_groups"] = remaining_groups
+        if removed_files > 0:
+            logger.info(
+                "AdaptiveTile sequence capacity cleanup: removed %d groups / %d files, "
+                "freed %.2f MiB, remaining %.2f MiB in %d groups",
+                removed_groups,
+                removed_files,
+                freed_bytes / (1024.0 * 1024.0),
+                remaining_bytes / (1024.0 * 1024.0),
+                remaining_groups,
+            )
+        if _over_bytes(remaining_bytes) or _over_groups(remaining_groups):
+            logger.warning(
+                "AdaptiveTile sequence capacity still exceeded after cleanup: "
+                "%d bytes in %d groups (limits %d bytes / %d groups); "
+                "protected or newest groups retained.",
+                remaining_bytes,
+                remaining_groups,
+                max_bytes,
+                max_groups,
+            )
+        return stats
+    except Exception as exc:  # 容量治理永不抛出，绝不影响节点结果。
+        logger.warning("AdaptiveTile sequence capacity cleanup failed: %s", exc)
+        return _empty_capacity_stats()
+
+
 def _default_temp_dir():
     try:
         import folder_paths
@@ -841,7 +1123,9 @@ def _save_png(array, temp_dir, side, token, index=None):
         filename = f"{TEMP_PREFIX}_{side}_{index + 1:02d}_{token}.png"
     path = os.path.join(temp_dir, filename)
     try:
-        Image.fromarray(array).save(path, format="PNG", compress_level=4)
+        Image.fromarray(array).save(
+            path, format="PNG", compress_level=SEQUENCE_PNG_COMPRESS_LEVEL
+        )
     except Exception:
         # REV-7：写出失败（磁盘满/权限/编码异常）时清理已部分写入的目标文件，
         # 清理自身失败仅记 warning，原始异常按既有路径继续传播。
@@ -859,7 +1143,7 @@ def _save_png(array, temp_dir, side, token, index=None):
 
 
 # ---------------------------------------------------------------------------
-# 2.7.0 VIDEO 流式窗口 payload 构建
+# VIDEO 流式窗口 payload 构建（2.7.0 起）
 # ---------------------------------------------------------------------------
 
 def _coerce_window_param(value, name, minimum=None):
@@ -989,7 +1273,7 @@ def build_window_media_stream(
     crf=DEFAULT_CRF,
     progress=None,
 ):
-    """为 VIDEO 对比节点的一侧构建 payload v3（2.7.0 流式路径，单次遍历）。
+    """为 VIDEO 对比节点的一侧构建 payload v3（VIDEO 流式路径，2.7.0 起，单次遍历）。
 
     与 2.6.0 已移除的旧 ``build_window_media`` 的区别：
       - ``frames`` 是**单次遍历**的 uint8 RGB 帧流（已合成/旋转/裁剪），严格

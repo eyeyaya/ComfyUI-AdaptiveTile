@@ -889,6 +889,502 @@ class TestCleanupExpiredSequences(unittest.TestCase):
         )
 
 
+@unittest.skipIf(np is None, "需要 numpy / Pillow（ComfyUI 自带依赖）")
+class TestEnforceSequenceCapacity(unittest.TestCase):
+    NOW = 1_800_000_000.0
+    G1 = "aaaaaaaaaaa1"
+    G2 = "bbbbbbbbbbb2"
+    G3 = "ccccccccccc3"
+    G4 = "ddddddddddd4"
+    KEEP = "eeeeeeeeeee5"
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp(prefix="adaptive_capacity_test_")
+        mp.reset_sequence_cleanup_throttle()
+        self._saved_env = {
+            name: os.environ.pop(name, None)
+            for name in (mp.SEQUENCE_MAX_BYTES_ENV, mp.SEQUENCE_MAX_GROUPS_ENV)
+        }
+        self.old = self.NOW - 3600
+        self.recent = self.NOW - 10
+
+    def tearDown(self):
+        for name, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _touch(self, name, size=10, mtime=None, directory=None):
+        base = directory or self.temp_dir
+        path = os.path.join(base, name)
+        with open(path, "wb") as handle:
+            handle.write(b"x" * size)
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        return path
+
+    def _names(self, directory=None):
+        return set(os.listdir(directory or self.temp_dir))
+
+    def _seq_names(self, run_id, sides=("a",), frames=1):
+        return [
+            f"adaptive_compare_{run_id}_{side}_{frame:04d}.png"
+            for side in sides
+            for frame in range(1, frames + 1)
+        ]
+
+    def test_evicts_oldest_group_by_total_bytes_whole_group(self):
+        g1_files = (
+            self._seq_names(self.G1, sides=("a", "b"), frames=2)
+            + [f"adaptive_compare_a_{self.G1}.mp4", f"adaptive_compare_b_02_{self.G1}.png"]
+        )
+        g2_files = self._seq_names(self.G2)
+        g3_files = self._seq_names(self.G3)
+        for name in g1_files:
+            self._touch(name, size=100, mtime=self.old - 300)
+        for name in g2_files:
+            self._touch(name, size=100, mtime=self.old - 200)
+        for name in g3_files:
+            self._touch(name, size=100, mtime=self.old - 100)
+        self._touch("notes.txt", size=999, mtime=self.old - 500)
+
+        with self.assertLogs(mp.logger, level="INFO") as logs:
+            stats = mp.enforce_sequence_capacity(
+                self.temp_dir, now=self.NOW, max_total_bytes=600,
+                max_run_groups=0, min_group_age_seconds=60,
+            )
+        self.assertEqual(stats["removed_groups"], 1)
+        self.assertEqual(stats["removed_files"], len(g1_files))
+        self.assertEqual(stats["freed_bytes"], 100 * len(g1_files))
+        # G1 整组 6 个文件（两侧 4 帧 + 同 run MP4 + 遗留 PNG）一次删完。
+        self.assertEqual(stats["remaining_bytes"], 200)
+        self.assertEqual(stats["remaining_groups"], 2)
+        self.assertEqual(self._names(), set(g2_files + g3_files + ["notes.txt"]))
+        self.assertTrue(any("removed 1 groups" in line for line in logs.output))
+
+        mp.reset_sequence_cleanup_throttle()
+        stats2 = mp.enforce_sequence_capacity(
+            self.temp_dir, now=self.NOW, max_total_bytes=600,
+            max_run_groups=0, min_group_age_seconds=60,
+        )
+        self.assertEqual(stats2["removed_groups"], 0)
+        self.assertEqual(stats2["remaining_bytes"], 200)
+        self.assertEqual(stats2["remaining_groups"], 2)
+
+    def test_evicts_by_group_count_keeping_newest(self):
+        groups = (self.G1, self.G2, self.G3, self.G4)
+        for index, run_id in enumerate(groups):
+            self._touch(
+                f"adaptive_compare_{run_id}_a_0001.png", size=50,
+                mtime=self.old - 100 + index,
+            )
+        stats = mp.enforce_sequence_capacity(
+            self.temp_dir, now=self.NOW, max_total_bytes=0,
+            max_run_groups=2, min_group_age_seconds=60,
+        )
+        self.assertEqual(stats["removed_groups"], 2)
+        self.assertEqual(stats["removed_files"], 2)
+        self.assertEqual(stats["remaining_groups"], 2)
+        self.assertEqual(stats["remaining_bytes"], 100)
+        self.assertEqual(
+            self._names(),
+            {
+                f"adaptive_compare_{self.G3}_a_0001.png",
+                f"adaptive_compare_{self.G4}_a_0001.png",
+            },
+        )
+
+    def test_group_count_one_keeps_newest_and_zero_disables(self):
+        for index, run_id in enumerate((self.G1, self.G2, self.G3)):
+            self._touch(
+                f"adaptive_compare_{run_id}_a_0001.png", size=20,
+                mtime=self.old - 100 + index,
+            )
+        stats = mp.enforce_sequence_capacity(
+            self.temp_dir, now=self.NOW, max_total_bytes=0,
+            max_run_groups=1, min_group_age_seconds=60,
+        )
+        self.assertEqual(stats["removed_groups"], 2)
+        self.assertEqual(stats["remaining_groups"], 1)
+        self.assertEqual(
+            self._names(), {f"adaptive_compare_{self.G3}_a_0001.png"}
+        )
+        mp.reset_sequence_cleanup_throttle()
+        stats_disabled = mp.enforce_sequence_capacity(
+            self.temp_dir, now=self.NOW, max_total_bytes=0,
+            max_run_groups=0, min_group_age_seconds=60,
+        )
+        self.assertEqual(
+            stats_disabled,
+            {
+                "removed_groups": 0, "removed_files": 0, "freed_bytes": 0,
+                "remaining_bytes": 0, "remaining_groups": 0,
+            },
+        )
+        self.assertEqual(
+            self._names(), {f"adaptive_compare_{self.G3}_a_0001.png"}
+        )
+
+    def test_keep_run_id_protects_group_and_removes_next_oldest(self):
+        for index, run_id in enumerate((self.KEEP, self.G1, self.G2, self.G3)):
+            self._touch(
+                f"adaptive_compare_{run_id}_a_0001.png", size=10,
+                mtime=self.old - 100 + index,
+            )
+        stats = mp.enforce_sequence_capacity(
+            self.temp_dir, now=self.NOW, max_total_bytes=0,
+            max_run_groups=2, min_group_age_seconds=60,
+            keep_run_id=self.KEEP,
+        )
+        # 受保护的 KEEP 保留；按最旧优先依次删 G1、G2 直到满足组数上限 2。
+        self.assertEqual(stats["removed_groups"], 2)
+        self.assertEqual(stats["remaining_groups"], 2)
+        self.assertEqual(
+            self._names(),
+            {
+                f"adaptive_compare_{run_id}_a_0001.png"
+                for run_id in (self.KEEP, self.G3)
+            },
+        )
+
+    def test_min_group_age_protects_fresh_groups(self):
+        # G1 比 G2 旧但最新 mtime 距 now 仅 10s（<60s）→ 受保护；删 G2。
+        self._touch(
+            f"adaptive_compare_{self.G1}_a_0001.png", size=10, mtime=self.old - 100
+        )
+        self._touch(
+            f"adaptive_compare_{self.G1}_a_0002.png", size=10, mtime=self.recent
+        )
+        self._touch(
+            f"adaptive_compare_{self.G2}_a_0001.png", size=10, mtime=self.old - 200
+        )
+        self._touch(
+            f"adaptive_compare_{self.G3}_a_0001.png", size=10, mtime=self.old - 50
+        )
+        stats = mp.enforce_sequence_capacity(
+            self.temp_dir, now=self.NOW, max_total_bytes=0,
+            max_run_groups=2, min_group_age_seconds=60,
+        )
+        self.assertEqual(stats["removed_groups"], 1)
+        self.assertEqual(stats["removed_files"], 1)
+        self.assertEqual(stats["remaining_groups"], 2)
+        self.assertNotIn(
+            f"adaptive_compare_{self.G2}_a_0001.png", self._names()
+        )
+        self.assertIn(
+            f"adaptive_compare_{self.G1}_a_0002.png", self._names()
+        )
+
+    def test_soft_cap_keeps_newest_group_and_warns(self):
+        # 单组本身超限：最新组不删，只 warning。
+        self._touch(
+            f"adaptive_compare_{self.G1}_a_0001.png", size=1000,
+            mtime=self.old - 10,
+        )
+        with self.assertLogs(mp.logger, level="WARNING") as logs:
+            stats = mp.enforce_sequence_capacity(
+                self.temp_dir, now=self.NOW, max_total_bytes=10,
+                max_run_groups=0, min_group_age_seconds=60,
+            )
+        self.assertEqual(stats["removed_groups"], 0)
+        self.assertEqual(stats["removed_files"], 0)
+        self.assertEqual(stats["remaining_bytes"], 1000)
+        self.assertEqual(stats["remaining_groups"], 1)
+        self.assertEqual(
+            self._names(), {f"adaptive_compare_{self.G1}_a_0001.png"}
+        )
+        self.assertTrue(any("still exceeded" in line for line in logs.output))
+
+        # 删除全部可删旧组后仍超限：最新组保留并停机 warning。
+        self._touch(
+            f"adaptive_compare_{self.G2}_a_0001.png", size=100,
+            mtime=self.old - 100,
+        )
+        self._touch(
+            f"adaptive_compare_{self.G3}_a_0001.png", size=100,
+            mtime=self.old - 50,
+        )
+        mp.reset_sequence_cleanup_throttle()
+        with self.assertLogs(mp.logger, level="INFO") as logs2:
+            stats2 = mp.enforce_sequence_capacity(
+                self.temp_dir, now=self.NOW, max_total_bytes=50,
+                max_run_groups=0, min_group_age_seconds=60,
+            )
+        self.assertEqual(stats2["removed_groups"], 2)
+        self.assertEqual(stats2["remaining_groups"], 1)
+        self.assertEqual(stats2["remaining_bytes"], 1000)
+        self.assertEqual(
+            self._names(), {f"adaptive_compare_{self.G1}_a_0001.png"}
+        )
+        self.assertTrue(any("still exceeded" in line for line in logs2.output))
+
+    def test_non_candidates_dirs_and_symlinks_ignored(self):
+        target_dir = os.path.join(self.temp_dir, f"adaptive_compare_{self.G1}_a_0001.png")
+        os.mkdir(target_dir)
+        os.utime(target_dir, (self.old, self.old))
+        self._touch("adaptive_compare_notrun.png", size=999, mtime=self.old)
+        self._touch(f"adaptive_compare_{self.G1}_c_0001.png", size=999, mtime=self.old)
+        self._touch(f"adaptive_compare_{self.G1}_a_001.png", size=999, mtime=self.old)
+        self._touch(f"x_adaptive_compare_{self.G1}_a_0001.png", size=999, mtime=self.old)
+        self._touch(f"adaptive_compare_{self.G1}_b_0001.png", size=20, mtime=self.old - 5)
+        self._touch(f"adaptive_compare_{self.G2}_a_0001.png", size=20, mtime=self.old - 4)
+
+        outer = tempfile.mkdtemp(prefix="adaptive_capacity_outer_")
+        self.addCleanup(shutil.rmtree, outer, True)
+        secret = self._touch("secret.bin", size=777, mtime=self.old, directory=outer)
+        link_name = f"adaptive_compare_{self.G3}_a_0001.png"
+        link_path = os.path.join(self.temp_dir, link_name)
+        try:
+            os.symlink(secret, link_path)
+        except (OSError, NotImplementedError):
+            link_path = None
+
+        stats = mp.enforce_sequence_capacity(
+            self.temp_dir, now=self.NOW, max_total_bytes=0,
+            max_run_groups=1, min_group_age_seconds=60,
+        )
+        self.assertEqual(stats["removed_groups"], 1)
+        self.assertEqual(stats["removed_files"], 1)
+        self.assertEqual(stats["remaining_groups"], 1)
+        self.assertEqual(stats["remaining_bytes"], 20)
+        self.assertTrue(os.path.isdir(target_dir))
+        self.assertTrue(os.path.isfile(secret))
+        for name in (
+            "adaptive_compare_notrun.png",
+            f"adaptive_compare_{self.G1}_c_0001.png",
+            f"adaptive_compare_{self.G1}_a_001.png",
+            f"x_adaptive_compare_{self.G1}_a_0001.png",
+        ):
+            self.assertIn(name, self._names())
+        self.assertNotIn(f"adaptive_compare_{self.G1}_b_0001.png", self._names())
+        self.assertIn(f"adaptive_compare_{self.G2}_a_0001.png", self._names())
+        if link_path is not None:
+            self.assertTrue(os.path.lexists(link_path))
+
+    def test_delete_failure_warns_and_continues(self):
+        g1_a = f"adaptive_compare_{self.G1}_a_0001.png"
+        g1_b = f"adaptive_compare_{self.G1}_b_0001.png"
+        g2 = f"adaptive_compare_{self.G2}_a_0001.png"
+        g3 = f"adaptive_compare_{self.G3}_a_0001.png"
+        first_path = self._touch(g1_a, size=30, mtime=self.old - 300)
+        self._touch(g1_b, size=30, mtime=self.old - 300)
+        self._touch(g2, size=30, mtime=self.old - 200)
+        self._touch(g3, size=30, mtime=self.old - 100)
+        real_remove = os.remove
+
+        def flaky_remove(path, *args, **kwargs):
+            if os.path.basename(path) == g1_a:
+                raise PermissionError("locked")
+            return real_remove(path, *args, **kwargs)
+
+        with unittest.mock.patch.object(mp.os, "remove", side_effect=flaky_remove), \
+                self.assertLogs(mp.logger, level="INFO") as logs:
+            stats = mp.enforce_sequence_capacity(
+                self.temp_dir, now=self.NOW, max_total_bytes=0,
+                max_run_groups=1, min_group_age_seconds=60,
+            )
+        # G1 部分失败：删掉 g1_b；G2 整组删除；G3 最新保留。
+        self.assertEqual(stats["removed_files"], 2)
+        self.assertEqual(stats["removed_groups"], 2)
+        self.assertEqual(stats["freed_bytes"], 60)
+        self.assertEqual(stats["remaining_bytes"], 60)
+        self.assertEqual(stats["remaining_groups"], 2)
+        self.assertEqual(self._names(), {g1_a, g3})
+        self.assertTrue(os.path.isfile(first_path))
+        self.assertTrue(any("locked" in line for line in logs.output))
+        self.assertTrue(any("still exceeded" in line for line in logs.output))
+
+    def test_throttle_window_reset_and_scandir_failure(self):
+        g1 = f"adaptive_compare_{self.G1}_a_0001.png"
+        g2 = f"adaptive_compare_{self.G2}_a_0001.png"
+        self._touch(g1, size=10, mtime=self.old - 200)
+        self._touch(g2, size=10, mtime=self.old - 100)
+        stats = mp.enforce_sequence_capacity(
+            self.temp_dir, now=self.NOW, max_total_bytes=0,
+            max_run_groups=1, min_group_age_seconds=60,
+        )
+        self.assertEqual(stats["removed_groups"], 1)
+        self.assertEqual(self._names(), {g2})
+
+        # 节流窗口内新增旧文件也不扫描（返回全 0 统计，不删除）。
+        g3 = f"adaptive_compare_{self.G3}_a_0001.png"
+        self._touch(g3, size=10, mtime=self.old - 50)
+        throttled = mp.enforce_sequence_capacity(
+            self.temp_dir, now=self.NOW + 10, max_total_bytes=0,
+            max_run_groups=1, min_group_age_seconds=60,
+        )
+        self.assertEqual(
+            throttled,
+            {
+                "removed_groups": 0, "removed_files": 0, "freed_bytes": 0,
+                "remaining_bytes": 0, "remaining_groups": 0,
+            },
+        )
+        self.assertEqual(self._names(), {g2, g3})
+        # TTL 清理节流与容量节流相互独立：同目录同 now 仍可执行 TTL 清理。
+        expired = f"adaptive_compare_{self.G4}_b_0001.png"
+        self._touch(
+            expired, size=5,
+            mtime=self.NOW - mp.SEQUENCE_TTL_SECONDS - 100,
+        )
+        self.assertEqual(
+            mp.cleanup_expired_sequences(self.temp_dir, now=self.NOW + 10), 1
+        )
+        self.assertNotIn(expired, self._names())
+
+        later = self.NOW + mp.SEQUENCE_CAPACITY_INTERVAL_SECONDS + 1
+        stats2 = mp.enforce_sequence_capacity(
+            self.temp_dir, now=later, max_total_bytes=0,
+            max_run_groups=1, min_group_age_seconds=60,
+        )
+        self.assertEqual(stats2["removed_groups"], 1)
+        self.assertEqual(self._names(), {g3})
+
+        # 重置后立即允许扫描；scandir 失败不写节流时间，后续调用仍能扫描。
+        g4 = f"adaptive_compare_{self.KEEP}_a_0001.png"
+        self._touch(g4, size=10, mtime=self.old - 900)
+        mp.reset_sequence_cleanup_throttle()
+        with unittest.mock.patch.object(
+            mp.os, "scandir", side_effect=OSError("scan boom")
+        ), self.assertLogs(mp.logger, level="WARNING"):
+            failed = mp.enforce_sequence_capacity(
+                self.temp_dir, now=later + 1, max_total_bytes=0,
+                max_run_groups=1, min_group_age_seconds=60,
+            )
+        self.assertEqual(failed["removed_files"], 0)
+        self.assertEqual(self._names(), {g3, g4})
+        stats3 = mp.enforce_sequence_capacity(
+            self.temp_dir, now=later + 2, max_total_bytes=0,
+            max_run_groups=1, min_group_age_seconds=60,
+        )
+        self.assertEqual(stats3["removed_groups"], 1)
+        self.assertEqual(self._names(), {g3})
+
+    def test_env_override_and_invalid_fallback(self):
+        g1 = f"adaptive_compare_{self.G1}_a_0001.png"
+        g2 = f"adaptive_compare_{self.G2}_a_0001.png"
+        self._touch(g1, size=10, mtime=self.old - 200)
+        self._touch(g2, size=10, mtime=self.old - 100)
+        os.environ[mp.SEQUENCE_MAX_GROUPS_ENV] = "1"
+        os.environ[mp.SEQUENCE_MAX_BYTES_ENV] = "0"
+        stats = mp.enforce_sequence_capacity(
+            self.temp_dir, now=self.NOW, min_group_age_seconds=60,
+        )
+        self.assertEqual(stats["removed_groups"], 1)
+        self.assertEqual(self._names(), {g2})
+
+        # 显式参数优先于环境变量。
+        mp.reset_sequence_cleanup_throttle()
+        os.environ[mp.SEQUENCE_MAX_GROUPS_ENV] = "5"
+        stats2 = mp.enforce_sequence_capacity(
+            self.temp_dir, now=self.NOW + 1, max_total_bytes=0,
+            max_run_groups=1, min_group_age_seconds=60,
+        )
+        self.assertEqual(stats2["removed_files"], 0)
+        self.assertEqual(self._names(), {g2})
+
+        # 非法值 warning 一次并回落常量。
+        g3 = f"adaptive_compare_{self.G3}_a_0001.png"
+        self._touch(g3, size=10, mtime=self.old - 300)
+        mp.reset_sequence_cleanup_throttle()
+        os.environ[mp.SEQUENCE_MAX_GROUPS_ENV] = "not-a-number"
+        os.environ[mp.SEQUENCE_MAX_BYTES_ENV] = "-5"
+        with unittest.mock.patch.object(mp, "SEQUENCE_MAX_RUN_GROUPS", 1), \
+                unittest.mock.patch.object(mp, "SEQUENCE_MAX_TOTAL_BYTES", 0), \
+                self.assertLogs(mp.logger, level="WARNING") as logs:
+            stats3 = mp.enforce_sequence_capacity(
+                self.temp_dir, now=self.NOW + 2, min_group_age_seconds=60,
+            )
+        self.assertEqual(stats3["removed_groups"], 1)
+        self.assertEqual(self._names(), {g2})
+        self.assertEqual(
+            sum("is invalid" in line for line in logs.output), 2
+        )
+        # 同一非法值再次调用不重复 warning。
+        mp.reset_sequence_cleanup_throttle()
+        self._touch(g3, size=10, mtime=self.old - 300)
+        with unittest.mock.patch.object(mp, "SEQUENCE_MAX_RUN_GROUPS", 1), \
+                unittest.mock.patch.object(mp, "SEQUENCE_MAX_TOTAL_BYTES", 0):
+            stats4 = mp.enforce_sequence_capacity(
+                self.temp_dir, now=self.NOW + 3, min_group_age_seconds=60,
+            )
+        self.assertEqual(stats4["removed_groups"], 1)
+
+    def test_guard_paths_never_raise(self):
+        g1 = self._touch(
+            f"adaptive_compare_{self.G1}_a_0001.png", size=10, mtime=self.old
+        )
+        zero = {
+            "removed_groups": 0, "removed_files": 0, "freed_bytes": 0,
+            "remaining_bytes": 0, "remaining_groups": 0,
+        }
+        self.assertEqual(mp.enforce_sequence_capacity(None, now=self.NOW), zero)
+        self.assertEqual(mp.enforce_sequence_capacity("", now=self.NOW), zero)
+        missing = os.path.join(self.temp_dir, "missing_child")
+        self.assertEqual(mp.enforce_sequence_capacity(missing, now=self.NOW), zero)
+        self.assertFalse(os.path.exists(missing))
+        self.assertEqual(mp.enforce_sequence_capacity(g1, now=self.NOW), zero)
+        self.assertEqual(
+            mp.enforce_sequence_capacity(self.temp_dir, now="bad"), zero
+        )
+        outer = tempfile.mkdtemp(prefix="adaptive_capacity_outer_")
+        self.addCleanup(shutil.rmtree, outer, True)
+        link_dir = os.path.join(self.temp_dir, "link_to_outer")
+        try:
+            os.symlink(outer, link_dir, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("当前环境无法创建目录符号链接")
+        self.assertEqual(
+            mp.enforce_sequence_capacity(link_dir, now=self.NOW), zero
+        )
+        self.assertTrue(os.path.isfile(g1))
+        # 内部异常不抛出且不污染节流。
+        mp.reset_sequence_cleanup_throttle()
+        with unittest.mock.patch.object(
+            mp.os.path, "normcase", side_effect=RuntimeError("boom")
+        ), self.assertLogs(mp.logger, level="WARNING"):
+            self.assertEqual(
+                mp.enforce_sequence_capacity(
+                    self.temp_dir, now=self.NOW, max_total_bytes=0,
+                    max_run_groups=1, min_group_age_seconds=60,
+                ),
+                zero,
+            )
+        self.assertEqual(
+            mp.enforce_sequence_capacity(
+                self.temp_dir, now=self.NOW, max_total_bytes=0,
+                max_run_groups=0, min_group_age_seconds=60,
+            ),
+            zero,
+        )
+
+    def test_png_writers_use_compress_level_constant(self):
+        calls = []
+
+        class _CaptureImage:
+            def save(self, path, format=None, compress_level=None):
+                calls.append((format, compress_level))
+                with open(path, "wb") as handle:
+                    handle.write(b"fake-png")
+
+        array = np.zeros((4, 6, 3), dtype=np.uint8)
+        with unittest.mock.patch.object(mp, "SEQUENCE_PNG_COMPRESS_LEVEL", 3), \
+                unittest.mock.patch.object(
+                    mp.Image, "fromarray", return_value=_CaptureImage()
+                ):
+            ref = mp._save_sequence_frame(
+                array, os.path.join(self.temp_dir, "frame.png"), "frame.png", 1
+            )
+            legacy = mp._save_png(array, self.temp_dir, "a", "tok")
+        self.assertEqual(calls, [("PNG", 3), ("PNG", 3)])
+        self.assertEqual(ref["filename"], "frame.png")
+        self.assertEqual((ref["width"], ref["height"], ref["index"]), (6, 4, 1))
+        self.assertEqual(legacy["filename"], "adaptive_compare_a_tok.png")
+        self.assertEqual(mp.SEQUENCE_PNG_COMPRESS_LEVEL, 4)
+
+
 class _RecordingStream:
     """PyAV 编码流代理：记录逐帧/无参 flush 调用次数，可注入逐帧失败。"""
 

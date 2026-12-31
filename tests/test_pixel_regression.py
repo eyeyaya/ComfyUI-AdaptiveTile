@@ -846,5 +846,133 @@ class TestPixelRegression(unittest.TestCase):
             node.merge([tiles[:-1]], [tile_info], ["sine"], [1.0])
 
 
+    def test_merge_validates_tile_info_and_bounds_once(self):
+        """B3：单次 Merge 只校验 tile_info 一次、只计算 _grid_boundary_overlaps 一次。"""
+        image = _gradient(160, 160)
+        tiles, tile_info, _ = _split(image)
+        real_tg_validate = at._geometry.validate_tile_info
+        validate_calls = []
+
+        def validate_spy(info):
+            validate_calls.append(info)
+            return real_tg_validate(info)
+
+        real_bounds = at._geometry._grid_boundary_overlaps
+        bounds_flags = []
+
+        def bounds_spy(tile_info_arg, regions, *, validate=True):
+            bounds_flags.append(validate)
+            return real_bounds(tile_info_arg, regions, validate=validate)
+
+        with mock.patch.object(at, "validate_tile_info", side_effect=validate_spy), \
+                mock.patch.object(
+                    at._geometry, "validate_tile_info", side_effect=validate_spy
+                ), \
+                mock.patch.object(
+                    at._geometry, "_grid_boundary_overlaps", side_effect=bounds_spy
+                ):
+            merged, info = at.AdaptiveTileMerge().merge(tiles, tile_info, "sine", 1.0)
+        self.assertEqual(len(validate_calls), 1)
+        self.assertEqual(len(bounds_flags), 1)
+        self.assertFalse(bounds_flags[0])
+        self.assertEqual(tuple(merged.shape), tuple(image.shape))
+
+    def test_color_match_validates_tile_info_once(self):
+        """B3：ColorMatch 自身校验一次，resolve_output_geometry 复用不再校验。"""
+        image = _gradient(160, 160)
+        tiles, tile_info, _ = _split(image)
+        real_tg_validate = cm._geometry.validate_tile_info
+        calls = []
+
+        def spy(info):
+            calls.append(info)
+            return real_tg_validate(info)
+
+        with mock.patch.object(cm, "validate_tile_info", side_effect=spy), \
+                mock.patch.object(
+                    cm._geometry, "validate_tile_info", side_effect=spy
+                ):
+            cm._color_match_core(
+                tiles, tile_info, "reference", 1.0, image, False, "split"
+            )
+        self.assertEqual(len(calls), 1)
+
+    def test_merge_validation_result_still_checked_for_bad_tile_info(self):
+        """B3：validate=False 的复用不削弱公共入口校验。"""
+        image = _gradient(160, 160)
+        tiles, tile_info, _ = _split(image)
+        bad = dict(tile_info, tile_count=999)
+        with self.assertRaisesRegex(ValueError, "tile_count"):
+            at.AdaptiveTileMerge().merge(tiles, bad, "sine", 1.0)
+        with self.assertRaisesRegex(ValueError, "tile_count"):
+            cm._color_match_core(
+                tiles, bad, "reference", 1.0, image, False, "split"
+            )
+
+    def test_validate_merge_accumulation_matches_legacy_mask(self):
+        """B3：分块有限性检测的计数 / 包围盒 / 文案与旧全量掩码实现逐字一致。"""
+        def legacy_message(canvas, weights, out_w, out_h):
+            invalid = (
+                (~torch.isfinite(weights))
+                | (weights <= 0)
+                | (~torch.isfinite(canvas)).any(dim=-1, keepdim=True)
+            )
+            if not bool(invalid.any()):
+                return None
+            indices = invalid.nonzero(as_tuple=False)
+            bad_pixels = int(indices.shape[0])
+            ys = indices[:, 1]
+            xs = indices[:, 2]
+            y_min = int(ys.min().item())
+            y_max = int(ys.max().item()) + 1
+            x_min = int(xs.min().item())
+            x_max = int(xs.max().item()) + 1
+            return (
+                f"合并失败：{bad_pixels} 个输出像素权重无效（<= 0 或非有限值）或结果非有限，"
+                f"包围盒 x=[{x_min}, {x_max})、y=[{y_min}, {y_max})，"
+                f"输出画布 {out_w}x{out_h}。"
+                "请检查 tile_info 的块几何与 output_scale 设置。"
+            )
+
+        shape = (2, 37, 45, 3)
+        canvas = torch.zeros(shape, dtype=torch.float32)
+        weights = torch.ones((2, 37, 45, 1), dtype=torch.float32)
+
+        # 全部有效 → 不抛错
+        self.assertIsNone(at._validate_merge_accumulation(canvas, weights, 45, 37))
+
+        canvas[0, 2, 5, 1] = float("nan")
+        canvas[1, 35, 44, 0] = float("inf")
+        canvas[1, 20, 40, 2] = float("-inf")
+        weights[0, 10, 3, 0] = 0.0
+        weights[1, 10, 3, 0] = -1.0
+        weights[1, 12, 7, 0] = float("nan")
+        expected = legacy_message(canvas, weights, 45, 37)
+        self.assertIsNotNone(expected)
+
+        for chunk_rows in (1, 2, 3, 7, 36, 37, 256, 1000):
+            with self.subTest(chunk_rows=chunk_rows):
+                with self.assertRaises(ValueError) as ctx:
+                    at._validate_merge_accumulation(
+                        canvas, weights, 45, 37, chunk_rows=chunk_rows
+                    )
+                self.assertEqual(str(ctx.exception), expected)
+
+        # 同一像素在多个 batch 都无效：坏点数按 batch 累加，包围盒相同
+        canvas2 = torch.zeros((2, 8, 6, 3), dtype=torch.float32)
+        weights2 = torch.ones((2, 8, 6, 1), dtype=torch.float32)
+        weights2[0, 1, 2, 0] = 0.0
+        weights2[1, 1, 2, 0] = 0.0
+        expected2 = legacy_message(canvas2, weights2, 6, 8)
+        with self.assertRaises(ValueError) as ctx2:
+            at._validate_merge_accumulation(canvas2, weights2, 6, 8, chunk_rows=3)
+        self.assertEqual(str(ctx2.exception), expected2)
+        self.assertIn("2 个输出像素", expected2)
+        self.assertIn("x=[2, 3)、y=[1, 2)", expected2)
+
+        # 非法 chunk_rows 报错
+        with self.assertRaisesRegex(ValueError, "chunk_rows"):
+            at._validate_merge_accumulation(canvas, weights, 45, 37, chunk_rows=0)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

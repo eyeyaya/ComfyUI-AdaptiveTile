@@ -42,12 +42,16 @@ def main() -> int:
     if not args.skip_node:
         node = shutil.which("node")
         if not node:
-            print("未找到 node，无法执行 node --check（可用 --skip-node 跳过）。")
+            print("未找到 node，无法执行 node --check / Node 逻辑测试（可用 --skip-node 跳过）。")
             results.append(("frontend syntax", False))
+            results.append(("frontend logic tests", False))
         else:
+            viewer_ok = _run("frontend syntax", [node, "--check", "web/compare_viewer.js"])
+            logic_ok = _run("frontend syntax (logic)", [node, "--check", "web/compare_logic.js"])
+            results.append(("frontend syntax", viewer_ok and logic_ok))
             results.append((
-                "frontend syntax",
-                _run("frontend syntax", [node, "--check", "web/compare_viewer.js"]),
+                "frontend logic tests",
+                _run("frontend logic tests", [node, "tests/test_compare_logic.js"]),
             ))
 
     results.append((

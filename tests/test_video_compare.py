@@ -638,6 +638,34 @@ class TestVideoCompareBackend(unittest.TestCase):
         self.assertIn(("A", "iter_close"), video.events)
         self.assertIn(("A", "close"), video.events)
 
+    def test_sequence_capacity_enforced_with_none_keep_run_id(self):
+        video = FakeVideo(_make_frames(2, 8, 8), 12)
+        with unittest.mock.patch.object(
+            mp, "encode_rgb24_sequence", side_effect=mp.EncoderUnavailable("no encoder")
+        ), unittest.mock.patch.object(
+            mp, "cleanup_expired_sequences", return_value=0
+        ) as cleanup, unittest.mock.patch.object(
+            mp, "enforce_sequence_capacity",
+            return_value={"removed_groups": 0},
+        ) as enforce:
+            result = self.node.compare(video_a=[video])
+        self.assertIs(result["result"][0][0], video)
+        self.assertNotIn("run_id", self._payload(result))
+        cleanup.assert_called_once_with(TEMP_DIR, keep_run_id=None)
+        enforce.assert_called_once_with(TEMP_DIR, keep_run_id=None)
+
+    def test_sequence_capacity_exception_does_not_affect_result(self):
+        video = FakeVideo(_make_frames(2, 8, 8), 12)
+        with unittest.mock.patch.object(
+            mp, "encode_rgb24_sequence", side_effect=mp.EncoderUnavailable("no encoder")
+        ), unittest.mock.patch.object(
+            mp, "enforce_sequence_capacity",
+            side_effect=RuntimeError("capacity boom"),
+        ), self.assertLogs(vcv.logger, level="WARNING") as logs:
+            result = self.node.compare(video_a=[video])
+        self.assertIs(result["result"][0][0], video)
+        self.assertTrue(any("capacity boom" in line for line in logs.output))
+
     def test_metadata_failure_does_not_affect_passthrough(self):
         video = FakeVideo(_make_frames(3), 12, metadata_error="bad metadata")
         result = self.node.compare(video_a=[video])
@@ -1536,6 +1564,92 @@ class TestPhase21PlanAndHelpers(unittest.TestCase):
         for frame in bad_frames:
             error = _assert_vp_error(self, "decode_failed", vp.validate_frame_geometry, frame, metadata)
             self.assertIn("不一致", str(error))
+
+
+class _SeekSpyCodecContext:
+    """包装真实 CodecContext：统计 flush_buffers 调用次数，可注入异常。"""
+
+    def __init__(self, inner, owner):
+        self._inner = inner
+        self._owner = owner
+
+    def flush_buffers(self):
+        self._owner.flush_calls += 1
+        if self._owner.flush_error is not None:
+            raise self._owner.flush_error
+        flush = getattr(self._inner, "flush_buffers", None)
+        if flush is not None:
+            flush()
+
+
+class _SeekSpyStream:
+    def __init__(self, inner, owner):
+        self._inner = inner
+        self._owner = owner
+        self.codec_context = (
+            None
+            if owner.hide_codec_context
+            else _SeekSpyCodecContext(inner.codec_context, owner)
+        )
+
+    @property
+    def time_base(self):
+        return self._inner.time_base
+
+    @property
+    def thread_type(self):
+        return getattr(self._inner, "thread_type", None)
+
+    @thread_type.setter
+    def thread_type(self, value):
+        self._inner.thread_type = value
+
+
+class _SeekSpyContainer:
+    """包装真实 av 容器：统计 seek/flush/close，可注入 seek/flush/demux 异常。"""
+
+    def __init__(
+        self,
+        inner,
+        *,
+        seek_error=None,
+        flush_error=None,
+        hide_codec_context=False,
+        demux_error=None,
+        on_seek_error=None,
+    ):
+        self._inner = inner
+        self.seek_error = seek_error
+        self.flush_error = flush_error
+        self.hide_codec_context = hide_codec_context
+        self.demux_error = demux_error
+        self.on_seek_error = on_seek_error
+        self.seek_calls = []
+        self.flush_calls = 0
+        self.close_calls = 0
+        self.closed = False
+        self.streams = types.SimpleNamespace(
+            video=[_SeekSpyStream(inner.streams.video[0], self)]
+        )
+
+    def demux(self, stream):
+        if self.demux_error is not None:
+            raise self.demux_error
+        return self._inner.demux(self._inner.streams.video[0])
+
+    def seek(self, offset, stream=None, **kwargs):
+        self.seek_calls.append(offset)
+        if self.seek_error is not None:
+            if self.on_seek_error is not None:
+                self.on_seek_error()
+            raise self.seek_error
+        return self._inner.seek(offset, stream=self._inner.streams.video[0], **kwargs)
+
+    def close(self):
+        self.close_calls += 1
+        if not self.closed:
+            self.closed = True
+            self._inner.close()
 
 
 @unittest.skipUnless(MEDIA_OK, MEDIA_SKIP_REASON)
@@ -2454,6 +2568,228 @@ class TestPhase21StreamSourceAdapter(unittest.TestCase):
         self.assertIsNone(reader._graph)
         self.assertIsNone(reader._encoder)
         self.assertIsNone(reader._reformatter)
+
+    # ---- P2-10（阶段 4 / B6）：seek 后 flush_buffers 与顺序解码回退 ----
+
+    def _collect_raw(
+        self, source, start_index, count, *, trim_start=0.0, trim_duration=0.0, frame_rate=None
+    ):
+        frame_rate = Fraction(12) if frame_rate is None else frame_rate
+        iterator = vp._iter_source_raw_frames(
+            source, trim_start, trim_duration, frame_rate, start_index, count=count
+        )
+        try:
+            return list(iterator)
+        finally:
+            iterator.close()
+
+    def _spy_open(self, opened, *, first=None, later=None):
+        real_open = _av.open
+
+        def fake_open(source, mode="r", **kwargs):
+            if not opened:
+                container = _SeekSpyContainer(real_open(source, mode=mode), **(first or {}))
+            elif later is not None:
+                container = later(source, real_open, mode)
+            else:
+                container = real_open(source, mode=mode)
+            opened.append(container)
+            return container
+
+        return fake_open
+
+    def _assert_frames_match_base(self, raw, start, count=3):
+        self.assertEqual(len(raw), count)
+        for offset, (frame, time_base) in enumerate(raw):
+            self.assertTrue(
+                np.array_equal(
+                    frame.to_ndarray(format="rgb24"), self.base_raw[start + offset]
+                ),
+                msg=f"frame {start + offset} 不一致",
+            )
+            self.assertIsNotNone(time_base)
+
+    def test_seek_flushes_decoder_buffers_after_seek(self):
+        opened = []
+        with unittest.mock.patch("av.open", side_effect=self._spy_open(opened)):
+            with unittest.mock.patch.object(vp.logger, "warning") as warn:
+                raw = self._collect_raw(self.base, 2, 3)
+        self.assertFalse(warn.called, msg="seek 成功路径不应记录回退 warning")
+        self.assertEqual(len(opened), 1)
+        spy = opened[0]
+        self.assertEqual(len(spy.seek_calls), 1)
+        self.assertGreater(spy.seek_calls[0], 0)
+        self.assertEqual(spy.flush_calls, 1)
+        self.assertTrue(spy.closed)
+        self._assert_frames_match_base(raw, 2)
+
+        # 无 codec_context.flush_buffers 属性时判空跳过，seek 路径仍正常
+        opened2 = []
+        with unittest.mock.patch(
+            "av.open",
+            side_effect=self._spy_open(opened2, first={"hide_codec_context": True}),
+        ):
+            raw2 = self._collect_raw(self.base, 2, 3)
+        self.assertEqual(len(opened2), 1)
+        self.assertEqual(len(opened2[0].seek_calls), 1)
+        self.assertEqual(opened2[0].flush_calls, 0)
+        self._assert_frames_match_base(raw2, 2)
+
+    def test_seek_error_falls_back_to_sequential_decode(self):
+        opened = []
+        with unittest.mock.patch(
+            "av.open",
+            side_effect=self._spy_open(opened, first={"seek_error": RuntimeError("seek boom")}),
+        ):
+            with self.assertLogs(vp.logger, level="WARNING") as logs:
+                raw = self._collect_raw(self.base, 2, 3)
+        self.assertEqual(len(opened), 2)
+        spy = opened[0]
+        self.assertEqual(len(spy.seek_calls), 1)
+        self.assertEqual(spy.flush_calls, 0)
+        self.assertTrue(spy.closed)
+        fallback_logs = [
+            line for line in logs.output if "falling back to sequential decode" in line
+        ]
+        self.assertEqual(len(fallback_logs), 1)
+        self.assertIn("seek boom", fallback_logs[0])
+        self._assert_frames_match_base(raw, 2)
+
+    def test_flush_error_falls_back_to_sequential_decode(self):
+        opened = []
+        with unittest.mock.patch(
+            "av.open",
+            side_effect=self._spy_open(opened, first={"flush_error": RuntimeError("flush boom")}),
+        ):
+            with self.assertLogs(vp.logger, level="WARNING") as logs:
+                raw = self._collect_raw(self.base, 2, 3)
+        self.assertEqual(len(opened), 2)
+        spy = opened[0]
+        self.assertEqual(len(spy.seek_calls), 1)
+        self.assertEqual(spy.flush_calls, 1)
+        self.assertTrue(spy.closed)
+        fallback_logs = [
+            line for line in logs.output if "falling back to sequential decode" in line
+        ]
+        self.assertEqual(len(fallback_logs), 1)
+        self.assertIn("flush boom", fallback_logs[0])
+        self._assert_frames_match_base(raw, 2)
+
+    def test_bytesio_source_resets_before_fallback_reopen(self):
+        class _TrackingBytesIO(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.zero_seeks = 0
+
+            def seek(self, pos, whence=0):
+                if pos == 0 and whence == 0:
+                    self.zero_seeks += 1
+                return super().seek(pos, whence)
+
+        with open(self.base, "rb") as handle:
+            stream = _TrackingBytesIO(handle.read())
+        opened = []
+        with unittest.mock.patch(
+            "av.open",
+            side_effect=self._spy_open(
+                opened,
+                first={
+                    "seek_error": RuntimeError("seek boom"),
+                    # 模拟首次容器读取后外部游标偏离，回退必须显式 seek(0)
+                    "on_seek_error": lambda: stream.seek(97),
+                },
+            ),
+        ):
+            with self.assertLogs(vp.logger, level="WARNING") as logs:
+                raw = self._collect_raw(stream, 2, 3)
+        self.assertEqual(len(opened), 2)
+        self.assertTrue(opened[0].closed)
+        self.assertGreaterEqual(stream.zero_seeks, 2)
+        self.assertFalse(stream.closed)
+        self.assertTrue(
+            any("falling back to sequential decode" in line for line in logs.output)
+        )
+        self._assert_frames_match_base(raw, 2)
+
+    def test_seek_fallback_failures_report_seek_fallback_failed(self):
+        # ① 回退重开失败 → decode_failed / seek_fallback_failed
+        opened = []
+        with unittest.mock.patch(
+            "av.open",
+            side_effect=self._spy_open(
+                opened,
+                first={"seek_error": RuntimeError("seek boom")},
+                later=lambda source, real_open, mode: (_ for _ in ()).throw(
+                    RuntimeError("reopen boom")
+                ),
+            ),
+        ):
+            iterator = vp._iter_source_raw_frames(self.base, 0.0, 0.0, Fraction(12), 2, count=3)
+            error = _assert_vp_error(self, "decode_failed", next, iterator)
+            iterator.close()
+        self.assertEqual(error.details.get("reason"), "seek_fallback_failed")
+        self.assertIn("视频解码失败", str(error))
+        self.assertIn("reopen boom", str(error))
+        self.assertIsInstance(error.__cause__, RuntimeError)
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].closed)
+
+        # ② 回退后解码失败 → 同样 decode_failed / seek_fallback_failed（记一次回退 warning）
+        opened2 = []
+
+        def later_failing_decode(source, real_open, mode):
+            return _SeekSpyContainer(
+                real_open(source, mode=mode), demux_error=RuntimeError("demux boom")
+            )
+
+        with unittest.mock.patch(
+            "av.open",
+            side_effect=self._spy_open(
+                opened2,
+                first={"seek_error": RuntimeError("seek boom")},
+                later=later_failing_decode,
+            ),
+        ):
+            iterator = vp._iter_source_raw_frames(self.base, 0.0, 0.0, Fraction(12), 2, count=3)
+            with self.assertLogs(vp.logger, level="WARNING") as logs:
+                error2 = _assert_vp_error(self, "decode_failed", next, iterator)
+            iterator.close()
+        self.assertEqual(error2.details.get("reason"), "seek_fallback_failed")
+        self.assertIn("视频解码失败", str(error2))
+        self.assertIn("demux boom", str(error2))
+        self.assertIsInstance(error2.__cause__, RuntimeError)
+        self.assertEqual(len(opened2), 2)
+        self.assertTrue(all(container.closed for container in opened2))
+        fallback_logs = [
+            line for line in logs.output if "falling back to sequential decode" in line
+        ]
+        self.assertEqual(len(fallback_logs), 1)
+        self.assertIn("seek boom", fallback_logs[0])
+
+    def test_no_seek_or_flush_without_start_offset(self):
+        opened = []
+        with unittest.mock.patch("av.open", side_effect=self._spy_open(opened)):
+            raw = self._collect_raw(self.base, 0, 3)
+        self.assertEqual(len(opened), 1)
+        spy = opened[0]
+        self.assertEqual(spy.seek_calls, [])
+        self.assertEqual(spy.flush_calls, 0)
+        self.assertTrue(spy.closed)
+        self._assert_frames_match_base(raw, 0)
+
+    def test_synthetic_timeline_never_seeks_or_flushes(self):
+        opened = []
+        with unittest.mock.patch("av.open", side_effect=self._spy_open(opened)):
+            raw = self._collect_raw(self.raw_h264_25, 10, 5, frame_rate=Fraction(25))
+        self.assertEqual(len(opened), 1)
+        spy = opened[0]
+        self.assertEqual(spy.seek_calls, [])
+        self.assertEqual(spy.flush_calls, 0)
+        self.assertTrue(spy.closed)
+        self.assertEqual(len(raw), 5)
+        for frame, time_base in raw:
+            self.assertIsNone(time_base)
+            self.assertIsNone(frame.pts)
 
 
 def _phase21_components_images(count, height, width, channels=3, dtype="float32", seed=5):

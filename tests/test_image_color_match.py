@@ -74,6 +74,39 @@ def _corrupt(image):
     return image * gains + biases
 
 
+def _legacy_histogram_match_frame(frame, target, strength, sorted_target=None):
+    """复刻 2.8.1 旧实现（tie 按 argsort 任意顺序分配分位），用于无 tie 回归对比。"""
+    channels = int(frame.shape[-1])
+    common = min(channels, int(target.shape[-1]))
+    out = frame.clone()
+    for c in range(common):
+        src_vals = frame[0, ..., c].reshape(-1)
+        n = int(src_vals.numel())
+        if n == 0:
+            continue
+        if sorted_target is not None and c < len(sorted_target):
+            ref_sorted = sorted_target[c]
+        else:
+            ref_sorted = target[0, ..., c].reshape(-1).sort().values
+        m = int(ref_sorted.numel())
+        if m == 0:
+            continue
+        if n <= 1:
+            idx = torch.full((1,), m // 2, device=src_vals.device, dtype=torch.long)
+        else:
+            pos = torch.arange(n, device=src_vals.device, dtype=torch.float64)
+            pos = pos * ((m - 1) / float(n - 1))
+            idx = torch.round(pos).long().clamp_(0, m - 1)
+        mapped_sorted = ref_sorted[idx]
+        order = torch.argsort(src_vals)
+        mapped = torch.empty_like(src_vals)
+        mapped[order] = mapped_sorted
+        if strength < 1.0:
+            mapped = src_vals + (mapped - src_vals) * strength
+        out[0, ..., c] = mapped.reshape(out[0, ..., c].shape)
+    return out
+
+
 @unittest.skipIf(torch is None, "需要 torch（ComfyUI 自带依赖）")
 class TestImageColorMatch(unittest.TestCase):
 
@@ -104,9 +137,17 @@ class TestImageColorMatch(unittest.TestCase):
 
     def test_histogram_matches_reference_distribution(self):
         reference = _make_gradient(offset=0.05).flip(-1)
+        # 无 tie 源图（每通道为唯一值）：分位映射应与参考图排序分布逐值一致
+        torch.manual_seed(7)
+        size = 128 * 128
+        channels = []
+        for _ in range(3):
+            perm = torch.randperm(size)
+            channels.append(torch.linspace(0.0, 1.0, size)[perm].reshape(128, 128))
+        source = torch.stack(channels, dim=-1).unsqueeze(0).float()
         node = icm.AdaptiveTileImageColorMatch()
-        corrected, info = node.match(self.corrupt, reference, "histogram", 1.0)
-        self.assertEqual(tuple(corrected.shape), tuple(self.corrupt.shape))
+        corrected, info = node.match(source, reference, "histogram", 1.0)
+        self.assertEqual(tuple(corrected.shape), tuple(source.shape))
         self.assertIn("直方图匹配", info)
         self.assertNotIn("增益", info)
         for c in range(3):
@@ -125,6 +166,92 @@ class TestImageColorMatch(unittest.TestCase):
         self.assertIn("参考图已缩放到 128x128", info)
         self.assertTrue(torch.isfinite(corrected).all())
         self.assertEqual(tuple(corrected.shape), tuple(self.corrupt.shape))
+
+    # ---------- 2.9.0 B4：直方图匹配 tie 感知去噪 ----------
+
+    def test_histogram_tie_constant_source_maps_to_single_value(self):
+        """常数源图（大量同值）→ 输出常值，不再产生 argsort 顺序导致的颗粒噪点。"""
+        reference = _make_gradient(offset=0.05).flip(-1)
+        source = torch.full((1, 64, 64, 3), 0.5)
+        mapped = icm._histogram_match_frame(source, reference, 1.0)
+        for c in range(3):
+            values = mapped[0, ..., c].reshape(-1)
+            self.assertLess(values.std(unbiased=False).item(), 1e-6, c)
+            ref_sorted = reference[0, ..., c].reshape(-1).sort().values
+            m = int(ref_sorted.numel())
+            n = int(values.numel())
+            pos = torch.arange(n, dtype=torch.float64) * ((m - 1) / float(n - 1))
+            idx = torch.round(pos).long().clamp_(0, m - 1)
+            expected = ref_sorted[idx].double().mean().to(ref_sorted.dtype)
+            self.assertAlmostEqual(values[0].item(), expected.item(), places=6)
+            # 旧实现会把同值像素散到不同分位（方差明显），新实现消除了该噪点
+            legacy_sorted = ref_sorted[idx]
+            self.assertGreater(legacy_sorted.std(unbiased=False).item(), 0.01)
+
+    def test_histogram_tie_all_zero_source_single_quantile(self):
+        reference = _make_gradient(offset=0.05).flip(-1)
+        source = torch.zeros((1, 32, 32, 3))
+        mapped = icm._histogram_match_frame(source, reference, 1.0)
+        for c in range(3):
+            values = mapped[0, ..., c].reshape(-1)
+            self.assertTrue(torch.all(values == values[0]))
+            ref_values = reference[0, ..., c].reshape(-1)
+            self.assertGreaterEqual(values[0].item(), ref_values.min().item())
+            self.assertLessEqual(values[0].item(), ref_values.max().item())
+
+    def test_histogram_continuous_source_matches_legacy_exactly(self):
+        """无 tie（唯一值）输入：strength=1 与 0.5 均与旧实现逐元素一致。"""
+        torch.manual_seed(11)
+        channels = []
+        for _ in range(3):
+            perm = torch.randperm(64 * 64)
+            channels.append(torch.linspace(0.0, 1.0, 64 * 64)[perm].reshape(64, 64))
+        source = torch.stack(channels, dim=-1).unsqueeze(0).float()
+        reference = _make_gradient(offset=0.05).flip(-1)
+        for strength in (1.0, 0.5):
+            with self.subTest(strength=strength):
+                new_out = icm._histogram_match_frame(source, reference, strength)
+                legacy_out = _legacy_histogram_match_frame(source, reference, strength)
+                self.assertTrue(torch.equal(new_out, legacy_out))
+
+    def test_histogram_mixed_flat_background_has_no_noise_and_keeps_distribution(self):
+        """平坦背景同值像素输出一致（无噪点），整体均值/标准差仍贴近参考图。"""
+        reference = _make_gradient(offset=0.05).flip(-1)
+        source = torch.full((1, 64, 64, 3), 0.15)
+        yy, xx = torch.meshgrid(
+            torch.linspace(0.0, 1.0, 32), torch.linspace(0.0, 1.0, 32), indexing="ij",
+        )
+        region = torch.stack([0.4 + 0.4 * xx, 0.35 + 0.45 * yy, 0.4 + 0.3 * (xx + yy)], dim=-1)
+        source[0, 16:48, 16:48, :] = region
+        mapped = icm._histogram_match_frame(source, reference, 1.0)
+        background = (source[0] == 0.15)
+        for c in range(3):
+            bg_values = mapped[0, ..., c][background[..., c]]
+            self.assertLess(bg_values.std(unbiased=False).item(), 1e-6, c)
+        mean_diff = (mapped.mean(dim=(1, 2)) - reference.mean(dim=(1, 2))).abs().max().item()
+        std_diff = (
+            mapped.std(dim=(1, 2), unbiased=False)
+            - reference.std(dim=(1, 2), unbiased=False)
+        ).abs().max().item()
+        self.assertLess(mean_diff, 0.06, mean_diff)
+        self.assertLess(std_diff, 0.08, std_diff)
+
+    def test_histogram_tie_strength_half_linear_blend(self):
+        reference = _make_gradient(offset=0.05).flip(-1)
+        source = torch.full((1, 32, 32, 3), 0.5)
+        full = icm._histogram_match_frame(source, reference, 1.0)
+        half = icm._histogram_match_frame(source, reference, 0.5)
+        self.assertTrue(torch.allclose(half, source + (full - source) * 0.5, atol=1e-6))
+
+    def test_histogram_single_pixel_and_empty_channel_paths(self):
+        reference = _make_gradient(offset=0.05).flip(-1)
+        single = torch.full((1, 1, 1, 3), 0.25)
+        mapped = icm._histogram_match_frame(single, reference, 1.0)
+        self.assertEqual(tuple(mapped.shape), (1, 1, 1, 3))
+        self.assertTrue(torch.isfinite(mapped).all())
+        empty = torch.zeros((1, 2, 2, 0))
+        out = icm._histogram_match_frame(empty, reference, 1.0)
+        self.assertEqual(tuple(out.shape), (1, 2, 2, 0))
 
     # ---------- 尺寸、batch、通道 ----------
 

@@ -575,5 +575,66 @@ class TestActualOverlapStats(unittest.TestCase):
             tg.actual_overlap_stats(info, geom["regions"][:-1])
 
 
+    def test_resolve_output_geometry_validate_flag_and_once(self):
+        info = _sample_info()
+        real = tg.validate_tile_info
+        calls = []
+
+        def spy(tile_info):
+            calls.append(tile_info)
+            return real(tile_info)
+
+        with mock.patch.object(tg, "validate_tile_info", side_effect=spy):
+            geom = tg.resolve_output_geometry(info, 740, 740, "split")
+        self.assertEqual(len(calls), 1)
+        meta = real(info)
+        calls.clear()
+        with mock.patch.object(tg, "validate_tile_info", side_effect=spy):
+            geom_reused = tg.resolve_output_geometry(
+                meta, 740, 740, "split", validate=False
+            )
+        self.assertEqual(calls, [])
+        self.assertEqual(geom, geom_reused)
+
+    def test_grid_boundary_overlaps_validate_flag(self):
+        info = _sample_info()
+        geom = tg.resolve_output_geometry(info, 740, 740, "split")
+        real = tg.validate_tile_info
+        calls = []
+
+        def spy(tile_info):
+            calls.append(tile_info)
+            return real(tile_info)
+
+        with mock.patch.object(tg, "validate_tile_info", side_effect=spy):
+            bounds = tg._grid_boundary_overlaps(info, geom["regions"])
+        self.assertEqual(len(calls), 1)
+        calls.clear()
+        meta = real(info)
+        with mock.patch.object(tg, "validate_tile_info", side_effect=spy):
+            bounds_reused = tg._grid_boundary_overlaps(
+                meta, geom["regions"], validate=False
+            )
+        self.assertEqual(calls, [])
+        self.assertEqual(bounds, bounds_reused)
+
+    def test_actual_overlap_stats_reuses_bounds_without_revalidate(self):
+        info = _sample_info()
+        geom = tg.resolve_output_geometry(info, 740, 740, "split")
+        bounds = tg._grid_boundary_overlaps(info, geom["regions"])
+        meta = tg.validate_tile_info(info)
+        with mock.patch.object(
+            tg, "validate_tile_info", side_effect=AssertionError("should not validate")
+        ), mock.patch.object(
+            tg, "_grid_boundary_overlaps", side_effect=AssertionError("should not recompute")
+        ):
+            stats = tg.actual_overlap_stats(
+                meta, geom["regions"], validate=False, bounds=bounds
+            )
+        self.assertEqual(stats["horizontal_overlaps"], bounds["horizontal"])
+        self.assertEqual(stats["vertical_overlaps"], bounds["vertical"])
+        direct = tg.actual_overlap_stats(info, geom["regions"])
+        self.assertEqual(stats, direct)
+
 if __name__ == "__main__":
     unittest.main()

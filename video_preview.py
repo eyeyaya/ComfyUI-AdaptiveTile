@@ -1,6 +1,6 @@
 """VIDEO 预览辅助：有效视频 Adapter、窗口规划、逐帧读取、单帧合成与节点预览构建。
 
-2.7.0 流式链路：
+VIDEO 流式链路（2.7.0 起）：
 
 1. ``open_video_adapter(video)`` 按**精确类型**从显式注册表选择 Adapter：
    ``VideoFromFile → StreamSourceAdapter``、``VideoFromComponents → ComponentsAdapter``；
@@ -118,7 +118,7 @@ def preview_frame_limit(fps):
 
 
 # ===========================================================================
-# 2.7.0 新链路：Adapter 层 / 窗口规划 / 单帧合成（阶段 2.1）
+# VIDEO 流式新链路（2.7.0 起）：Adapter 层 / 窗口规划 / 单帧合成（阶段 2.1）
 # ===========================================================================
 
 
@@ -531,6 +531,10 @@ def _iter_source_raw_frames(source, trim_start, trim_duration, frame_rate, start
       ``decode_failed`` / ``missing_pts_mid_stream``，不切换时间轴）。
 
     产出 ``(av.VideoFrame, time_base | None)``；生成器关闭/异常时容器在 ``finally`` 中关闭。
+    PTS 时间轴需要跳过起点（``start_pts != 0``）时先 ``container.seek`` 并刷新解码器
+    缓存（``codec_context.flush_buffers``）；seek/flush 失败则关闭旧容器并重开，从头
+    顺序解码按 ``pts`` 过滤（仅 seek 不支持/失败时触发的 O(start) 回退），回退重开或
+    解码失败报 ``decode_failed`` / ``seek_fallback_failed``。
     """
     import av
 
@@ -575,6 +579,7 @@ def _iter_source_raw_frames(source, trim_start, trim_duration, frame_rate, start
             end_pts = None
             synthetic_index = 0
             produced = 0
+            seek_fallback = False
             while True:
                 try:
                     frame = next(frames_iter)
@@ -589,13 +594,59 @@ def _iter_source_raw_frames(source, trim_start, trim_duration, frame_rate, start
                             trim_start, trim_duration, frame_rate, start_index, time_base
                         )
                         if start_pts != 0:
-                            # 需要从起点 seek：丢弃当前解码会话，重新定位后顺序解码
+                            # 需要从起点 seek：丢弃当前解码会话，重新定位后顺序解码。
+                            # P2-10：seek 后刷新解码器缓存（避免残留/乱序帧）；seek 或
+                            # flush 失败则关闭并重开容器，从头顺序解码按 pts 过滤。
                             try:
                                 frames_iter.close()
                             except Exception:
                                 pass
-                            container.seek(start_pts, stream=stream)
-                            frames_iter = _decoded_frames()
+                            try:
+                                container.seek(start_pts, stream=stream)
+                                codec_context = getattr(stream, "codec_context", None)
+                                flush_buffers = getattr(codec_context, "flush_buffers", None)
+                                if flush_buffers is not None:
+                                    flush_buffers()
+                            except Exception as seek_exc:
+                                try:
+                                    container.close()
+                                except Exception:
+                                    logger.warning(
+                                        "AdaptiveTile failed to close video container",
+                                        exc_info=True,
+                                    )
+                                container = None
+                                try:
+                                    if isinstance(source, io.BytesIO):
+                                        source.seek(0)
+                                    container = av.open(source, mode="r")
+                                    if len(container.streams.video) == 0:
+                                        raise ValueError("未找到视频流")
+                                    stream = container.streams.video[0]
+                                    stream.thread_type = "AUTO"
+                                    tb_raw = stream.time_base
+                                    if tb_raw is None:
+                                        raise ValueError("视频流缺少 time_base")
+                                    time_base = Fraction(tb_raw)
+                                    start_pts, end_pts = _resolve_pts_bounds(
+                                        trim_start, trim_duration, frame_rate,
+                                        start_index, time_base,
+                                    )
+                                    frames_iter = _decoded_frames()
+                                except Exception as reopen_exc:
+                                    raise VideoPreviewError(
+                                        "decode_failed",
+                                        f"视频解码失败：{reopen_exc}",
+                                        details={"reason": "seek_fallback_failed"},
+                                    ) from reopen_exc
+                                seek_fallback = True
+                                logger.warning(
+                                    "AdaptiveTile video seek failed, falling back to "
+                                    "sequential decode: %s",
+                                    seek_exc,
+                                )
+                            else:
+                                frames_iter = _decoded_frames()
                             continue
                 if mode == "synthetic":
                     current_index = synthetic_index
@@ -626,12 +677,19 @@ def _iter_source_raw_frames(source, trim_start, trim_duration, frame_rate, start
         except VideoPreviewError:
             raise
         except Exception as exc:
+            if seek_fallback:
+                raise VideoPreviewError(
+                    "decode_failed",
+                    f"视频解码失败：{exc}",
+                    details={"reason": "seek_fallback_failed"},
+                ) from exc
             raise VideoPreviewError("decode_failed", f"视频解码失败：{exc}") from exc
     finally:
-        try:
-            container.close()
-        except Exception:
-            logger.warning("AdaptiveTile failed to close video container", exc_info=True)
+        if container is not None:
+            try:
+                container.close()
+            except Exception:
+                logger.warning("AdaptiveTile failed to close video container", exc_info=True)
 
 
 def _open_source_container(av_module, source):
@@ -1459,7 +1517,7 @@ def build_video_side_preview(
 ):
     """生成 VIDEO 节点一侧的预览 payload；失败抛 ``VideoPreviewError``。
 
-    2.7.0 流式链路：``open_video_adapter`` → ``metadata`` → ``plan_preview_window`` →
+    VIDEO 流式链路（2.7.0 起）：``open_video_adapter`` → ``metadata`` → ``plan_preview_window`` →
     ``iter_frames``（逐帧 Alpha 黑底合成）→ ``build_window_media_stream``（持续编码，
     不物化整窗帧缓存）。帧源异常原样传播（由 ``video_compare_viewer._build_side``
     转为该侧错误 payload）；编码侧失败由 ``build_window_media_stream`` 降级首帧 PNG。

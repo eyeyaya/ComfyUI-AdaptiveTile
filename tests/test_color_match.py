@@ -100,6 +100,35 @@ def _merge(tiles, tile_info, feather=1.0):
     return merged
 
 
+def _legacy_reference_output(tiles, tile_info, reference, output_scale, method="lanczos"):
+    """复刻 v2.8.1 旧语义：整张参考图先缩放到输出画布，再按 regions 裁剪并缩放。"""
+    meta = cm.validate_tile_info(tile_info)
+    _, in_h, in_w, _ = tiles.shape
+    geom = cm._geometry.resolve_output_geometry(meta, in_h, in_w, output_scale)
+    ref = cm._as_image_tensor(reference)
+    ref_h, ref_w = int(ref.shape[1]), int(ref.shape[2])
+    if ref_h != geom["out_h"] or ref_w != geom["out_w"]:
+        ref = cm._scale_image(ref, geom["out_w"], geom["out_h"], method)
+    ref_batch = int(ref.shape[0])
+    batch_size = meta["batch_size"]
+    positions = len(geom["regions"])
+    outputs = []
+    for b in range(batch_size):
+        ref_index = 0 if ref_batch == 1 else (b if b < ref_batch else b % ref_batch)
+        for p, region in enumerate(geom["regions"]):
+            index = b * positions + p
+            tile = tiles[index:index + 1]
+            target = ref[
+                ref_index:ref_index + 1,
+                region["y0"]:region["y1"], region["x0"]:region["x1"], :,
+            ]
+            if target.shape[1] != in_h or target.shape[2] != in_w:
+                target = cm._scale_image(target, in_w, in_h, method)
+            corrected, _, _ = cm._match_frame(tile, target, 1.0)
+            outputs.append(corrected.to(tiles.dtype))
+    return torch.cat(outputs, dim=0)
+
+
 @unittest.skipIf(torch is None, "需要 torch（ComfyUI 自带依赖）")
 class TestTileColorMatch(unittest.TestCase):
 
@@ -593,6 +622,143 @@ class TestTileColorMatch(unittest.TestCase):
         self.assertEqual(batch_info, list_info)
         self.assertTrue(torch.allclose(torch.cat(list_out, dim=0), batch_out))
 
+    # ---------- 2.9.0 B1：参考图按区域逆映射切片 ----------
+
+    def test_reference_region_rect_three_tiers(self):
+        meta = {
+            "source_width": 1536,
+            "source_height": 1024,
+            "coords": [(10, 20, 60, 70), (100, 200, 180, 260)],
+        }
+        regions = [
+            {"x0": 267, "y0": 341, "x1": 533, "y1": 683},
+            {"x0": 51, "y0": 0, "x1": 52, "y1": 1},
+        ]
+        # T1：参考图尺寸 == 输出画布 → 直接取输出画布 regions
+        self.assertEqual(
+            cm._reference_region_rect(1024, 1536, meta, regions, 1536, 1024, 0),
+            (267, 341, 533, 683),
+        )
+        # T2：参考图尺寸 == 原图尺寸（输出画布不同）→ 直接取 coords（不二次取整）
+        self.assertEqual(
+            cm._reference_region_rect(1024, 1536, meta, regions, 3072, 2048, 1),
+            (100, 200, 180, 260),
+        )
+        # T3：其他尺寸（非等比）→ floor 起点 / ceil 终点
+        self.assertEqual(
+            cm._reference_region_rect(900, 1000, meta, regions, 1536, 1024, 0),
+            (173, 299, 348, 601),
+        )
+        # T3 单像素块：逆映射仍至少保留 1px，且落在右/下边界内
+        self.assertEqual(
+            cm._reference_region_rect(900, 1000, meta, regions, 1536, 1024, 1),
+            (33, 0, 34, 1),
+        )
+        tiny_region = [{"x0": 1535, "y0": 1023, "x1": 1536, "y1": 1024}]
+        self.assertEqual(
+            cm._reference_region_rect(900, 1000, meta, tiny_region, 1536, 1024, 0),
+            (999, 899, 1000, 900),
+        )
+        # T3 参考图大于输出画布：比例 > 1 时同步放大
+        small_canvas = [{"x0": 10, "y0": 20, "x1": 30, "y1": 60}]
+        self.assertEqual(
+            cm._reference_region_rect(400, 250, meta, small_canvas, 100, 100, 0),
+            (25, 80, 75, 240),
+        )
+        # 全网格扫描：宽高 >= 1 且不越界
+        meta_dense = {
+            "source_width": 300,
+            "source_height": 200,
+            "coords": [(0, 0, 10, 10)],
+        }
+        for out_w, out_h in ((1536, 1024), (100, 100), (37, 53)):
+            for ref_w, ref_h in ((1, 1), (7, 5), (1000, 900), (250, 400)):
+                regions_dense = [
+                    {"x0": 0, "y0": 0, "x1": 1, "y1": 1},
+                    {"x0": out_w - 1, "y0": out_h - 1, "x1": out_w, "y1": out_h},
+                    {"x0": out_w // 3, "y0": out_h // 4, "x1": out_w // 3 + 1, "y1": out_h // 4 + 1},
+                ]
+                for p, region in enumerate(regions_dense):
+                    rx0, ry0, rx1, ry1 = cm._reference_region_rect(
+                        ref_h, ref_w, meta_dense, regions_dense, out_w, out_h, p
+                    )
+                    self.assertGreaterEqual(rx1 - rx0, 1, (out_w, out_h, ref_w, ref_h, p))
+                    self.assertGreaterEqual(ry1 - ry0, 1, (out_w, out_h, ref_w, ref_h, p))
+                    self.assertTrue(0 <= rx0 < rx1 <= ref_w, (out_w, ref_w, p, rx0, rx1))
+                    self.assertTrue(0 <= ry0 < ry1 <= ref_h, (out_h, ref_h, p, ry0, ry1))
+
+    def test_reference_t1_matches_legacy_exactly(self):
+        """T1（参考图 == 输出画布）与 v2.8.1 旧路径逐元素一致。"""
+        up = F.interpolate(
+            self.corrupt.movedim(-1, 1), scale_factor=2.0, mode="bilinear",
+            align_corners=False,
+        ).movedim(1, -1)
+        ref_up = F.interpolate(
+            self.base.movedim(-1, 1), scale_factor=2.0, mode="bilinear",
+            align_corners=False,
+        ).movedim(1, -1)
+        new_out, _ = cm._color_match_core(
+            up, self.tile_info, "reference", 1.0, ref_up, False, "auto",
+        )
+        legacy_out = _legacy_reference_output(up, self.tile_info, ref_up, "auto")
+        self.assertTrue(torch.equal(new_out, legacy_out))
+
+    def test_reference_t2_slices_without_whole_canvas_scale_and_matches_tolerance(self):
+        """T2（参考图 == 原图尺寸）：不整图缩放；输出与旧路径在容差内一致。"""
+        up = F.interpolate(
+            self.corrupt.movedim(-1, 1), scale_factor=2.0, mode="bilinear",
+            align_corners=False,
+        ).movedim(1, -1)
+        geom = cm._geometry.resolve_output_geometry(
+            self.tile_info, up.shape[1], up.shape[2], "auto"
+        )
+        self.assertEqual((geom["out_w"], geom["out_h"]), (384, 384))
+        self.assertEqual(
+            (geom["regions"][0]["x0"], geom["regions"][0]["y0"]), (0, 0)
+        )
+        real_scale = cm._scale_image
+        calls = []
+
+        def spy(image, width, height, method):
+            calls.append((int(width), int(height)))
+            return real_scale(image, width, height, method)
+
+        with mock.patch.object(cm, "_scale_image", side_effect=spy):
+            new_out, _ = cm._color_match_core(
+                up, self.tile_info, "reference", 1.0, self.base, False, "auto",
+            )
+        self.assertTrue(calls)
+        # 不存在整图 192² → 384² 的放大调用，只有切片到块尺寸的缩放
+        self.assertNotIn((384, 384), calls)
+        self.assertEqual(set(calls), {(204, 204)})
+
+        legacy_out = _legacy_reference_output(up, self.tile_info, self.base, "auto")
+        diff = (new_out - legacy_out).abs()
+        self.assertLessEqual(diff.mean().item(), 2.0 / 255.0, diff.mean().item())
+        self.assertLessEqual(torch.quantile(diff.reshape(-1), 0.99).item(), 8.0 / 255.0)
+        for index in range(new_out.shape[0]):
+            new_mu = cm._region_stats(new_out[index])[0]
+            old_mu = cm._region_stats(legacy_out[index])[0]
+            self.assertLessEqual((new_mu - old_mu).abs().max().item(), 1e-3)
+        self.assertTrue(torch.isfinite(new_out).all())
+
+    def test_reference_t3_non_uniform_reference_is_finite_and_close_to_legacy(self):
+        """T3 任意中间尺寸（非等比）：无异常、结果有限、与旧路径在容差内。"""
+        ref_mid = F.interpolate(
+            self.base.movedim(-1, 1), size=(150, 120), mode="bilinear", align_corners=False,
+        ).movedim(1, -1)
+        new_out, info = cm.AdaptiveTileColorMatch().match(
+            self.corrupt, self.tile_info, "reference", 1.0, ref_mid,
+        )
+        self.assertIn("参考图 120x150", info)
+        self.assertTrue(torch.isfinite(new_out).all())
+        legacy_out = _legacy_reference_output(self.corrupt, self.tile_info, ref_mid, "split")
+        diff = (new_out - legacy_out).abs()
+        self.assertLessEqual(diff.mean().item(), 2.0 / 255.0, diff.mean().item())
+        self.assertLessEqual(torch.quantile(diff.reshape(-1), 0.99).item(), 8.0 / 255.0)
+        mae = (_merge(new_out, self.tile_info) - self.base).abs().mean().item()
+        self.assertLess(mae, self.baseline_mae * 0.3, (mae, self.baseline_mae))
+
     # ---------- 阶段 4：统一几何入口与 resample_method ----------
 
     def test_resample_method_validation_and_forwarding(self):
@@ -664,8 +830,8 @@ class TestTileColorMatch(unittest.TestCase):
             with self.subTest(case=name):
                 calls = []
 
-                def spy(tile_info, in_h, in_w, scale_mode):
-                    geom = real_resolve(tile_info, in_h, in_w, scale_mode)
+                def spy(tile_info, in_h, in_w, scale_mode, **kw):
+                    geom = real_resolve(tile_info, in_h, in_w, scale_mode, **kw)
                     calls.append((tile_info, in_h, in_w, scale_mode, geom))
                     return geom
 
@@ -882,6 +1048,117 @@ class TestTileColorMatch(unittest.TestCase):
         for item in corrected:
             # 未补偿时 1.6 * 0.5 - 0.75 = 0.05；补偿后应仍等于 2.5 * 0.5 - 0.75 = 0.5。
             self.assertAlmostEqual(item.mean().item(), 0.5, places=4)
+
+    def test_overlap_clamp_partial_strength_preserves_blend_mean(self):
+        """B2：strength=0.5 时块均值 = (1-s)*原均值 + s*未钳制解均值。"""
+        tiles = torch.full((4, 96, 96, 3), 0.4, dtype=torch.float32)
+        gain_raw = torch.full((4, 3), 2.5, dtype=torch.float32)
+        bias_raw = torch.full((4, 3), -0.75, dtype=torch.float32)
+        with mock.patch.object(cm, "_overlap_transform", return_value=(
+            gain_raw, bias_raw, 4, 4, False,
+        )):
+            corrected, info = cm._color_match_core(
+                tiles, self.tile_info, "overlap", 0.5, as_list=True,
+            )
+        self.assertIn("增益已限幅并按块均值补偿偏置", info)
+        expected = 0.5 * 0.4 + 0.5 * (2.5 * 0.4 - 0.75)
+        for item in corrected:
+            self.assertAlmostEqual(item.mean().item(), expected, places=5)
+
+    def test_overlap_lower_clamp_compensates_bias_both_signs(self):
+        """B2：下界限幅（gain_raw < 1/GAIN_LIMIT）含正/负偏置时均值保持且不截断。"""
+        tiles = torch.full((4, 96, 96, 3), 0.5, dtype=torch.float32)
+        gain_raw = torch.full((4, 3), 0.5, dtype=torch.float32)
+        for bias_value in (0.5, -0.1):
+            with self.subTest(bias=bias_value):
+                bias_raw = torch.full((4, 3), bias_value, dtype=torch.float32)
+                with mock.patch.object(cm, "_overlap_transform", return_value=(
+                    gain_raw, bias_raw, 4, 4, False,
+                )):
+                    corrected, info = cm._color_match_core(
+                        tiles, self.tile_info, "overlap", 1.0, as_list=True,
+                    )
+                self.assertIn("增益已限幅并按块均值补偿偏置", info)
+                self.assertNotIn("超出 [0,1] 的数值已截断", info)
+                expected = 0.5 * 0.5 + bias_value
+                for item in corrected:
+                    self.assertTrue(torch.isfinite(item).all())
+                    self.assertAlmostEqual(item.mean().item(), expected, places=5)
+
+    def test_overlap_clamp_note_deduplicated_across_batches(self):
+        """B2：batch_size=2 两批都触发限幅时提示只出现一次。"""
+        batch2, info2 = _split(torch.cat([self.base, self.base], dim=0))
+        gain_raw = torch.full((4, 3), 2.5, dtype=torch.float32)
+        bias_raw = torch.full((4, 3), -0.75, dtype=torch.float32)
+        with mock.patch.object(cm, "_overlap_transform", return_value=(
+            gain_raw, bias_raw, 4, 4, False,
+        )):
+            corrected, info = cm._color_match_core(
+                batch2, info2, "overlap", 1.0, as_list=True,
+            )
+        self.assertEqual(len(corrected), 8)
+        self.assertEqual(info.count("增益已限幅并按块均值补偿偏置"), 1)
+
+    def test_overlap_clamp_float16_intermediate_is_finite(self):
+        """B2：float16 输入在 float32 下算补偿量，输出有限且均值接近目标。"""
+        tiles = torch.full((4, 96, 96, 3), 0.5, dtype=torch.float16)
+        gain_raw = torch.full((4, 3), 2.5, dtype=torch.float16)
+        bias_raw = torch.full((4, 3), -0.75, dtype=torch.float16)
+        with mock.patch.object(cm, "_overlap_transform", return_value=(
+            gain_raw, bias_raw, 4, 4, False,
+        )):
+            corrected, info = cm._color_match_core(
+                tiles, self.tile_info, "overlap", 1.0, as_list=True,
+            )
+        self.assertIn("增益已限幅并按块均值补偿偏置", info)
+        for item in corrected:
+            self.assertEqual(item.dtype, torch.float16)
+            self.assertTrue(torch.isfinite(item).all())
+            self.assertAlmostEqual(item.float().mean().item(), 0.5, delta=0.02)
+
+    def test_overlap_clamp_computes_mean_only_for_clamped_rows(self):
+        """B2：未触发限幅不调用 _region_mean；部分限幅只对限幅块计算均值。"""
+        tiles = torch.empty((4, 96, 96, 3), dtype=torch.float32)
+        for row, value in enumerate((0.3, 0.4, 0.5, 0.6)):
+            tiles[row] = value
+        ident = torch.ones((4, 3))
+        zero = torch.zeros((4, 3))
+        seen = []
+        real_mean = cm._region_mean
+
+        def spy(region):
+            seen.append(float(region.float().mean().item()))
+            return real_mean(region)
+
+        with mock.patch.object(cm, "_region_mean", side_effect=spy):
+            with mock.patch.object(cm, "_overlap_transform", return_value=(
+                ident, zero, 4, 4, False,
+            )):
+                cm._color_match_core(tiles, self.tile_info, "overlap", 1.0, as_list=True)
+        self.assertEqual(seen, [])
+
+        gain_raw = torch.tensor(
+            [[2.5] * 3, [2.5] * 3, [1.0] * 3, [1.0] * 3], dtype=torch.float32
+        )
+        bias_raw = torch.tensor(
+            [[-0.5] * 3, [-0.5] * 3, [0.0] * 3, [0.0] * 3], dtype=torch.float32
+        )
+        seen.clear()
+        with mock.patch.object(cm, "_region_mean", side_effect=spy):
+            with mock.patch.object(cm, "_overlap_transform", return_value=(
+                gain_raw, bias_raw, 4, 4, False,
+            )):
+                corrected, info = cm._color_match_core(
+                    tiles, self.tile_info, "overlap", 1.0, as_list=True,
+                )
+        self.assertEqual(len(seen), 2)
+        self.assertAlmostEqual(seen[0], 0.3, places=5)
+        self.assertAlmostEqual(seen[1], 0.4, places=5)
+        self.assertEqual(info.count("增益已限幅并按块均值补偿偏置"), 1)
+        for index in (2, 3):
+            self.assertAlmostEqual(
+                corrected[index].mean().item(), tiles[index].float().mean().item(), places=5
+            )
 
     def test_list_clamp_only_touches_modified_blocks(self):
         """P2-11：List 分支仅对实际校正块做 [0,1] 截断，跳过块复用原视图且保留原值。"""

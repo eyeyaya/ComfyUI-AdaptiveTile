@@ -9,7 +9,17 @@
   python scripts/benchmark.py
   python scripts/benchmark.py --resolutions 1024x1024,2048x2048,4096x4096
   python scripts/benchmark.py --dtypes fp32,fp16 --cases merge_batch,merge_list
-  python scripts/benchmark.py --json bench.json
+  python scripts/benchmark.py --suite sequence
+  python scripts/benchmark.py --suite sequence --seq-scenarios seq_9x1024_rgb,64x64x3x3
+  python scripts/benchmark.py --suite sequence --seq-compress-levels 1,4,6,9
+  python scripts/benchmark.py --suite all --json bench.json
+
+套件（--suite，默认 merge）：
+  merge    分块 / 拼图 / 颜色匹配用例（下文 12 个用例，输出与旧版一致）
+  sequence IMAGE PNG 帧序列写出基准（2.8.0 规格 §10.4 场景：9×1024² RGB、
+           9×4096² RGBA、60×2048² RGB、300×1080p RGB；可叠加 compress_level
+           与自定义小场景 WxHxCxF；每场景独立子进程测量耗时 / 磁盘 / 峰值 RSS）
+  all      依次运行 merge 与 sequence 两个套件
 
 用例说明（Batch 与 List 成对出现，便于对比）：
   split_batch / split_list               只切块
@@ -30,17 +40,24 @@ import argparse
 import itertools
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
-import torch
-import torch.nn.functional as F
+# dtype 名称 → torch 属性名；torch / 分块模块与 ComfyUI 替身改为按需加载，
+# 使 --suite sequence 的 PNG 序列基准不依赖 torch / ComfyUI（进程峰值 RSS 不被 torch 抬高）。
+_DTYPES = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}
 
-_DTYPES = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
+UPSCALER = None
+at = None
+cm = None
+_merge_import_error = None
 
 
 def _install_comfy_upscaler():
@@ -55,6 +72,8 @@ def _install_comfy_upscaler():
         pass
 
     def _stub(samples, width, height, upscale_method, crop):
+        import torch.nn.functional as F
+
         mode = {
             "nearest": "nearest",
             "nearest-exact": "nearest",
@@ -75,12 +94,30 @@ def _install_comfy_upscaler():
     return "stand-in"
 
 
-UPSCALER = _install_comfy_upscaler()
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
+def _ensure_merge_ready():
+    """按需导入 merge 套件依赖（torch、ComfyUI 缩放函数、分块与颜色匹配模块）。"""
+    global UPSCALER, at, cm, _merge_import_error
+    if UPSCALER is not None and at is not None and cm is not None:
+        return
+    try:
+        import torch  # noqa: F401
+    except Exception as exc:  # noqa: BLE001
+        _merge_import_error = f"merge 套件需要 torch：{type(exc).__name__}: {exc}"
+        raise RuntimeError(_merge_import_error) from exc
+    if UPSCALER is None:
+        UPSCALER = _install_comfy_upscaler()
+    try:
+        if at is None:
+            import adaptive_tile as _adaptive_tile
 
-import adaptive_tile as at  # noqa: E402
-import tile_color_match as cm  # noqa: E402
+            at = _adaptive_tile
+        if cm is None:
+            import tile_color_match as _tile_color_match
+
+            cm = _tile_color_match
+    except Exception as exc:  # noqa: BLE001
+        _merge_import_error = f"merge 套件依赖导入失败：{type(exc).__name__}: {exc}"
+        raise RuntimeError(_merge_import_error) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +209,8 @@ def _rss_snapshot():
 
 
 def _resolve_device(device):
+    import torch
+
     if device == "auto":
         return "cuda" if torch.cuda.is_available() else "cpu"
     if device == "cuda" and not torch.cuda.is_available():
@@ -184,6 +223,8 @@ def _resolve_device(device):
 def _peak_memory(device):
     """返回 (峰值字节数, 来源)。来源为 "cuda" / "rss" / "unavailable"。"""
     if device == "cuda":
+        import torch
+
         return int(torch.cuda.max_memory_allocated()), "cuda"
     _, peak = _rss_snapshot()
     if peak is None:
@@ -193,6 +234,8 @@ def _peak_memory(device):
 
 def _current_memory(device):
     if device == "cuda":
+        import torch
+
         return int(torch.cuda.memory_allocated())
     current, _ = _rss_snapshot()
     return current
@@ -204,6 +247,8 @@ def _current_memory(device):
 
 def _make_image(width, height, dtype, device):
     """构造平滑渐变测试图（避免全黑 / 全白让部分计算退化）。"""
+    import torch
+
     yy = torch.linspace(0.0, 1.0, height, device=device, dtype=torch.float32).view(height, 1)
     xx = torch.linspace(0.0, 1.0, width, device=device, dtype=torch.float32).view(1, width)
     r = (0.12 + 0.66 * xx).expand(height, width)
@@ -356,6 +401,262 @@ COMPARISONS = [
 
 
 # ---------------------------------------------------------------------------
+# PNG 序列写出基准（2.9.0 B9；2.8.0 规格 §10.4 场景）
+# ---------------------------------------------------------------------------
+
+SEQUENCE_SCENARIOS = [
+    {"label": "seq_9x1024_rgb", "width": 1024, "height": 1024, "channels": 3, "frames": 9, "fps": 24},
+    {"label": "seq_9x4096_rgba", "width": 4096, "height": 4096, "channels": 4, "frames": 9, "fps": 24},
+    {"label": "seq_60x2048_rgb", "width": 2048, "height": 2048, "channels": 3, "frames": 60, "fps": 24},
+    {"label": "seq_300x1080p_rgb", "width": 1920, "height": 1080, "channels": 3, "frames": 300, "fps": 24},
+]
+_SEQUENCE_SCENARIO_BY_LABEL = {item["label"]: item for item in SEQUENCE_SCENARIOS}
+
+
+def _sequence_dependency_problem():
+    """PNG 序列套件依赖检查；缺少 numpy / Pillow 时返回明确原因，否则返回 None。"""
+    try:
+        import importlib.util
+
+        for module_name, display in (("numpy", "numpy"), ("PIL", "Pillow")):
+            if importlib.util.find_spec(module_name) is None:
+                return f"缺少依赖 {display}（{module_name}），跳过 PNG 序列套件。"
+    except Exception as exc:  # noqa: BLE001
+        return f"依赖检测失败（{type(exc).__name__}: {exc}），跳过 PNG 序列套件。"
+    return None
+
+
+def _sequence_default_compress_level():
+    try:
+        import media_preview
+
+        return int(getattr(media_preview, "SEQUENCE_PNG_COMPRESS_LEVEL", 4))
+    except Exception:
+        return 4
+
+
+def _parse_sequence_scenarios(text):
+    """解析 --seq-scenarios：all / 预设标签 / 自定义 WxHxCxF（通道 3 或 4）。"""
+    if text in (None, "", "all"):
+        return [dict(item) for item in SEQUENCE_SCENARIOS]
+    scenarios = []
+    for raw in text.split(","):
+        item = raw.strip().lower()
+        if not item:
+            continue
+        if item == "all":
+            scenarios.extend(dict(preset) for preset in SEQUENCE_SCENARIOS)
+            continue
+        preset = _SEQUENCE_SCENARIO_BY_LABEL.get(item)
+        if preset is not None:
+            scenarios.append(dict(preset))
+            continue
+        match = re.fullmatch(r"(\d+)x(\d+)x([34])x(\d+)", item)
+        if not match:
+            raise ValueError(
+                f"未知 PNG 序列场景 {item!r}，可选：{', '.join(_SEQUENCE_SCENARIO_BY_LABEL)}"
+                "（或 all / 自定义 宽x高x通道x帧数，如 64x64x3x3）。"
+            )
+        width, height, channels, frames = (int(part) for part in match.groups())
+        if width < 1 or height < 1:
+            raise ValueError(f"场景分辨率必须为正，收到 {item!r}。")
+        if frames < 1:
+            raise ValueError(f"场景帧数必须 >= 1，收到 {item!r}。")
+        scenarios.append({
+            "label": f"seq_{frames}x{width}x{height}_c{channels}",
+            "width": width,
+            "height": height,
+            "channels": channels,
+            "frames": frames,
+            "fps": 24,
+        })
+    if not scenarios:
+        raise ValueError("至少需要一个 PNG 序列场景。")
+    return scenarios
+
+
+def _parse_sequence_compress_levels(text, default_level=4):
+    if text in (None, ""):
+        return [int(default_level)]
+    levels = []
+    for raw in text.split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        try:
+            level = int(item)
+        except ValueError:
+            raise ValueError(f"compress_level 必须为 0–9 的整数，收到 {item!r}。") from None
+        if level < 0 or level > 9:
+            raise ValueError(f"compress_level 必须在 0–9 之间，收到 {level}。")
+        levels.append(level)
+    if not levels:
+        raise ValueError("至少需要一个 compress_level。")
+    return levels
+
+
+def _make_sequence_frame(width, height, channels, seed=20261230, noise=0.035):
+    """生成近似照片频谱的合成帧（float32 [H,W,C]，值域 0..1，与 2.8.0 基准一致）。"""
+    import numpy as np
+    from PIL import Image
+
+    rng = np.random.default_rng(seed)
+    small = rng.integers(0, 256, size=(24, 32, channels), dtype=np.uint8)
+    mode = "RGB" if channels == 3 else "RGBA"
+    base = np.asarray(Image.fromarray(small, mode=mode).resize((width, height), Image.BICUBIC))
+    frame = base.astype(np.float32)
+    frame /= 255.0
+    fine = rng.random((height, width, channels), dtype=np.float32)
+    fine -= 0.5
+    fine *= noise
+    frame += fine
+    del fine
+    np.clip(frame, 0.0, 1.0, out=frame)
+    return frame
+
+
+def run_sequence_case(
+    label, width, height, *, channels=3, frames=9, fps=24,
+    compress_level=None, repeats=1, temp_dir=None, seed=20261230,
+):
+    """在当前进程运行一个 PNG 序列写出场景并返回指标字典（由子进程 worker 调用）。"""
+    problem = _sequence_dependency_problem()
+    if problem is not None:
+        raise RuntimeError(problem)
+    import shutil
+    import tempfile
+
+    import media_preview
+
+    width, height = int(width), int(height)
+    frames, channels, fps = int(frames), int(channels), int(fps)
+    repeats = max(1, int(repeats))
+    if width < 1 or height < 1:
+        raise ValueError(f"分辨率必须为正：{width}x{height}")
+    if channels not in (3, 4):
+        raise ValueError(f"通道数只支持 3（RGB）或 4（RGBA），收到 {channels}。")
+    if frames < 1 or frames > media_preview.MAX_PREVIEW_FRAMES:
+        raise ValueError(f"帧数必须在 1–{media_preview.MAX_PREVIEW_FRAMES} 之间，收到 {frames}。")
+    if fps < media_preview.MIN_FPS or fps > media_preview.MAX_FPS:
+        raise ValueError(f"fps 必须在 {media_preview.MIN_FPS}–{media_preview.MAX_FPS} 之间，收到 {fps}。")
+    if compress_level is None:
+        compress_level = int(media_preview.SEQUENCE_PNG_COMPRESS_LEVEL)
+    compress_level = int(compress_level)
+    if compress_level < 0 or compress_level > 9:
+        raise ValueError(f"compress_level 必须在 0–9 之间，收到 {compress_level}。")
+    media_preview.SEQUENCE_PNG_COMPRESS_LEVEL = compress_level
+    if temp_dir:
+        os.makedirs(temp_dir, exist_ok=True)
+
+    frame = _make_sequence_frame(width, height, channels, seed=seed)
+    frame_list = [frame] * frames
+    rss_before, baseline_peak = _rss_snapshot()
+    peak_bytes = baseline_peak
+    runs = []
+    for index in range(repeats):
+        work_dir = tempfile.mkdtemp(prefix="adaptive_tile_bench_", dir=temp_dir or None)
+        run_id = f"{0xBE0C00000000 + index:012x}"
+        stamps = []
+
+        def progress(done, limit, _stamps=stamps):
+            _stamps.append(time.perf_counter())
+
+        try:
+            start = time.perf_counter()
+            payload = media_preview.build_image_sequence(
+                frame_list, "a", fps=fps, temp_dir=work_dir, run_id=run_id, progress=progress,
+            )
+            elapsed = time.perf_counter() - start
+            if not isinstance(payload, dict) or payload.get("kind") != "image":
+                code = payload.get("code") if isinstance(payload, dict) else None
+                message = payload.get("message") if isinstance(payload, dict) else None
+                raise RuntimeError(
+                    f"PNG 序列写出失败：{code or 'invalid_payload'} {message or payload!r}"
+                )
+            if payload.get("frame_count") != frames:
+                raise RuntimeError(
+                    f"PNG 序列帧数不符：期望 {frames}，得到 {payload.get('frame_count')!r}"
+                )
+            total_bytes = 0
+            file_count = 0
+            with os.scandir(work_dir) as entries:
+                for entry in entries:
+                    if entry.is_file(follow_symlinks=False):
+                        total_bytes += entry.stat(follow_symlinks=False).st_size
+                        file_count += 1
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+        current_peak = _rss_snapshot()[1]
+        if current_peak is not None and (peak_bytes is None or current_peak > peak_bytes):
+            peak_bytes = current_peak
+        deltas = [(stamps[i] - stamps[i - 1]) * 1000.0 for i in range(1, len(stamps))]
+        per_frame_ms = (
+            sum(deltas) / len(deltas) if deltas else elapsed * 1000.0 / max(1, frames)
+        )
+        runs.append({
+            "seconds": elapsed,
+            "bytes": total_bytes,
+            "files": file_count,
+            "per_frame_ms": per_frame_ms,
+        })
+
+    best = min(runs, key=lambda item: item["seconds"])
+    raw_bytes = frames * width * height * channels
+    peak_rss_mib = None if peak_bytes is None else round(peak_bytes / 1048576.0, 1)
+    peak_delta_mib = None
+    if peak_bytes is not None and rss_before is not None:
+        peak_delta_mib = round(max(0, peak_bytes - rss_before) / 1048576.0, 1)
+    return {
+        "label": label,
+        "ok": True,
+        "frames": frames,
+        "width": width,
+        "height": height,
+        "channels": channels,
+        "fps": fps,
+        "compress_level": compress_level,
+        "seconds": round(best["seconds"], 4),
+        "bytes": best["bytes"],
+        "mib": round(best["bytes"] / 1048576.0, 3),
+        "peak_rss_mib": peak_rss_mib,
+        "rss_before_mib": None if rss_before is None else round(rss_before / 1048576.0, 1),
+        "peak_delta_mib": peak_delta_mib,
+        "per_frame_ms": round(best["per_frame_ms"], 2),
+        "files": best["files"],
+        "repeats": repeats,
+        "size_vs_raw": round(best["bytes"] / max(1, raw_bytes), 4),
+        "frames_shared": True,
+    }
+
+
+def _fmt_optional(value, digits=1):
+    if value is None:
+        return "—"
+    return f"{value:.{digits}f}"
+
+
+def format_sequence_table(results):
+    lines = [
+        "| 场景 | 帧数 | 尺寸 | 通道 | compress_level | 耗时 (s) | 字节数 | 大小 (MiB) | 峰值 RSS (MiB) | 每帧 (ms) |",
+        "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for r in results:
+        if "frames" not in r:
+            lines.append(
+                f"| {r.get('label', '?')} | — | — | — | — | — | — | — | — | "
+                f"失败：{r.get('error', 'unknown')} |"
+            )
+            continue
+        lines.append(
+            f"| {r['label']} | {r['frames']} | {r['width']}x{r['height']} | {r['channels']} | "
+            f"{r['compress_level']} | {r['seconds']:.4f} | {r['bytes']} | {r['mib']:.2f} | "
+            f"{_fmt_optional(r.get('peak_rss_mib'))} | {r['per_frame_ms']:.2f} |"
+        )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # 运行与汇总
 # ---------------------------------------------------------------------------
 
@@ -364,6 +665,9 @@ def run_case(
     base_tile=1024, base_overlap=128, max_tiles=3,
 ):
     """在当前进程内运行一个基准用例，返回指标字典。"""
+    _ensure_merge_ready()
+    import torch
+
     if case not in CASES:
         raise ValueError(f"未知用例 {case!r}，可选：{', '.join(CASES)}")
     if dtype_name not in _DTYPES:
@@ -375,7 +679,7 @@ def run_case(
     repeats = max(1, int(repeats))
     device = _resolve_device(device)
 
-    dtype = _DTYPES[dtype_name]
+    dtype = getattr(torch, _DTYPES[dtype_name])
     image = _make_image(width, height, dtype, device)
     fn = CASES[case]
 
@@ -473,8 +777,8 @@ def format_comparisons(results):
     return lines
 
 
-def _run_worker(args_list, timeout=600):
-    cmd = [sys.executable, os.path.abspath(__file__), "--worker"] + args_list
+def _run_worker(args_list, timeout=600, mode_flag="--worker"):
+    cmd = [sys.executable, os.path.abspath(__file__), mode_flag] + args_list
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -527,55 +831,38 @@ def build_parser():
     parser.add_argument("--max-tiles", type=int, default=3)
     parser.add_argument("--json", dest="json_path", default=None, help="把原始结果写入 JSON 文件")
     parser.add_argument("--no-compare", action="store_true", help="不输出 List vs Batch 对比")
+    parser.add_argument(
+        "--suite", default="merge", choices=["merge", "sequence", "all"],
+        help="基准套件：merge（分块/拼图/颜色匹配，默认）、sequence（PNG 序列写出）、all",
+    )
+    parser.add_argument(
+        "--seq-scenarios", default="all",
+        help="PNG 序列场景：all、逗号分隔的预设名，或自定义 宽x高x通道x帧数（如 64x64x3x3）",
+    )
+    parser.add_argument(
+        "--seq-compress-levels", default=None,
+        help="逗号分隔 PNG compress_level（0–9），默认取 media_preview.SEQUENCE_PNG_COMPRESS_LEVEL",
+    )
+    parser.add_argument("--seq-repeats", type=int, default=1, help="PNG 序列每个场景重复次数（耗时取最快一次）")
+    parser.add_argument("--seq-temp-dir", default=None, help="PNG 序列临时工作目录（默认系统临时目录，运行后清理）")
     # 内部 worker 参数
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--case", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--width", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--height", type=int, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--dtype", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--seq-worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--seq-label", default="seq", help=argparse.SUPPRESS)
+    parser.add_argument("--seq-width", type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--seq-height", type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--seq-channels", type=int, default=3, help=argparse.SUPPRESS)
+    parser.add_argument("--seq-frames", type=int, default=9, help=argparse.SUPPRESS)
+    parser.add_argument("--seq-fps", type=int, default=24, help=argparse.SUPPRESS)
+    parser.add_argument("--seq-compress-level", type=int, default=None, help=argparse.SUPPRESS)
     return parser
 
 
-def main(argv=None):
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
-    if args.worker:
-        if not args.case or not args.width or not args.height or not args.dtype:
-            parser.error("worker 模式需要 --case / --width / --height / --dtype。")
-        try:
-            result = run_case(
-                args.case, args.width, args.height, args.dtype,
-                device=args.device, repeats=args.repeats,
-                base_tile=args.base_tile, base_overlap=args.base_overlap,
-                max_tiles=args.max_tiles,
-            )
-        except ValueError as exc:
-            parser.error(str(exc))
-        print(json.dumps(result, ensure_ascii=False))
-        return 0
-
-    try:
-        resolutions = _parse_resolutions(args.resolutions)
-        dtypes = [d.strip() for d in args.dtypes.split(",") if d.strip()]
-        if not dtypes:
-            raise ValueError("至少需要一个 dtype。")
-        for dtype in dtypes:
-            if dtype not in _DTYPES:
-                raise ValueError(f"未知 dtype {dtype!r}，可选：{', '.join(_DTYPES)}")
-        if args.cases in (None, "", "all"):
-            cases = list(CASES)
-        else:
-            cases = [c.strip() for c in args.cases.split(",") if c.strip()]
-            unknown = [c for c in cases if c not in CASES]
-            if unknown:
-                raise ValueError(f"未知用例：{', '.join(unknown)}；可选：{', '.join(CASES)}")
-        if args.repeats < 1:
-            raise ValueError("--repeats 必须 >= 1。")
-        device = _resolve_device(args.device)
-    except ValueError as exc:
-        parser.error(str(exc))
-
+def _run_merge_suite(args, resolutions, dtypes, cases, device):
     total = len(resolutions) * len(dtypes) * len(cases)
     show_progress = sys.stderr.isatty()
     results = []
@@ -599,7 +886,10 @@ def main(argv=None):
                 "--max-tiles", str(args.max_tiles),
             ])
             results.append(result)
+    return results
 
+
+def _print_merge_report(args, resolutions, dtypes, device, results):
     print("# AdaptiveTile 基准测试")
     print()
     print(
@@ -627,24 +917,213 @@ def main(argv=None):
             print()
             print("\n".join(comparisons))
 
+
+def _run_sequence_suite(args, scenarios, levels):
+    total = len(scenarios) * len(levels)
+    show_progress = sys.stderr.isatty()
+    results = []
+    index = 0
+    for scenario, level in itertools.product(scenarios, levels):
+        index += 1
+        if show_progress:
+            print(
+                f"[{index}/{total}] {scenario['label']} compress_level={level} ...",
+                file=sys.stderr, flush=True,
+            )
+        worker_args = [
+            "--seq-label", scenario["label"],
+            "--seq-width", str(scenario["width"]),
+            "--seq-height", str(scenario["height"]),
+            "--seq-channels", str(scenario.get("channels", 3)),
+            "--seq-frames", str(scenario.get("frames", 9)),
+            "--seq-fps", str(scenario.get("fps", 24)),
+            "--seq-compress-level", str(level),
+            "--seq-repeats", str(args.seq_repeats),
+        ]
+        if args.seq_temp_dir:
+            worker_args += ["--seq-temp-dir", args.seq_temp_dir]
+        try:
+            result = _run_worker(worker_args, timeout=1800, mode_flag="--seq-worker")
+        except Exception as exc:  # noqa: BLE001
+            result = {
+                "label": scenario["label"],
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        result.setdefault("label", scenario["label"])
+        results.append(result)
+    return results
+
+
+def _print_sequence_report(args, scenarios, levels, results, skipped_reason=None):
+    print("## PNG 序列基准")
+    print()
+    if skipped_reason:
+        print(f"- 跳过：{skipped_reason}")
+        return
+    print(
+        f"- compress_level：{', '.join(str(level) for level in levels)}；"
+        f"repeats：{args.seq_repeats}；写出：media_preview.build_image_sequence（Pillow PNG）"
+    )
+    print(
+        "- 帧内容：24×32 低分辨率随机图双三次放大 + 细噪声合成帧，"
+        "场景内所有帧共享同一份帧数据；每场景独立子进程测量进程 RSS 高水位"
+    )
+    print("- 大小：全部 PNG 文件字节数之和；每帧：帧间写出耗时均值")
+    if args.seq_temp_dir:
+        print(f"- 临时目录：{args.seq_temp_dir}")
+    print()
+    print(format_sequence_table(results))
+    failures = [result for result in results if not result.get("ok")]
+    if failures:
+        print()
+        print("失败场景：")
+        for result in failures:
+            print(f"- {result.get('label', '?')}：{result.get('error', 'unknown')}")
+
+
+def _write_json(path, payload):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    print(f"\n已写入 JSON：{path}")
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.worker:
+        if not args.case or not args.width or not args.height or not args.dtype:
+            parser.error("worker 模式需要 --case / --width / --height / --dtype。")
+        try:
+            _ensure_merge_ready()
+            result = run_case(
+                args.case, args.width, args.height, args.dtype,
+                device=args.device, repeats=args.repeats,
+                base_tile=args.base_tile, base_overlap=args.base_overlap,
+                max_tiles=args.max_tiles,
+            )
+        except (ValueError, RuntimeError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+
+    if args.seq_worker:
+        if not args.seq_label or not args.seq_width or not args.seq_height:
+            parser.error("--seq-worker 模式需要 --seq-label / --seq-width / --seq-height。")
+        try:
+            result = run_sequence_case(
+                args.seq_label, args.seq_width, args.seq_height,
+                channels=args.seq_channels, frames=args.seq_frames, fps=args.seq_fps,
+                compress_level=args.seq_compress_level, repeats=args.seq_repeats,
+                temp_dir=args.seq_temp_dir,
+            )
+        except Exception as exc:  # noqa: BLE001
+            result = {
+                "label": args.seq_label,
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+
+    try:
+        resolutions = _parse_resolutions(args.resolutions)
+        dtypes = [d.strip() for d in args.dtypes.split(",") if d.strip()]
+        if not dtypes:
+            raise ValueError("至少需要一个 dtype。")
+        for dtype in dtypes:
+            if dtype not in _DTYPES:
+                raise ValueError(f"未知 dtype {dtype!r}，可选：{', '.join(_DTYPES)}")
+        if args.cases in (None, "", "all"):
+            cases = list(CASES)
+        else:
+            cases = [c.strip() for c in args.cases.split(",") if c.strip()]
+            unknown = [c for c in cases if c not in CASES]
+            if unknown:
+                raise ValueError(f"未知用例：{', '.join(unknown)}；可选：{', '.join(CASES)}")
+        if args.repeats < 1:
+            raise ValueError("--repeats 必须 >= 1。")
+        device = "cpu"
+        if args.suite in ("merge", "all"):
+            _ensure_merge_ready()
+            device = _resolve_device(args.device)
+        if args.suite in ("sequence", "all"):
+            if args.seq_repeats < 1:
+                raise ValueError("--seq-repeats 必须 >= 1。")
+            scenarios = _parse_sequence_scenarios(args.seq_scenarios)
+            levels = _parse_sequence_compress_levels(
+                args.seq_compress_levels, _sequence_default_compress_level()
+            )
+        else:
+            scenarios, levels = [], []
+    except (ValueError, RuntimeError) as exc:
+        parser.error(str(exc))
+
+    merge_results = []
+    sequence_results = []
+    sequence_skipped_reason = None
+    if args.suite in ("merge", "all"):
+        merge_results = _run_merge_suite(args, resolutions, dtypes, cases, device)
+    if args.suite in ("sequence", "all"):
+        sequence_skipped_reason = _sequence_dependency_problem()
+        if sequence_skipped_reason is None:
+            sequence_results = _run_sequence_suite(args, scenarios, levels)
+
+    if args.suite == "merge":
+        _print_merge_report(args, resolutions, dtypes, device, merge_results)
+    elif args.suite == "sequence":
+        print("# AdaptiveTile 基准测试")
+        print()
+        _print_sequence_report(
+            args, scenarios, levels, sequence_results, sequence_skipped_reason
+        )
+    else:
+        _print_merge_report(args, resolutions, dtypes, device, merge_results)
+        print()
+        _print_sequence_report(
+            args, scenarios, levels, sequence_results, sequence_skipped_reason
+        )
+
     if args.json_path:
-        payload = {
-            "meta": {
-                "device": device,
-                "resolutions": [f"{w}x{h}" for w, h in resolutions],
-                "dtypes": dtypes,
-                "cases": cases,
-                "repeats": args.repeats,
-                "base_tile": args.base_tile,
-                "base_overlap": args.base_overlap,
-                "max_tiles": args.max_tiles,
-                "upscaler": UPSCALER,
-            },
-            "results": results,
+        merge_meta = {
+            "device": device,
+            "resolutions": [f"{w}x{h}" for w, h in resolutions],
+            "dtypes": dtypes,
+            "cases": cases,
+            "repeats": args.repeats,
+            "base_tile": args.base_tile,
+            "base_overlap": args.base_overlap,
+            "max_tiles": args.max_tiles,
+            "upscaler": UPSCALER,
         }
-        with open(args.json_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-        print(f"\n已写入 JSON：{args.json_path}")
+        sequence_meta = {
+            "skipped": sequence_skipped_reason is not None,
+            "skip_reason": sequence_skipped_reason,
+            "scenarios": scenarios,
+            "compress_levels": levels,
+            "repeats": args.seq_repeats,
+            "temp_dir": args.seq_temp_dir,
+        }
+        if args.suite == "merge":
+            merge_meta["suite"] = "merge"
+            payload = {"meta": merge_meta, "results": merge_results}
+        elif args.suite == "sequence":
+            sequence_meta["suite"] = "sequence"
+            payload = {"meta": sequence_meta, "results": sequence_results}
+        else:
+            merge_meta["suite"] = "all"
+            sequence_meta["suite"] = "sequence"
+            payload = {
+                "meta": merge_meta,
+                "results": merge_results,
+                "sequence": {"meta": sequence_meta, "results": sequence_results},
+            }
+        _write_json(args.json_path, payload)
+
+    if args.suite in ("sequence", "all") and sequence_skipped_reason is None:
+        if any(not item.get("ok") for item in sequence_results):
+            return 1
     return 0
 
 

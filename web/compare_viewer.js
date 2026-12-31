@@ -1,5 +1,9 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
+import "./compare_logic.js";
+
+// 无状态纯逻辑由 web/compare_logic.js（UMD）提供，Node 行为测试见 tests/test_compare_logic.js。
+const ATCCompareLogic = globalThis.ATCCompareLogic;
 
 // 图像与视频对比节点共享同一套查看器 / 播放器实现，通过节点配置表区分节点接口与时间语义：
 // - IMAGE：使用节点 fps 控件，时间轴沿用两侧较长一侧（longest），PNG 帧序列由序列时钟驱动；
@@ -1934,20 +1938,22 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
   };
 
   // 淘汰最远且非当前目标 / 非当前显示帧的缓存项；共享引用的显示图像不置空 src。
+  // 公式与排序走 web/compare_logic.js：以 -distance 作 lastUsed 排序键，使距离目标最远的项
+  // 最先被淘汰（同距离保持 Map 插入顺序），等价保持 2.8.0 规格的按距离淘汰语义。
   const evictSequenceCache = (loader) => {
-    while (loader.cache.size > SEQUENCE_CACHE_LIMIT) {
-      let victim = null;
-      let bestDistance = -1;
-      for (const index of loader.cache.keys()) {
-        if (index === loader.targetIndex || index === loader.displayedIndex) continue;
-        const distance = Math.abs(index - loader.targetIndex);
-        if (distance > bestDistance) {
-          bestDistance = distance;
-          victim = index;
-        }
-      }
-      if (victim === null) break;
+    if (loader.cache.size <= SEQUENCE_CACHE_LIMIT) return;
+    const entries = Array.from(loader.cache.keys(), (index) => ({
+      key: index,
+      lastUsed: -Math.abs(index - loader.targetIndex),
+    }));
+    const victims = ATCCompareLogic.sequenceEvictionKeys(
+      entries,
+      [loader.targetIndex, loader.displayedIndex],
+      SEQUENCE_CACHE_LIMIT,
+    );
+    for (const victim of victims) {
       const entry = loader.cache.get(victim);
+      if (!entry) continue;
       loader.cache.delete(victim);
       if (entry?.img && entry.img !== loader.displayedImage) {
         releaseImage(entry.img);
@@ -2177,11 +2183,8 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     img.src = mediaUrl(adapter.refFor(target));
   };
 
-  // 从时间换算窗口内帧索引：min(floor(t * fps + 1e-6), count - 1)。
-  const sequenceFrameIndex = (t, fps, count) => {
-    if (!(count > 0)) return 0;
-    return Math.min(Math.max(0, Math.floor(t * fps + 1e-6)), count - 1);
-  };
+  // 从时间换算窗口内帧索引：委托 web/compare_logic.js（公式与 Node 行为测试在纯逻辑模块）。
+  const sequenceFrameIndex = (t, fps, count) => ATCCompareLogic.sequenceFrameIndex(t, fps, count);
 
   // 序列时钟：基于 performance.now() 的单调时间推进；暂停时返回 clockTime。
   const sequenceClockTime = () => {
@@ -2488,15 +2491,9 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     const { sides } = getViewGeometry(null);
     const zoom = currentView().zoom;
     const scale = clientScale();
-    let extentX = 0;
-    let extentY = 0;
     let minW = Infinity;
     let minH = Infinity;
-    for (const { rect, ref } of sides) {
-      if (ref.width > 0 && ref.height > 0) {
-        extentX = Math.max(extentX, ref.width * zoom);
-        extentY = Math.max(extentY, ref.height * zoom);
-      }
+    for (const { rect } of sides) {
       if (rect.width > 0 && rect.height > 0) {
         // 视口尺寸换算到与 extent 相同的本地 CSS 像素。
         minW = Math.min(minW, rect.width / scale);
@@ -2504,21 +2501,24 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       }
     }
     if (!sides.length || !Number.isFinite(minW) || !Number.isFinite(minH)) {
-      return { rangeX: 0, rangeY: 0 };
+      return { extentX: 0, extentY: 0, vw: 0, vh: 0, rangeX: 0, rangeY: 0 };
     }
-    return {
-      rangeX: Math.max(0, (extentX - minW) / 2),
-      rangeY: Math.max(0, (extentY - minH) / 2),
-    };
+    return ATCCompareLogic.pixelViewMetrics(
+      sides[0]?.ref || null,
+      sides[1]?.ref || null,
+      zoom,
+      minW,
+      minH,
+    );
   };
 
   const clampView = () => {
     const view = currentView();
     if (isPixelScale()) {
       view.zoom = clamp(view.zoom, PIXEL_ZOOM_MIN, MAX_ZOOM);
-      const { rangeX, rangeY } = pixelViewMetrics();
-      view.panX = clamp(view.panX, -rangeX, rangeX);
-      view.panY = clamp(view.panY, -rangeY, rangeY);
+      const metrics = pixelViewMetrics();
+      view.panX = ATCCompareLogic.clampPan(view.panX, metrics.extentX, metrics.vw);
+      view.panY = ATCCompareLogic.clampPan(view.panY, metrics.extentY, metrics.vh);
       return;
     }
     if (!(view.zoom > 1.0001)) {
@@ -3544,15 +3544,15 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     const now = nowMs();
     const elapsed = Math.max(0, now - state.playback.anchorWall) / 1000;
     const t = state.playback.anchorTime + elapsed * state.playback.speed;
-    let raw = Math.floor(t * fps + 1e-6);
+    // count 传 maxFrames + 1 保留溢出行（= maxFrames）用于末尾 / 循环判定，其余语义同公式。
+    let raw = ATCCompareLogic.sequenceFrameIndex(t, fps, maxFrames + 1);
     if (raw >= maxFrames) {
       if (state.playback.loop) {
-        const loopSeconds = maxFrames / fps;
-        const wrapped = ((t % loopSeconds) + loopSeconds) % loopSeconds;
+        const wrapped = ATCCompareLogic.loopWrapTime(t, fps, maxFrames);
         state.playback.anchorTime = wrapped;
         state.playback.anchorWall = now;
         state.playback.clockTime = wrapped;
-        raw = Math.floor(wrapped * fps + 1e-6);
+        raw = ATCCompareLogic.sequenceFrameIndex(wrapped, fps, maxFrames);
       } else {
         const lastFrame = maxFrames - 1;
         state.playback.clockTime = lastFrame / fps;
@@ -4784,13 +4784,16 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       updatePlaybackUI();
       return;
     }
+    const frameCount = Math.max(1, barFrameCount(sides));
     const frame = clamp(
-      Number(state.timeline.value) || 0, 0, Math.max(0, barFrameCount(sides) - 1),
+      Number(state.timeline.value) || 0, 0, Math.max(0, frameCount - 1),
     );
+    // loop=false 时拖到末帧松手保持暂停在末帧（playAll 会把末帧当作重播起点回到第 0 帧）。
+    const atEnd = frame >= frameCount - 1;
     const { time } = seekBarFrame(frame);
     const resume = state.playback.wasPlaying;
     state.playback.wasPlaying = false;
-    if (resume) {
+    if (resume && !(atEnd && !state.playback.loop)) {
       playAll();
     } else {
       state.playback.playing = false;
@@ -5084,6 +5087,21 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
     renderImages();
   };
 
+  // Vue Nodes 侧边栏折叠 / 纯 CSS 布局变化不触发节点 onResize：观察舞台尺寸，
+  // 用 rAF 合并后按最新几何重算平移夹取与 1:1 元素尺寸（只读几何，不修改 stage 尺寸）。
+  let resizeObserver = null;
+  let resizeRaf = 0;
+  let viewerDisposed = false;
+  const handleStageResize = () => {
+    if (viewerDisposed || resizeRaf) return;
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = 0;
+      if (viewerDisposed) return;
+      clampView();
+      renderImages();
+    });
+  };
+
   Object.assign(state, {
     setPayload,
     setMode,
@@ -5109,6 +5127,15 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
       }
     },
     dispose: () => {
+      viewerDisposed = true;
+      if (resizeObserver) {
+        resizeObserver.disconnect();
+        resizeObserver = null;
+      }
+      if (resizeRaf) {
+        cancelAnimationFrame(resizeRaf);
+        resizeRaf = 0;
+      }
       window.removeEventListener("wheel", captureAltWheel, true);
       window.removeEventListener("keydown", captureAltKey, true);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
@@ -5127,6 +5154,11 @@ function createCompareViewer(node, config = COMPARE_NODE_CONFIGS.AdaptiveTileCom
 
   // 载入工作流时恢复上次运行留下的预览元数据与显示状态。
   restoreFromProperties();
+
+  if (typeof ResizeObserver === "function") {
+    resizeObserver = new ResizeObserver(handleStageResize);
+    resizeObserver.observe(state.stage);
+  }
 
   if (widget?.element) {
     widget.element.lang = currentLanguage() === "zh" ? "zh-CN" : "en";

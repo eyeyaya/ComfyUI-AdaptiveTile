@@ -165,6 +165,12 @@ class AdaptiveTileVideoCompare:
         # 纯 VIDEO 工作流也顺带清理过期的 adaptive_compare_* 预览（含本节点生成的 MP4）；
         # 新生成的 MP4 mtime≈now，不会被 24h TTL 误删；清理永不抛出，不影响透传。
         media_preview.cleanup_expired_sequences(temp_dir, keep_run_id=None)
+        try:
+            # VIDEO payload v3 信封不含 run_id，当前固定传 None，由最小年龄窗口保护新文件。
+            keep_run_id = payload.get("run_id") if isinstance(payload, dict) else None
+            media_preview.enforce_sequence_capacity(temp_dir, keep_run_id=keep_run_id)
+        except Exception as exc:
+            logger.warning("AdaptiveTile video compare sequence capacity cleanup failed: %s", exc)
         return {
             "ui": {UI_KEY: [payload]},
             "result": (

@@ -769,6 +769,32 @@ class TestCompareViewer(unittest.TestCase):
         self.assertIs(result["result"][0][0], frame)
 
     @unittest.skipIf(np is None, "需要 numpy / Pillow")
+    def test_capacity_enforced_with_temp_dir_and_keep_run_id(self):
+        frame = np.zeros((1, 4, 4, 3), dtype=np.float32)
+        with unittest.mock.patch.object(
+            cv.media_preview, "enforce_sequence_capacity",
+            return_value={"removed_groups": 0},
+        ) as enforce:
+            result = self.node.compare(image_a=frame)
+        payload = self._payload(result)
+        self.assertEqual(payload["a"]["kind"], "image")
+        enforce.assert_called_once_with(TEMP_DIR, keep_run_id=payload["run_id"])
+
+    @unittest.skipIf(np is None, "需要 numpy / Pillow")
+    def test_capacity_exception_does_not_affect_result(self):
+        frame = np.zeros((1, 4, 4, 3), dtype=np.float32)
+        with unittest.mock.patch.object(
+            cv.media_preview,
+            "enforce_sequence_capacity",
+            side_effect=RuntimeError("capacity boom"),
+        ), self.assertLogs(cv.logger, level="WARNING") as logs:
+            result = self.node.compare(image_a=frame)
+        payload = self._payload(result)
+        self.assertEqual(payload["a"]["kind"], "image")
+        self.assertEqual(payload["a"]["frame_count"], 1)
+        self.assertTrue(any("capacity boom" in line for line in logs.output))
+
+    @unittest.skipIf(np is None, "需要 numpy / Pillow")
     def test_expired_sequence_files_cleaned_on_execution(self):
         doomed = f"adaptive_compare_{'deadbeef0001'}_a_0001.png"
         doomed_path = os.path.join(TEMP_DIR, doomed)
@@ -805,11 +831,18 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
     def setUpClass(cls):
         with open(os.path.join(ROOT, "web", "compare_viewer.js"), encoding="utf-8") as handle:
             cls.source = handle.read()
+        with open(os.path.join(ROOT, "web", "compare_logic.js"), encoding="utf-8") as handle:
+            cls.logic_source = handle.read()
 
     def _slice(self, start_token, end_token):
         start = self.source.index(start_token)
         end = self.source.index(end_token, start)
         return self.source[start:end]
+
+    def _logic_slice(self, start_token, end_token):
+        start = self.logic_source.index(start_token)
+        end = self.logic_source.index(end_token, start)
+        return self.logic_source[start:end]
 
     def test_preview_payload_is_not_persisted_to_properties(self):
         self.assertNotIn("persistPayload", self.source)
@@ -1054,32 +1087,48 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
         # 断言不再依赖弃用的 videoSides()。
         self.assertNotIn("function videoSides(", self.source)
         self.assertNotIn("const videoSides =", self.source)
-        # 帧索引：min(floor(t*fps + 1e-6), count-1)，不读取 duration。
+        # 帧索引：min(floor(t*fps + 1e-6), count-1)，不读取 duration；公式已抽到 compare_logic.js。
+        self.assertIn('import "./compare_logic.js";', self.source)
+        self.assertIn("const ATCCompareLogic = globalThis.ATCCompareLogic;", self.source)
         frame_index = self._slice(
-            "const sequenceFrameIndex = (t, fps, count) => {",
+            "const sequenceFrameIndex = (t, fps, count) =>",
             "const sequenceClockTime = () => {",
+        )
+        self.assertIn("ATCCompareLogic.sequenceFrameIndex(t, fps, count)", frame_index)
+        self.assertNotIn("duration", frame_index)
+        logic_frame_index = self._logic_slice(
+            "function sequenceFrameIndex(time, fps, count) {",
+            "function loopWrapTime(time, fps, maxFrames) {",
         )
         for token in (
             "if (!(count > 0)) return 0;",
-            "return Math.min(Math.max(0, Math.floor(t * fps + 1e-6)), count - 1);",
+            "return Math.min(Math.max(0, Math.floor(time * fps + 1e-6)), count - 1);",
         ):
-            self.assertIn(token, frame_index)
-        self.assertNotIn("duration", frame_index)
+            self.assertIn(token, logic_frame_index)
+        self.assertNotIn("duration", logic_frame_index)
+        logic_wrap = self._logic_slice(
+            "function loopWrapTime(time, fps, maxFrames) {",
+            "function sequenceEvictionKeys(entries, protectedKeys, limit) {",
+        )
+        for token in (
+            "const loopSeconds = maxFrames / fps;",
+            "return ((time % loopSeconds) + loopSeconds) % loopSeconds;",
+        ):
+            self.assertIn(token, logic_wrap)
         # tickSequence：performance.now() 锚点推进 + 整数帧边界判定，不读取 duration / duration()。
         tick_seq = self._slice("const tickSequence = (sides) => {", "const tick = () => {")
         for token in (
             "const now = nowMs();",
             "const elapsed = Math.max(0, now - state.playback.anchorWall) / 1000;",
             "const t = state.playback.anchorTime + elapsed * state.playback.speed;",
-            "let raw = Math.floor(t * fps + 1e-6);",
+            "let raw = ATCCompareLogic.sequenceFrameIndex(t, fps, maxFrames + 1);",
             "if (raw >= maxFrames) {",
             "if (state.playback.loop) {",
-            "const loopSeconds = maxFrames / fps;",
-            "const wrapped = ((t % loopSeconds) + loopSeconds) % loopSeconds;",
+            "const wrapped = ATCCompareLogic.loopWrapTime(t, fps, maxFrames);",
             "state.playback.anchorTime = wrapped;",
             "state.playback.anchorWall = now;",
             "state.playback.clockTime = wrapped;",
-            "raw = Math.floor(wrapped * fps + 1e-6);",
+            "raw = ATCCompareLogic.sequenceFrameIndex(wrapped, fps, maxFrames);",
             "const lastFrame = maxFrames - 1;",
             "state.playback.playing = false;",
             "applySequenceTimelineFrame(lastFrame);",
@@ -1207,9 +1256,16 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
             'const cacheSetEntry = (side, index, img, entryState = "ready") => {',
         )
         for token in (
-            "while (loader.cache.size > SEQUENCE_CACHE_LIMIT) {",
-            "if (index === loader.targetIndex || index === loader.displayedIndex) continue;",
-            "const distance = Math.abs(index - loader.targetIndex);",
+            "if (loader.cache.size <= SEQUENCE_CACHE_LIMIT) return;",
+            "const entries = Array.from(loader.cache.keys(), (index) => ({",
+            "key: index,",
+            "lastUsed: -Math.abs(index - loader.targetIndex),",
+            "const victims = ATCCompareLogic.sequenceEvictionKeys(",
+            "[loader.targetIndex, loader.displayedIndex],",
+            "SEQUENCE_CACHE_LIMIT,",
+            "for (const victim of victims) {",
+            "const entry = loader.cache.get(victim);",
+            "if (!entry) continue;",
             "loader.cache.delete(victim);",
             "if (entry?.img && entry.img !== loader.displayedImage) {",
             "releaseImage(entry.img);",
@@ -1646,20 +1702,35 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
         metrics = self._slice("const pixelViewMetrics = () => {", "const clampView = () => {")
         for token in (
             "const { sides } = getViewGeometry(null);",
-            "extentX = Math.max(extentX, ref.width * zoom);",
-            "extentY = Math.max(extentY, ref.height * zoom);",
+            "const scale = clientScale();",
             "minW = Math.min(minW, rect.width / scale);",
             "minH = Math.min(minH, rect.height / scale);",
-            "rangeX: Math.max(0, (extentX - minW) / 2),",
-            "rangeY: Math.max(0, (extentY - minH) / 2),",
+            "return ATCCompareLogic.pixelViewMetrics(",
+            "sides[0]?.ref || null,",
+            "sides[1]?.ref || null,",
+            "zoom,",
+            "minW,",
+            "minH,",
         ):
             self.assertIn(token, metrics)
+        logic_metrics = self._logic_slice(
+            "function pixelViewMetrics(dimsA, dimsB, zoom, viewportW, viewportH) {",
+            "function clampPan(pan, extent, viewport) {",
+        )
+        for token in (
+            "extentX = Math.max(extentX, dim.width * zoom);",
+            "extentY = Math.max(extentY, dim.height * zoom);",
+            "rangeX: Math.max(0, (extentX - vw) / 2),",
+            "rangeY: Math.max(0, (extentY - vh) / 2),",
+        ):
+            self.assertIn(token, logic_metrics)
         clamp_fn = self._slice("const clampView = () => {", "// 1:1 模式下可拖动平移的条件")
         for token in (
             "if (isPixelScale()) {",
             "view.zoom = clamp(view.zoom, PIXEL_ZOOM_MIN, MAX_ZOOM);",
-            "view.panX = clamp(view.panX, -rangeX, rangeX);",
-            "view.panY = clamp(view.panY, -rangeY, rangeY);",
+            "const metrics = pixelViewMetrics();",
+            "view.panX = ATCCompareLogic.clampPan(view.panX, metrics.extentX, metrics.vw);",
+            "view.panY = ATCCompareLogic.clampPan(view.panY, metrics.extentY, metrics.vh);",
             "const fit = Math.min(rect.width / ref.width, rect.height / ref.height);",
         ):
             self.assertIn(token, clamp_fn)
@@ -2076,6 +2147,45 @@ class TestCompareViewerFrontendContract(unittest.TestCase):
             "viewer.dispose?.();",
         ):
             self.assertIn(token, removed)
+
+    def test_batch_b_logic_module_and_resize_contract(self):
+        # 2.9.0 B8：UMD 纯逻辑模块导出与浏览器侧委托（Node 行为测试 tests/test_compare_logic.js）。
+        for token in (
+            'if (typeof module === "object" && module.exports) module.exports = api;',
+            "root.ATCCompareLogic = api;",
+            "function sequenceFrameIndex(time, fps, count) {",
+            "function loopWrapTime(time, fps, maxFrames) {",
+            "function sequenceEvictionKeys(entries, protectedKeys, limit) {",
+            "function pixelViewMetrics(dimsA, dimsB, zoom, viewportW, viewportH) {",
+            "function clampPan(pan, extent, viewport) {",
+        ):
+            self.assertIn(token, self.logic_source)
+        # 2.9.0 B7：finishScrub 在 loop=false 且拖到末帧时保持暂停在末帧。
+        scrub = self._slice("const finishScrub = () => {", "// 解析帧号输入")
+        for token in (
+            "const frameCount = Math.max(1, barFrameCount(sides));",
+            "const atEnd = frame >= frameCount - 1;",
+            "if (resume && !(atEnd && !state.playback.loop)) {",
+            "playAll();",
+            "state.playback.playing = false;",
+            "updatePlaybackUI(time);",
+        ):
+            self.assertIn(token, scrub)
+        # ResizeObserver：feature 判定、rAF 合并、clampView -> renderImages、dispose 断开与取消。
+        for token in (
+            'if (typeof ResizeObserver === "function") {',
+            "resizeObserver = new ResizeObserver(handleStageResize);",
+            "resizeObserver.observe(state.stage);",
+            "if (viewerDisposed || resizeRaf) return;",
+            "resizeRaf = requestAnimationFrame(() => {",
+            "resizeRaf = 0;",
+            "if (viewerDisposed) return;",
+            "clampView();",
+            "renderImages();",
+            "resizeObserver.disconnect();",
+            "cancelAnimationFrame(resizeRaf);",
+        ):
+            self.assertIn(token, self.source)
 
 
 class TestVideoCompareFrontendContract(unittest.TestCase):

@@ -46,8 +46,8 @@ jobs:
         run: |
           python -c "import av; from av.codec import Codec; Codec('libx264', 'w'); print('PyAV', av.__version__)"
 
-      - name: Check frontend JS syntax
-        run: node --check web/compare_viewer.js
+      - name: Check frontend JS syntax and logic tests
+        run: node --check web/compare_viewer.js && node --check web/compare_logic.js && node tests/test_compare_logic.js
 
       - name: Run all tests in one process
         shell: bash
