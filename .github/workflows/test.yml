@@ -54,7 +54,6 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/ComfyUI
         run: |
-        run: |
           set +e
           python -m unittest discover -s tests -p "test_*.py" -v 2>&1 | tee unittest.log
           status=${PIPESTATUS[0]}
