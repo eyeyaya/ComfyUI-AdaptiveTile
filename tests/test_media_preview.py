@@ -1335,16 +1335,23 @@ class TestEnforceSequenceCapacity(unittest.TestCase):
         try:
             os.symlink(outer, link_dir, target_is_directory=True)
         except (OSError, NotImplementedError):
-            self.skipTest("当前环境无法创建目录符号链接")
-        self.assertEqual(
-            mp.enforce_sequence_capacity(link_dir, now=self.NOW), zero
-        )
+            link_dir = None  # 无符号链接权限的平台跳过该断言，其余守护路径仍要覆盖
+        if link_dir is not None:
+            self.assertEqual(
+                mp.enforce_sequence_capacity(link_dir, now=self.NOW), zero
+            )
         self.assertTrue(os.path.isfile(g1))
-        # 内部异常不抛出且不污染节流。
+        # 内部异常不抛出且不污染节流。注入点选模块内辅助函数：不能替换
+        # os.path.normcase —— logging.findCaller() 内部也调用它，异常处理里的
+        # logger.warning 会再次抛错逸出（Linux / 有符号链接权限的环境会暴露）。
         mp.reset_sequence_cleanup_throttle()
+        g2 = self._touch(
+            f"adaptive_compare_{self.G2}_a_0001.png", size=10,
+            mtime=self.old + 100,
+        )
         with unittest.mock.patch.object(
-            mp.os.path, "normcase", side_effect=RuntimeError("boom")
-        ), self.assertLogs(mp.logger, level="WARNING"):
+            mp, "_capacity_limit", side_effect=RuntimeError("boom")
+        ), self.assertLogs(mp.logger, level="WARNING") as logs:
             self.assertEqual(
                 mp.enforce_sequence_capacity(
                     self.temp_dir, now=self.NOW, max_total_bytes=0,
@@ -1352,13 +1359,19 @@ class TestEnforceSequenceCapacity(unittest.TestCase):
                 ),
                 zero,
             )
-        self.assertEqual(
-            mp.enforce_sequence_capacity(
-                self.temp_dir, now=self.NOW, max_total_bytes=0,
-                max_run_groups=0, min_group_age_seconds=60,
-            ),
-            zero,
+        self.assertTrue(
+            any("capacity cleanup failed" in line for line in logs.output)
         )
+        # 节流未被污染：同一 now 立即再次调用仍会扫描并淘汰较旧组 G1，保留最新的 G2。
+        recovered = mp.enforce_sequence_capacity(
+            self.temp_dir, now=self.NOW, max_total_bytes=0,
+            max_run_groups=1, min_group_age_seconds=60,
+        )
+        self.assertEqual(recovered["removed_groups"], 1)
+        self.assertEqual(recovered["remaining_groups"], 1)
+        remaining = self._names()
+        self.assertNotIn(os.path.basename(g1), remaining)
+        self.assertIn(os.path.basename(g2), remaining)
 
     def test_png_writers_use_compress_level_constant(self):
         calls = []
