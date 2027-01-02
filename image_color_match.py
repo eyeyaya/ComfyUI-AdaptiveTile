@@ -11,6 +11,9 @@ Split / Merge，也不需要 tile_info，直接输入源图与参考图即可。
 参考图尺寸与源图不同时会自动缩放到源图尺寸；参考图为单帧时广播到整个
 batch，多帧时按序号匹配（数量不一致时循环取帧并在 info 说明）。strength 在
 [0, 1] 线性混合；结果截断到 [0, 1] 并在 info 说明。
+
+输入契约：未知 ``method`` 值回退到 ``mean_std`` 并在 ``info`` 中提示（保留既有
+API 行为，不抛异常）；非法 ``strength``（非数值 / 超出 [0, 1]）抛 ``ValueError``。
 """
 
 import torch
@@ -31,6 +34,16 @@ _METHOD_LABELS = {
     "mean_std": "均值/标准差",
     "histogram": "直方图匹配",
 }
+
+
+def _needs_cpu_float64(device):
+    """是否需要把 float64 中间量放到 CPU 计算（仅 MPS 设备为真）。
+
+    MPS 不支持 float64 设备张量；CPU / CUDA 路径保持设备端 float64，结果与 2.9.1
+    完全一致。测试可 patch 本函数强制走回退分支（只验证逻辑与数值路径，不等同于
+    真实 MPS 硬件验证）。
+    """
+    return torch.device(device).type == "mps"
 
 
 def _histogram_match_frame(frame, target, strength, sorted_target=None):
@@ -55,11 +68,17 @@ def _histogram_match_frame(frame, target, strength, sorted_target=None):
         m = int(ref_sorted.numel())
         if m == 0:
             continue
+        cpu_float64 = _needs_cpu_float64(src_vals.device)
 
         if n <= 1:
             idx = torch.full(
                 (1,), m // 2, device=src_vals.device, dtype=torch.long
             )
+        elif cpu_float64:
+            # MPS 回退：float64 分位索引在 CPU 生成后搬回设备。
+            pos = torch.arange(n, device="cpu", dtype=torch.float64)
+            pos = pos * ((m - 1) / float(n - 1))
+            idx = torch.round(pos).long().clamp_(0, m - 1).to(src_vals.device)
         else:
             # 源图第 k 个分位位置映射到参考图同分位处的排序索引。
             pos = torch.arange(n, device=src_vals.device, dtype=torch.float64)
@@ -75,8 +94,34 @@ def _histogram_match_frame(frame, target, strength, sorted_target=None):
             # 无 tie 时只多一次相邻比较，与旧实现逐位一致。
             if bool(sorted_src[0] == sorted_src[-1]):
                 # 全图同一值：单组直接取整体均值，避免整幅分组索引。
-                mapped_sorted.fill_(
-                    mapped_sorted.to(torch.float64).mean().to(ref_sorted.dtype)
+                if cpu_float64:
+                    mean = mapped_sorted.to(
+                        device="cpu", dtype=torch.float64
+                    ).mean().to(device=ref_sorted.device, dtype=ref_sorted.dtype)
+                    mapped_sorted.fill_(mean)
+                else:
+                    mapped_sorted.fill_(
+                        mapped_sorted.to(torch.float64).mean().to(ref_sorted.dtype)
+                    )
+            elif cpu_float64:
+                # MPS 回退：unique_consecutive 与 float64 组均值均在 CPU 计算，
+                # 结果搬回原设备与 ref_sorted.dtype。
+                src_cpu = sorted_src.to(device="cpu")
+                mapped_cpu = mapped_sorted.to(device="cpu")
+                _, inverse, counts = torch.unique_consecutive(
+                    src_cpu, return_inverse=True, return_counts=True
+                )
+                sums = torch.zeros(
+                    counts.shape[0], dtype=torch.float64, device="cpu"
+                )
+                sums.index_add_(0, inverse, mapped_cpu.to(torch.float64))
+                grouped = (sums / counts.to(torch.float64)).to(ref_sorted.dtype)
+                tie_mask = counts > 1
+                merged_cpu = torch.where(
+                    tie_mask[inverse], grouped[inverse], mapped_cpu
+                )
+                mapped_sorted = merged_cpu.to(
+                    device=src_vals.device, dtype=ref_sorted.dtype
                 )
             else:
                 _, inverse, counts = torch.unique_consecutive(
@@ -101,7 +146,11 @@ def _histogram_match_frame(frame, target, strength, sorted_target=None):
 
 
 def _image_color_match_core(image, reference, method="mean_std", strength=1.0):
-    """整图颜色匹配核心实现。"""
+    """整图颜色匹配核心实现。
+
+    未知 ``method`` 值回退 ``mean_std`` 并在 ``info`` 中提示（既有契约，不抛异常）；
+    非法 ``strength`` 由 ``validate_unit_interval`` 抛 ``ValueError``。
+    """
     source = _as_image_tensor(image)
     if reference is None:
         raise ValueError("单图颜色匹配需要接入 reference 参考图。")

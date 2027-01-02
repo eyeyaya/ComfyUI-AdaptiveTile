@@ -723,6 +723,8 @@ def _resolve_crop_rect(raw, decoded_width, decoded_height):
     if w <= 0 or h <= 0:
         raise _invalid_video(f"裁剪矩形尺寸必须为正：{(x, y, w, h)}")
     if x < 0 or y < 0 or x + w > decoded_width or y + h > decoded_height:
+        # 仅越界夹取分支把起点与尺寸对齐到偶数：兼容 yuv420p 色度半采样与
+        # ComfyUI 裁剪的偶数边界；未越界路径保持调用方原始矩形（含奇数）不改动。
         cx = max(0, min(int(x), decoded_width - 1))
         cy = max(0, min(int(y), decoded_height - 1))
         cx -= cx % 2
@@ -1514,6 +1516,7 @@ def build_video_side_preview(
     progress=None,
     *,
     crf=media_preview.DEFAULT_CRF,
+    run_id=None,
 ):
     """生成 VIDEO 节点一侧的预览 payload；失败抛 ``VideoPreviewError``。
 
@@ -1522,6 +1525,10 @@ def build_video_side_preview(
     不物化整窗帧缓存）。帧源异常原样传播（由 ``video_compare_viewer._build_side``
     转为该侧错误 payload）；编码侧失败由 ``build_window_media_stream`` 降级首帧 PNG。
     返回/异常前 ``with adapter`` 关闭适配器，生成器及其底层资源由流式层关闭。
+
+    ``run_id``（2.9.2）由节点传入执行级 12 位十六进制 ID，A/B 两侧共用同一组临时
+    文件名；未传时由 ``build_window_media_stream`` 随机生成。仅内部文件名使用，
+    VIDEO payload v3 结构不含 ``run_id`` 字段。
     """
     adapter = open_video_adapter(video)
     with adapter:
@@ -1583,6 +1590,7 @@ def build_video_side_preview(
             temp_dir=temp_dir,
             progress=progress,
             crf=crf,
+            run_id=run_id,
         )
 
         if isinstance(payload, dict):

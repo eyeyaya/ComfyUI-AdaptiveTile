@@ -49,21 +49,26 @@ ComfyUI 需正在运行并已加载本插件目录。脚本会检查节点注册
   - 行为变化：直方图匹配 tie 区（纯黑背景 / 过曝高光）输出由颗粒噪点变为常值，属预期修复；IMAGE 与 VIDEO 量化口径（截断 vs `rint`）与 IMAGE 多帧 `image-a_01.png` 两位命名保持 2.8.0 / 2.7.1 契约不变（见 `docs/USAGE.md` §7.20.3 / §7.20.4）；
   - 未做项：`padStart(2)` → `4`、量化口径统一、`_reference` 跳过逐块放大的直接统计均不纳入 2.9.0（见 2.9.0 规格 §1.2）；
 - 2.9.1 为 2.9.0 的测试与 CI 补丁（`tests/test_media_preview.py` 守卫路径测试改为 patch `mp._capacity_limit` 注入异常；`.github/workflows/test.yml` 增加失败 / 跳过注解），运行时代码与 2.9.0 完全相同，不新增行为项；发布前只需重跑 `python scripts/release_check.py`（478 项、本机 `skipped=2`、UI 冒烟 zh / en 各 145 项、Node 逻辑测试 25 项）与带 `PYTHONPATH` 的 `test_video_compare.py`（95 项），真实 ComfyUI 冒烟、基准与 E2E 沿用 2.9.0 数据（`artifacts/2.9.0_bench/`）。
+- 2.9.2 评审批次 R1（临时目录 `_validate_temp_dir` 统一校验与回滚拒绝目录符号链接、容量治理 active / recent（4 组 / 600 s）保护与 VIDEO 共享执行组 `run_id`、`protect_sequence_run` / `note_issued_sequence_group` 无空窗交接、IMAGE 嵌套循环 / 深度 64 与临时目录失败 / 顶层 dtype / 零尺寸帧 / 伪 Tensor 错误边界、`_axis_blend_weights` CPU `float64` 与 `_validate_accum_dtype` / 直方图 MPS CPU 回退、Merge 原地 `div_` 归一化、颜色匹配未知 `method` 回退与越界裁剪偶数对齐注释）由单测 **517 项**（较 2.9.1 新增 39 项：`test_media_preview.py` 104、`test_compare_viewer.py` 67、`test_video_compare.py` 101、`test_image_color_match.py` 24、`test_pixel_regression.py` 44）、Node 逻辑测试 25 项与 `ui_smoke` 145 项覆盖（R1 不改前端）；发布前重点复核：
+  - 生命周期规格：`docs/design/ComfyUI-AdaptiveTile-2.9.2-评审整改规格.md`（run_id 唯一性契约、锁快照非原子屏障、active / recent、TTL 不看 recent、多进程已知限制、MPS 验收口径）；本机带 `PYTHONPATH` 时 `517 OK (skipped=3)`（3 项 Windows 无符号链接权限用例），不带时 `skipped=8`；
+  - 基准：`scripts/bench_2_9_2/bench_r1_5_6.py`（权重曲线旧 / 新路径数值一致性（目标 float32 / float64）与开销、真实 Merge 调用次数与占比、Merge 归一化前后 CUDA 峰值显存），数据归档工作区 `artifacts/2.9.2_bench/axis_blend_weights_and_merge_memory.json`；
+  - 常量与行为：`SEQUENCE_PROTECT_RECENT_GROUPS = 4`、`SEQUENCE_RECENT_PROTECT_SECONDS = 600` 实测后复核；VIDEO 两侧预览文件共用执行级 `run_id`、`cleanup_expired_sequences` / `enforce_sequence_capacity` 对 VIDEO 传 `keep_run_id=run_id`（替代 2.9.1 的 `None`），VIDEO payload v3 结构不变；节点接口、payload v3 与前端交互不变；
+  - 已知限制：active / recent 保护仅进程内有效；MPS 仅 CPU 模拟分支验证，**未在真实 MPS 硬件验证**；受保护组叠加可能暂时超过容量软上限（仅 warning，TTL 兜底）。
 - 单帧资源预检常量（`MAX_FRAME_PIXELS` / `MAX_FRAME_WORKING_SET_BYTES`）的阈值调整必须附 4K 与 8K 实测数据，并在 README / `docs/USAGE.md` 中说明其为解码前预检门槛而非 RSS 上限。
 
 ### 2.4 CI
 
 `Tests` 工作流包含三个作业，**三者全部通过才允许发布**：
 
-- `unittest` 作业：同样检出上述固定提交的 ComfyUI 并加入 `PYTHONPATH`，运行全量单测（2.9.0 起 **478 项**，含 5 项真实 ComfyUI 契约测试，共 95 项 `test_video_compare.py` 全部真实执行）+ 前端语法与纯逻辑检查（`node --check web/compare_viewer.js && node --check web/compare_logic.js && node tests/test_compare_logic.js`，2.9.0 起合并为一步）；任何用例被跳过（输出含 `skipped=`）即失败。2.9.1 起该作业的测试步骤以 `set +e` 捕获退出码后再判断，失败时把 `FAIL:` / `ERROR:` / `AssertionError` / `Ran` / `FAILED` 行输出为 `::error::` 工作流注解，出现 `skipped=` 时把跳过行与原因同样输出为注解。
+- `unittest` 作业：同样检出上述固定提交的 ComfyUI 并加入 `PYTHONPATH`，运行全量单测（2.9.2 起 **517 项**，含 5 项真实 ComfyUI 契约测试，共 101 项 `test_video_compare.py` 全部真实执行）+ 前端语法与纯逻辑检查（`node --check web/compare_viewer.js && node --check web/compare_logic.js && node tests/test_compare_logic.js`，2.9.0 起合并为一步）；任何用例被跳过（输出含 `skipped=`）即失败。2.9.1 起该作业的测试步骤以 `set +e` 捕获退出码后再判断，失败时把 `FAIL:` / `ERROR:` / `AssertionError` / `Ran` / `FAILED` 行输出为 `::error::` 工作流注解，出现 `skipped=` 时把跳过行与原因同样输出为注解。
 - `comfy-contract` 作业：只运行真实 ComfyUI 契约测试（`TestPhase21RealComfyContract` 3 项 + `TestPhase23RealComfyBackend` 2 项，共 5 项）；要求输出为 `Ran 5 tests` 且不含 `skipped=`，跳过任何一项或选择性收集失效即失败。该作业不改变普通单测的零跳过门禁。
 - `ui-smoke` 作业：无头 Chrome 界面冒烟（`scripts/ui_smoke/`，中英文各一遍；2.9.0 起各 145 项检查，fixtures 为 v3 PNG 序列 + 1:1 契约 + 2.8.1 重跑时钟同步 / `preview_start` 归零 / 预取失败不占缓存行为用例 + 2.9.0 `loop=false` 拖到末帧暂停 / 1:1 `ResizeObserver` 重夹取行为用例）。
 
-本地没有 ComfyUI 时，`unittest discover` 中这 5 项真实契约测试会显示为跳过（`skipped=5`，属本地无 ComfyUI 环境的预期；另有 2 项 Windows 无符号链接权限用例固定跳过（2.9.1 起 `test_guard_paths_never_raise` 只跳过链接断言而不再整例跳过），故本机为 `skipped=7`、带 `PYTHONPATH` 时为 `skipped=2`）；发布前请用 `PYTHONPATH=<ComfyUI 根目录> python -m unittest discover -s tests -p "test_video_compare.py"` 确认它们真实执行，CI 的两个作业会强制覆盖。
+本地没有 ComfyUI 时，`unittest discover` 中这 5 项真实契约测试会显示为跳过（`skipped=5`，属本地无 ComfyUI 环境的预期；另有 3 项 Windows 无符号链接权限用例固定跳过（2.8.1 起守卫路径用例只跳过链接断言、2.9.2 新增回滚拒绝目录符号链接用例同样只在无权限时跳过链接断言），故本机为 `skipped=8`、带 `PYTHONPATH` 时为 `skipped=3`）；发布前请用 `PYTHONPATH=<ComfyUI 根目录> python -m unittest discover -s tests -p "test_video_compare.py"` 确认它们真实执行，CI 的两个作业会强制覆盖。
 
 ## 3. 版本发布步骤
 
-1. **版本号**：更新 `pyproject.toml` 的 `version`、README 徽章与更新日志（未发布段落改为 `### vX.Y.Z（当前版本）` 并移除旧版本的“当前版本”字样）、`docs/USAGE.md` 的适用版本与对应说明（含新节点章节、章节交叉引用与迁移说明；2.9.0 起新增 §7.20 及 §7.20.3 下载命名 / §7.20.4 量化口径小节）、`docs/RELEASE.md` 的检查项与计数。
+1. **版本号**：更新 `pyproject.toml` 的 `version`、README 徽章与更新日志（未发布段落改为 `### vX.Y.Z（当前版本）` 并移除旧版本的“当前版本”字样）、`docs/USAGE.md` 的适用版本与对应说明（含新节点章节、章节交叉引用与迁移说明；2.9.0 起新增 §7.20 及 §7.20.3 下载命名 / §7.20.4 量化口径小节；2.9.2 起新增 §7.21 与 `docs/design/ComfyUI-AdaptiveTile-2.9.2-评审整改规格.md`）、`docs/RELEASE.md` 的检查项与计数。
 2. **检查**：运行 `python scripts/release_check.py`（2.9.0 起含 `node tests/test_compare_logic.js`）；如有真实 ComfyUI 环境，再运行 `python scripts/comfyui_smoke_test.py --url ...`；推送后确认 GitHub Actions `Tests` 的 `unittest`、`comfy-contract`、`ui-smoke` 三个作业全部成功（任一失败或跳过均不得发布）。
 3. **同步本机插件目录**（维护者环境）：把改动文件复制到 ComfyUI 的 `custom_nodes/eyeya-adaptive-tile/`，逐文件核对 md5 一致（含 `web/compare_logic.js`）。
 4. **提交与标签**：

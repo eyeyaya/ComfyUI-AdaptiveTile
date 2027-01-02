@@ -14,11 +14,15 @@
     2.7.1 / v2 字段不变），``UI_KEY = "adaptive_video_compare"``，在单侧
     结构上增加 ``source_fps`` 有理数、``total_frames_exact``、实际解码帧数等 VIDEO
     诊断字段；``truncated`` 保留 2.6.0 兼容语义（基于 metadata 估算 ``total``）。
+  - 2.9.2 起每次执行生成一个内部 ``run_id``（12 位十六进制）同时传给 A/B 两侧作为
+    临时 MP4 / 降级 PNG 文件名的一部分，使两侧文件归入同一清理组，并由进程内
+    active 保护与清理 ``keep_run_id`` 同时保护；**payload v3 仍不含 run_id 字段**。
 """
 
 from __future__ import annotations
 
 import logging
+import uuid
 
 import folder_paths
 
@@ -65,7 +69,7 @@ def _preview_error_payload(exc):
     return payload
 
 
-def _build_side(video_obj, side, preview_start, temp_dir, reporter):
+def _build_side(video_obj, side, preview_start, temp_dir, reporter, run_id=None):
     """生成单侧预览 payload；空输入返回 empty，预览失败返回 error（不影响透传）。"""
     if video_obj is None:
         return {"kind": "empty"}
@@ -81,6 +85,7 @@ def _build_side(video_obj, side, preview_start, temp_dir, reporter):
             preview_start,
             temp_dir=temp_dir,
             progress=progress,
+            run_id=run_id,
         )
     except video_preview.VideoPreviewError as exc:
         logger.warning(
@@ -157,20 +162,29 @@ class AdaptiveTileVideoCompare:
 
         temp_dir = folder_paths.get_temp_directory()
         reporter = _build_progress_reporter(unique_id, media="video")
-        payload = {
-            "version": media_preview.MEDIA_PAYLOAD_VERSION,
-            "a": _build_side(video_a_obj, "a", start_value, temp_dir, reporter),
-            "b": _build_side(video_b_obj, "b", start_value, temp_dir, reporter),
-        }
-        # 纯 VIDEO 工作流也顺带清理过期的 adaptive_compare_* 预览（含本节点生成的 MP4）；
-        # 新生成的 MP4 mtime≈now，不会被 24h TTL 误删；清理永不抛出，不影响透传。
-        media_preview.cleanup_expired_sequences(temp_dir, keep_run_id=None)
-        try:
-            # VIDEO payload v3 信封不含 run_id，当前固定传 None，由最小年龄窗口保护新文件。
-            keep_run_id = payload.get("run_id") if isinstance(payload, dict) else None
-            media_preview.enforce_sequence_capacity(temp_dir, keep_run_id=keep_run_id)
-        except Exception as exc:
-            logger.warning("AdaptiveTile video compare sequence capacity cleanup failed: %s", exc)
+        # 执行级 run_id：A/B 两侧共用同一组临时文件名（MP4 与降级 PNG）。
+        run_id = uuid.uuid4().hex[:12]
+        with media_preview.protect_sequence_run(run_id):
+            payload = {
+                "version": media_preview.MEDIA_PAYLOAD_VERSION,
+                "a": _build_side(
+                    video_a_obj, "a", start_value, temp_dir, reporter, run_id=run_id
+                ),
+                "b": _build_side(
+                    video_b_obj, "b", start_value, temp_dir, reporter, run_id=run_id
+                ),
+            }
+            # 纯 VIDEO 工作流也顺带清理过期的 adaptive_compare_* 预览（含本节点生成的 MP4）；
+            # 清理不删除 active run；recent 登记在 active 释放前完成。
+            media_preview.cleanup_expired_sequences(temp_dir, keep_run_id=run_id)
+            try:
+                media_preview.enforce_sequence_capacity(temp_dir, keep_run_id=run_id)
+            except Exception as exc:
+                logger.warning("AdaptiveTile video compare sequence capacity cleanup failed: %s", exc)
+            try:
+                media_preview.note_issued_sequence_group(run_id)
+            except Exception as exc:
+                logger.warning("AdaptiveTile video compare note issued sequence failed: %s", exc)
         return {
             "ui": {UI_KEY: [payload]},
             "result": (

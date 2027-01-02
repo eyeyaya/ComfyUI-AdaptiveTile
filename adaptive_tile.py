@@ -514,6 +514,19 @@ def _mask_edge_flags(tile_info, regions, bounds=None):
     return flags
 
 
+def _validate_accum_dtype(device, accum_dtype):
+    """MPS 不支持 float64 设备张量：拒绝 (mps, float64) 组合并给出明确提示。
+
+    ``accum_dtype = torch.promote_types(input_dtype, torch.float32)`` 只可能是
+    float32 / float64；MPS 支持 float16 / bfloat16 / float32 输入 → accum 恒为
+    float32。若输入为 float64，在此提前抛错，避免 CPU float64 权重算完后无法搬回。
+    """
+    if torch.device(device).type == "mps" and accum_dtype == torch.float64:
+        raise ValueError(
+            "MPS 不支持 float64 累加：请将输入图像转换为 float32 后再执行 Merge。"
+        )
+
+
 def _axis_blend_weights(length, has_low, has_high, device, dtype):
     """生成单轴的正弦羽化曲线。
 
@@ -522,18 +535,20 @@ def _axis_blend_weights(length, has_low, has_high, device, dtype):
     - 仅高侧（右/下）有邻接：sin(pi/2 * (1 - t))，低端 1、高端 0；
     - 无邻接边：恒为 1，不在图像外边界引入无意义的衰减。
 
-    曲线在 float64 下计算后转回累加精度，避免 float32 下 sin(pi) 为极小负数。
+    曲线始终在 CPU 以 float64 计算，再转回目标设备与累加精度：避免 float32 下
+    sin(pi) 为极小负数，也避免 MPS 不支持 float64 张量的问题。``dtype`` 来自
+    累加精度（float32 / float64；MPS 上仅 float32，见 :func:`_validate_accum_dtype`）。
     """
     if not has_low and not has_high:
         return torch.ones(length, device=device, dtype=dtype)
-    t = torch.linspace(0.0, 1.0, length, device=device, dtype=torch.float64)
+    t = torch.linspace(0.0, 1.0, length, device="cpu", dtype=torch.float64)
     if has_low and has_high:
         weights = torch.sin(math.pi * t)
     elif has_low:
         weights = torch.sin(0.5 * math.pi * t)
     else:
         weights = torch.sin(0.5 * math.pi * (1.0 - t))
-    return weights.to(dtype)
+    return weights.to(device=device, dtype=dtype)
 
 
 def _get_region_mask(
@@ -688,6 +703,7 @@ def _merge_impl(
 
     # 至少用 FP32 累加与生成权重：低精度下正弦权重易下溢，且多块重叠会累积误差。
     accum_dtype = torch.promote_types(dtype, torch.float32)
+    _validate_accum_dtype(device, accum_dtype)
     canvas = torch.zeros(
         (batch_size, out_h, out_w, channels), device=device, dtype=accum_dtype
     )
@@ -750,7 +766,11 @@ def _merge_impl(
     # 逐像素检查：权重必须严格为正且有限，累加结果也必须是有限值。
     _validate_merge_accumulation(canvas, weights, out_w, out_h)
 
-    merged = (canvas / weights).to(dtype)
+    # 原地归一化：canvas 与 weights 始终同为 accum_dtype（float32 / float64），
+    # 两个操作数 dtype 相同，div_ 的写回 dtype 与非原地除法结果 dtype 一致，
+    # 除法完成后才按需转换为输出 dtype。省去一份整画布等大的临时张量。
+    canvas.div_(weights)
+    merged = canvas if canvas.dtype == dtype else canvas.to(dtype)
 
     extra = []
     if mode == "auto" and scale != 1.0:

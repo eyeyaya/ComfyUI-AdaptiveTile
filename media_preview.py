@@ -30,8 +30,11 @@ import math
 import os
 import re
 import stat
+import threading
 import time
 import uuid
+from collections import OrderedDict
+from contextlib import contextmanager
 from fractions import Fraction
 
 import numpy as np
@@ -62,6 +65,10 @@ SEQUENCE_PNG_COMPRESS_LEVEL = 4
 SEQUENCE_MAX_TOTAL_BYTES = 2 * 1024 ** 3  # 2 GiB；0 = 关闭字节上限
 SEQUENCE_MAX_RUN_GROUPS = 16  # 保留最近 16 组 run_id；0 = 关闭组数上限
 SEQUENCE_CAPACITY_MIN_GROUP_AGE_SECONDS = 60  # 整组最新 mtime 距今不足该值视为可能在用
+# 2.9.2 进程内保护：最近已发出预览组仅容量治理跳过（最多 4 组 / 600 秒窗口），
+# TTL 清理完全不看 recent 身份。
+SEQUENCE_PROTECT_RECENT_GROUPS = 4
+SEQUENCE_RECENT_PROTECT_SECONDS = 600
 SEQUENCE_CAPACITY_INTERVAL_SECONDS = 60  # 容量扫描独立节流窗口
 SEQUENCE_MAX_BYTES_ENV = "ADAPTIVE_TILE_SEQUENCE_MAX_BYTES"
 SEQUENCE_MAX_GROUPS_ENV = "ADAPTIVE_TILE_SEQUENCE_MAX_GROUPS"
@@ -93,6 +100,10 @@ _ENCODER_STATUS = None
 _SEQUENCE_CLEANUP_LAST_BY_DIR = {}
 _SEQUENCE_CAPACITY_LAST_BY_DIR = {}
 _SEQUENCE_CAPACITY_ENV_WARNED = set()
+# 2.9.2 进程级保护登记：active 计数表 + 最近已发出组（run_id -> 发出时间 epoch 秒）。
+_SEQUENCE_PROTECT_LOCK = threading.Lock()
+_ACTIVE_SEQUENCE_RUNS = {}
+_RECENT_SEQUENCE_GROUPS = OrderedDict()
 
 
 class EncoderUnavailable(RuntimeError):
@@ -223,12 +234,14 @@ def frame_to_uint8(frame):
     ``[H, W, 4]``；通道数为 0 或 >4 抛 :class:`PreviewFrameError`，不静默
     截取前 4 通道。
     """
-    if hasattr(frame, "detach"):
-        frame = frame.detach().cpu().float().numpy()
     try:
+        if hasattr(frame, "detach"):
+            frame = frame.detach().cpu().float().numpy()
         array = np.asarray(frame)
+    except PreviewFrameError:
+        raise
     except Exception as exc:
-        raise PreviewFrameError(f"无法读取帧数据：{exc}") from exc
+        raise PreviewFrameError(f"无法读取帧数据：{type(exc).__name__}: {exc}") from exc
     if array.ndim != 3:
         raise PreviewFrameError("IMAGE 的每一帧必须是 [H, W, C] 三维数组。")
     channels = int(array.shape[-1])
@@ -285,6 +298,10 @@ def _inspect_container(image):
         raise
     except (TypeError, ValueError) as exc:
         raise PreviewFrameError(f"无法解析帧 shape：{shape!r}") from exc
+    if height <= 0 or width <= 0:
+        raise PreviewFrameError(
+            f"IMAGE 帧尺寸必须为正：{height}x{width}（不做补画布或截断）。"
+        )
     if channels not in SUPPORTED_CHANNELS:
         raise PreviewFrameError(
             f"IMAGE 帧通道数必须为 1/2/3/4，收到 {channels}（不支持通道布局，不做截断）。"
@@ -574,16 +591,134 @@ def _save_sequence_frame(array, path, filename, index):
     }
 
 
+def _validate_temp_dir(temp_dir):
+    """校验并规范化清理入口的临时目录路径；任何失败返回 ``None``，永不抛出。
+
+    - 仅接受 ``str`` / ``os.PathLike``，``os.fspath()`` 返回 bytes、空字符串 / 空路径、
+      ``None`` 均拒绝；
+    - 用 ``os.lstat`` 检查**最终分量**：路径不存在、无权限、普通文件、目录符号链接
+      （lstat 返回链接自身而非目录）均返回 ``None``；
+    - 成功时返回 ``os.path.abspath(path)``（不解析 symlink / realpath）。仅最终分量
+      不能是符号链接：祖先目录可以是符号链接（如 macOS ``/var`` → ``/private/var``），
+      只要 ``temp_dir`` 自身是真实目录就放行；
+    - 威胁模型：防误配置 / 普通目录符号链接被跟随导致越界删除，不承诺抵御同机
+      恶意进程在 lstat 与 scandir 之间替换目录的 TOCTOU。
+    """
+    try:
+        path = os.fspath(temp_dir)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(path, str) or not path:
+        return None
+    try:
+        info = os.lstat(path)
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    try:
+        return os.path.abspath(path)
+    except (OSError, ValueError):
+        return None
+
+
+def _clean_run_id(value):
+    """仅接受 12 位小写十六进制字符串 run_id；其余返回 ``None``。"""
+    if isinstance(value, str) and _RUN_ID_PATTERN.fullmatch(value):
+        return value
+    return None
+
+
+def _prune_recent_sequence_groups_locked(current):
+    """锁内清理已超过 recent 保护窗口（或时间异常）的登记。"""
+    window = SEQUENCE_RECENT_PROTECT_SECONDS
+    for run_id, issued in list(_RECENT_SEQUENCE_GROUPS.items()):
+        age = current - issued
+        if age < 0 or age > window:
+            _RECENT_SEQUENCE_GROUPS.pop(run_id, None)
+
+
+@contextmanager
+def protect_sequence_run(group_id):
+    """登记进程内 active run，保护期内 TTL / 容量治理都不删除该组文件。
+
+    计数式可重入：嵌套进入只增加计数，退出只减少计数，归零才释放；非法 / 空 ID
+    直接透传不登记。run_id 唯一性由调用方负责（每次独立执行使用全新 ID）。
+    """
+    run_id = _clean_run_id(group_id)
+    if run_id is None:
+        yield
+        return
+    with _SEQUENCE_PROTECT_LOCK:
+        _ACTIVE_SEQUENCE_RUNS[run_id] = _ACTIVE_SEQUENCE_RUNS.get(run_id, 0) + 1
+    try:
+        yield
+    finally:
+        with _SEQUENCE_PROTECT_LOCK:
+            remaining = _ACTIVE_SEQUENCE_RUNS.get(run_id, 0) - 1
+            if remaining > 0:
+                _ACTIVE_SEQUENCE_RUNS[run_id] = remaining
+            else:
+                _ACTIVE_SEQUENCE_RUNS.pop(run_id, None)
+
+
+def note_issued_sequence_group(group_id, *, now=None):
+    """登记最近向前端发出预览 payload 的组（容量治理跳过，TTL 不受影响）。
+
+    仅保留最近 ``SEQUENCE_PROTECT_RECENT_GROUPS`` 组且发出时间在
+    ``SEQUENCE_RECENT_PROTECT_SECONDS`` 窗口内；重复登记会刷新位置与时间。
+    """
+    run_id = _clean_run_id(group_id)
+    if run_id is None:
+        return
+    try:
+        current = time.time() if now is None else float(now)
+    except (TypeError, ValueError):
+        current = time.time()
+    with _SEQUENCE_PROTECT_LOCK:
+        _prune_recent_sequence_groups_locked(current)
+        _RECENT_SEQUENCE_GROUPS.pop(run_id, None)
+        _RECENT_SEQUENCE_GROUPS[run_id] = current
+        while len(_RECENT_SEQUENCE_GROUPS) > SEQUENCE_PROTECT_RECENT_GROUPS:
+            _RECENT_SEQUENCE_GROUPS.popitem(last=False)
+
+
+def _sequence_protection_snapshot(current, *, include_recent):
+    """锁内一次性拷贝 active / recent 保护集合（并清理过期 recent 登记）。
+
+    快照后立即释放锁，磁盘扫描与删除都在锁外执行；因此快照与删除不是原子屏障，
+    该窗口由「每次执行使用全新 run_id」契约与 60 s mtime 缓冲兜底。
+    TTL 入口传 ``include_recent=False``（不看 recent），容量治理入口传 ``True``。
+    """
+    with _SEQUENCE_PROTECT_LOCK:
+        _prune_recent_sequence_groups_locked(current)
+        active = frozenset(
+            run_id for run_id, count in _ACTIVE_SEQUENCE_RUNS.items() if count > 0
+        )
+        recent = (
+            frozenset(_RECENT_SEQUENCE_GROUPS.keys()) if include_recent else frozenset()
+        )
+    return active, recent
+
+
 def _cleanup_sequence_group(temp_dir, run_id, side):
     """回滚本组本侧已写出的 PNG（仅顶层普通文件、完整文件名匹配、不跟随符号链接）。
 
-    只记 warning，不覆盖原始失败原因，永不抛出。
+    ``temp_dir`` 经 :func:`_validate_temp_dir` 校验（拒绝目录符号链接等）；校验失败
+    只记 warning 并返回，不删除、不覆盖原始失败原因，永不抛出。
     """
+    path = _validate_temp_dir(temp_dir)
+    if path is None:
+        logger.warning(
+            "AdaptiveTile sequence rollback skipped: temp directory rejected (%r)",
+            temp_dir,
+        )
+        return
     pattern = re.compile(
         rf"^{re.escape(TEMP_PREFIX)}_{re.escape(run_id)}_{re.escape(side)}_[0-9]{{4,}}\.png$"
     )
     try:
-        with os.scandir(temp_dir) as entries:
+        with os.scandir(path) as entries:
             for entry in entries:
                 try:
                     if not entry.is_file(follow_symlinks=False):
@@ -625,7 +760,10 @@ def build_image_sequence(
     - 单侧帧错误 → ``preview_frame_invalid``、写出失败 → ``preview_write_failed``、
       其余未预期异常 → ``preview_failed``；失败时清理本组本侧已写出的 PNG 并
       返回单侧 error payload（不抛出）；空输入返回 ``{"kind": "empty"}``；
-    - ``progress(done, limit)`` 每写出一帧回调一次（回调异常忽略）。
+    - ``progress(done, limit)`` 每写出一帧回调一次（回调异常忽略）；
+    - 生成期间登记进程内 active 保护（``protect_sequence_run``）：直接调用本函数时
+      同样受 TTL / 容量治理保护；``run_id`` 必须由调用方保证每次独立执行全新，
+      同一执行的 A/B 侧与嵌套构建只复用本执行 ID。
     """
     fps_value = validate_fps(fps)
     if side not in ("a", "b"):
@@ -635,8 +773,23 @@ def build_image_sequence(
     run_id = str(run_id)
     if not _RUN_ID_PATTERN.fullmatch(run_id):
         raise ValueError(f"run_id 必须是 12 位小写十六进制，收到 {run_id!r}。")
+    with protect_sequence_run(run_id):
+        return _build_image_sequence_impl(
+            list(frames),
+            side,
+            fps_value,
+            start,
+            temp_dir=temp_dir,
+            run_id=run_id,
+            progress=progress,
+        )
+
+
+def _build_image_sequence_impl(
+    tensors, side, fps_value, start, *, temp_dir, run_id, progress
+):
+    """已通过参数校验与 active 保护登记的 PNG 序列写出实现。"""
     requested_offset = _coerce_start_offset(start)
-    tensors = list(frames)
 
     try:
         total = count_frames(tensors)
@@ -746,10 +899,16 @@ def build_image_sequence(
 
 
 def reset_sequence_cleanup_throttle():
-    """重置每进程清理 / 容量节流状态（主要供测试 / 阶段验证使用）。"""
+    """重置每进程清理 / 容量节流与 recent 登记（主要供测试 / 阶段验证使用）。
+
+    不清 active 登记：active 由 ``protect_sequence_run`` 上下文计数管理，上下文退出
+    自动归零，避免测试重置意外释放仍在生成的保护。
+    """
     _SEQUENCE_CLEANUP_LAST_BY_DIR.clear()
     _SEQUENCE_CAPACITY_LAST_BY_DIR.clear()
     _SEQUENCE_CAPACITY_ENV_WARNED.clear()
+    with _SEQUENCE_PROTECT_LOCK:
+        _RECENT_SEQUENCE_GROUPS.clear()
 
 
 def _is_sequence_cleanup_candidate(name):
@@ -771,31 +930,19 @@ def cleanup_expired_sequences(
     普通文件（目录边界 / 完整文件名匹配 / 不跟随符号链接 / 跳过 keep_run_id），
     返回删除数；目录异常时返回 0；永不抛出。
 
-    安全边界（规格 §6.3）：``temp_dir`` 只接受调用方传入的、已确认的 ComfyUI
-    临时目录；不存在、非目录（含指向目录的符号链接）时不创建、不回退上层，直接
-    返回 0；只扫描顶层、只删普通文件（``lstat`` / ``follow_symlinks=False``）、
-    文件名完整匹配新 PNG / VIDEO MP4 / 遗留 PNG（旧序号 ``[0-9]{2,}``）之一、
-    仅 ``mtime < now - ttl_seconds``、跳过当前 ``keep_run_id``、删除失败仅
-    warning。每个 ``temp_dir`` 目录最多每 ``SEQUENCE_CLEANUP_INTERVAL_SECONDS``
-    扫描一次，且只在 ``scandir`` 成功完成后记录节流时间（瞬时 I/O 异常不会
-    让接下来一小时都跳过清理）；``reset_sequence_cleanup_throttle()`` 可重置，
-    ``now`` 可注入。
+    安全边界（规格 §6.3）：``temp_dir`` 经 :func:`_validate_temp_dir` 校验（存在且
+    最终分量为真实目录，拒绝目录符号链接，不创建、不回退上层）；只扫描顶层、只删
+    普通文件（``lstat`` / ``follow_symlinks=False``）、文件名完整匹配新 PNG /
+    VIDEO MP4 / 遗留 PNG（旧序号 ``[0-9]{2,}``）之一、仅
+    ``mtime < now - ttl_seconds``、跳过 ``keep_run_id`` 与进程内 active run、
+    **不因 recent 身份跳过**、删除失败仅 warning。每个 ``temp_dir`` 目录最多每
+    ``SEQUENCE_CLEANUP_INTERVAL_SECONDS`` 扫描一次，且只在 ``scandir`` 成功完成后
+    记录节流时间（瞬时 I/O 异常不会让接下来一小时都跳过清理）；
+    ``reset_sequence_cleanup_throttle()`` 可重置，``now`` 可注入。
     """
     try:
-        if temp_dir is None:
-            return 0
-        try:
-            path = os.fspath(temp_dir)
-        except TypeError:
-            return 0
-        if not path:
-            return 0
-        try:
-            info = os.lstat(path)
-        except OSError:
-            return 0
-        if not stat.S_ISDIR(info.st_mode):
-            # 不存在 / 普通文件 / 符号链接（即使指向目录）均拒绝扫描。
+        path = _validate_temp_dir(temp_dir)
+        if path is None:
             return 0
         try:
             current = time.time() if now is None else float(now)
@@ -815,6 +962,8 @@ def cleanup_expired_sequences(
         except (TypeError, ValueError):
             return 0
         keep = str(keep_run_id) if keep_run_id else None
+        # TTL 只看 active（与 keep_run_id），不看 recent：24h TTL 是最终兜底。
+        active_ids, _ = _sequence_protection_snapshot(current, include_recent=False)
         removed = 0
         with os.scandir(path) as entries:
             for entry in entries:
@@ -825,9 +974,10 @@ def cleanup_expired_sequences(
                     if not entry.is_file(follow_symlinks=False):
                         # 目录 / 符号链接 / 设备等非普通文件一律跳过，不跟随链接。
                         continue
-                    if keep and (
-                        f"_{keep}_" in name or f"_{keep}." in name
-                    ):
+                    run_id = _sequence_file_run_id(name)
+                    if keep is not None and run_id == keep:
+                        continue
+                    if run_id in active_ids:
                         continue
                     mtime = entry.stat(follow_symlinks=False).st_mtime
                     if mtime >= cutoff:
@@ -917,16 +1067,19 @@ def enforce_sequence_capacity(
 ):
     """按总字节 / 组数上限淘汰最旧的 adaptive_compare_* 预览文件组（整组删除）。
 
-    安全边界与 :func:`cleanup_expired_sequences` 一致：``temp_dir`` 只接受已确认
-    的 ComfyUI 临时目录（存在且为真实目录，不跟随符号链接）；只扫顶层、只动普通
-    文件（``follow_symlinks=False``）、文件名完整匹配新 PNG 序列 / VIDEO MP4 /
-    遗留 PNG 三类候选；删除失败仅 warning、永不抛出。
+    安全边界与 :func:`cleanup_expired_sequences` 一致：``temp_dir`` 经
+    :func:`_validate_temp_dir` 校验（拒绝目录符号链接）；只扫顶层、只动普通文件
+    （``follow_symlinks=False``）、文件名完整匹配新 PNG 序列 / VIDEO MP4 / 遗留
+    PNG 三类候选；删除失败仅 warning、永不抛出。
 
     分组：从文件名解析 12 位十六进制 ``run_id`` 作为组键，同组包含两侧 a/b、
     全部帧与同 run 的 MP4。超出 ``max_total_bytes``（``0`` 关闭）或
     ``max_run_groups``（``0`` 关闭）时按组最新 mtime 从旧到新整组删除；受保护组：
-    ``run_id == keep_run_id``、最新 mtime 距今 ``< min_group_age_seconds``；软上限：
-    最新组永不删除（全部可删组删完仍超限时只 warning，由 24h TTL 兜底）。
+    进程内 active run、最近发出且未超过 600 秒窗口的 recent 组（最多 4 组）、
+    ``run_id == keep_run_id``、最新组、最新 mtime 距今 ``< min_group_age_seconds``；
+    软上限：全部可删组删完仍超限时只 warning（受保护组保留，由 24h TTL 兜底）。
+    保护快照在锁内拷贝后立即释放锁，扫描 / 删除不持锁；快照与删除不是原子屏障，
+    由「每次独立执行使用全新 run_id」契约与 60 s mtime 缓冲兜底。
 
     ``max_total_bytes`` / ``max_run_groups`` 为 ``None`` 时依次取环境变量
     ``ADAPTIVE_TILE_SEQUENCE_MAX_BYTES`` / ``ADAPTIVE_TILE_SEQUENCE_MAX_GROUPS``
@@ -939,20 +1092,8 @@ def enforce_sequence_capacity(
     """
     stats = _empty_capacity_stats()
     try:
-        if temp_dir is None:
-            return stats
-        try:
-            path = os.fspath(temp_dir)
-        except TypeError:
-            return stats
-        if not path:
-            return stats
-        try:
-            info = os.lstat(path)
-        except OSError:
-            return stats
-        if not stat.S_ISDIR(info.st_mode):
-            # 不存在 / 普通文件 / 符号链接（即使指向目录）均拒绝扫描。
+        path = _validate_temp_dir(temp_dir)
+        if path is None:
             return stats
         try:
             current = time.time() if now is None else float(now)
@@ -1035,6 +1176,9 @@ def enforce_sequence_capacity(
             return stats
 
         keep = str(keep_run_id) if keep_run_id else None
+        active_ids, recent_ids = _sequence_protection_snapshot(
+            current, include_recent=True
+        )
         ordered = sorted(
             groups.items(), key=lambda item: (item[1]["max_mtime"], item[0])
         )
@@ -1047,6 +1191,10 @@ def enforce_sequence_capacity(
                 break
             if run_id == newest_id:
                 # 软上限：最新组保持不动（单次运行本身超限时由 TTL 24h 兜底）。
+                continue
+            if run_id in active_ids:
+                continue
+            if run_id in recent_ids:
                 continue
             if keep is not None and run_id == keep:
                 continue
@@ -1272,6 +1420,7 @@ def build_window_media_stream(
     temp_dir=None,
     crf=DEFAULT_CRF,
     progress=None,
+    run_id=None,
 ):
     """为 VIDEO 对比节点的一侧构建 payload v3（VIDEO 流式路径，2.7.0 起，单次遍历）。
 
@@ -1283,6 +1432,49 @@ def build_window_media_stream(
       - **帧源异常原样向上抛出**（不降级 PNG、不改写 code/message）；仅编码侧
         异常（``EncoderUnavailable`` / ``EncodeError`` 等）降级为首帧 PNG。
     """
+    if side not in ("a", "b"):
+        raise ValueError(f"side 必须是 'a' 或 'b'，收到 {side!r}。")
+    if run_id is None:
+        token = uuid.uuid4().hex[:12]
+    else:
+        token = str(run_id)
+        if not _RUN_ID_PATTERN.fullmatch(token):
+            raise ValueError(f"run_id 必须是 12 位小写十六进制，收到 {run_id!r}。")
+    with protect_sequence_run(token):
+        return _build_window_media_stream_with_token(
+            frames,
+            side,
+            fps,
+            total=total,
+            total_frames_exact=total_frames_exact,
+            start=start,
+            width=width,
+            height=height,
+            expected_frame_count=expected_frame_count,
+            temp_dir=temp_dir,
+            crf=crf,
+            progress=progress,
+            token=token,
+        )
+
+
+def _build_window_media_stream_with_token(
+    frames,
+    side,
+    fps,
+    *,
+    total,
+    total_frames_exact,
+    start,
+    width,
+    height,
+    expected_frame_count,
+    temp_dir=None,
+    crf=DEFAULT_CRF,
+    progress=None,
+    token=None,
+):
+    """VIDEO 流式编码实现（已生成 token 并处于 active 保护上下文内）。"""
     fps_rate = coerce_positive_fps(fps)
     start = _coerce_window_param(start, "start", minimum=0)
     width = _coerce_window_param(width, "width", minimum=1)
@@ -1331,7 +1523,6 @@ def build_window_media_stream(
 
         if temp_dir is None:
             temp_dir = _default_temp_dir()
-        token = uuid.uuid4().hex[:12]
 
         if second is None:
             # 单帧：直接 PNG，不启动编码器。

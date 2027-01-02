@@ -38,27 +38,55 @@ DEFAULT_PREVIEW_START = media_preview.MIN_PREVIEW_START
 
 _frame_to_uint8 = media_preview.frame_to_uint8
 PROGRESS_UPDATE_INTERVAL_SECONDS = 0.1
+# 2.9.2 嵌套容器保护：根容器深度 0，每进入一层 list/tuple +1；64 允许，65 拒绝。
+MAX_IMAGE_NESTING_DEPTH = 64
 
 
-def _normalize_image_input(raw_input):
+def _normalize_image_input(raw_input, *, _depth=0, _active=None):
     """把输入规范化为帧容器列表（仅用于预览帧提取，不含 None）。
 
     兼容：
       - None -> []
       - ComfyUI INPUT_IS_LIST 传来的单元素 list（batch 上游）或扁平 list（List 上游）
-      - 防御性嵌套 list，以及 list 中的 None
+      - 防御性嵌套 list / tuple，以及其中的 None
       - 直接 Python 调用传入的裸张量 / ndarray
 
-    每个元素保持为 3D 单帧 ``[H, W, C]`` 或 4D 批次 ``[B, H, W, C]``，
-    具体解析交给 ``media_preview``。
+    2.9.2 加固：根容器深度为 0，每进入一层嵌套 list / tuple 深度 +1，深度 64
+    允许、65 拒绝；用活动路径 ``id()`` 集合检测循环引用（非循环 DAG 中同一子容器
+    在不同分支重复出现仍允许）；``RecursionError`` 统一转换为 ``ValueError``，
+    由单侧错误边界映射 ``preview_failed``，不逸出到节点外层。
+
+    每个元素保持为 3D 单帧 ``[H, W, C]`` 或 4D 批次 ``[B, H, W, C]``（通道数由
+    ``media_preview`` 校验），具体解析交给 ``media_preview``。
     """
     if raw_input is None:
         return []
     if isinstance(raw_input, (list, tuple)):
-        flattened = []
-        for item in raw_input:
-            flattened.extend(_normalize_image_input(item))
-        return flattened
+        if _depth > MAX_IMAGE_NESTING_DEPTH:
+            raise ValueError(
+                f"IMAGE 输入嵌套列表过深（上限 {MAX_IMAGE_NESTING_DEPTH} 层）。"
+            )
+        if _active is None:
+            _active = set()
+        key = id(raw_input)
+        if key in _active:
+            raise ValueError("IMAGE 输入嵌套列表存在循环引用。")
+        _active.add(key)
+        try:
+            flattened = []
+            for item in raw_input:
+                flattened.extend(
+                    _normalize_image_input(
+                        item, _depth=_depth + 1, _active=_active
+                    )
+                )
+            return flattened
+        except RecursionError as exc:
+            raise ValueError(
+                f"IMAGE 输入嵌套列表过深（上限 {MAX_IMAGE_NESTING_DEPTH} 层）或递归异常。"
+            ) from exc
+        finally:
+            _active.discard(key)
     return [raw_input]
 
 
@@ -77,7 +105,13 @@ def _passthrough_output(value):
 
 
 def _is_image_value(value):
-    """判断单个非 list 值是否为可识别的 IMAGE 容器（ndim ∈ {3, 4}）。"""
+    """判断单个非 list 值是否为可识别的 IMAGE 容器（ndim ∈ {3, 4} 且数值 dtype）。
+
+    顶层 A 类校验：若值带 ``.dtype`` 且其具有 numpy 风格 ``kind`` 属性（ndarray
+    及同类数组），要求 ``kind in ("b", "i", "u", "f")``；``object`` / 字符串 /
+    complex 等返回 False → 顶层抛 ValueError。PyTorch 张量的 ``torch.dtype`` 没有
+    ``kind`` 属性，不在此处被误伤。
+    """
     shape = getattr(value, "shape", None)
     if shape is None:
         try:
@@ -85,9 +119,15 @@ def _is_image_value(value):
         except Exception:
             return False
     try:
-        return len(shape) in (3, 4)
+        if len(shape) not in (3, 4):
+            return False
     except TypeError:
         return False
+    dtype = getattr(value, "dtype", None)
+    kind = getattr(dtype, "kind", None)
+    if kind is not None and kind not in ("b", "i", "u", "f"):
+        return False
+    return True
 
 
 def _validate_side_container(raw_input, label):
@@ -109,14 +149,44 @@ def _validate_side_container(raw_input, label):
 def _build_side(raw_input, side, fps, temp_dir, start=0, progress=None, run_id=None):
     """规范化输入并为单侧生成 PNG 帧序列 payload（空输入返回空侧）。
 
-    本函数是 A / B 各自独立的错误边界调用点：``build_image_sequence`` 自身已把
-    帧级错误（``preview_frame_invalid``）、写出失败（``preview_write_failed``）与
-    其余未预期异常（``preview_failed``）映射为单侧 error payload；这里兜底捕获
-    其未能映射的异常，仍只影响本侧，绝不抛出到节点外层。
+    本函数是 A / B 各自独立的错误边界调用点：输入规范化（循环引用 / 过深等）、
+    ``build_image_sequence`` 的帧级错误（``preview_frame_invalid``）、写出失败
+    （``preview_write_failed``）与其余未预期异常均映射为单侧 error payload，只影响
+    本侧，绝不抛出到节点外层。
+
+    ``temp_dir is None``（节点获取临时目录失败）时：空侧仍返回 empty；非空侧返回
+    ``preview_write_failed``，用户可见消息为通用文案（不含内部路径 / 异常细节），
+    ``run_id`` 仍完整写入 payload。不再调用 ``build_image_sequence``（避免其内部
+    ``_default_temp_dir()`` 回退绕过失败语义）。
     """
-    frames = _normalize_image_input(raw_input)
+    try:
+        frames = _normalize_image_input(raw_input)
+    except Exception as exc:
+        logger.warning(
+            "AdaptiveTile compare %s side input normalization failed: %s: %s",
+            side, type(exc).__name__, exc,
+        )
+        return media_preview.sequence_error_payload(
+            "preview_failed",
+            f"预览输入解析失败：{type(exc).__name__}: {exc}",
+            start=0,
+            total=0,
+            run_id=run_id,
+        )
     if not frames:
         return {"kind": "empty"}
+    if temp_dir is None:
+        logger.warning(
+            "AdaptiveTile compare %s side preview skipped: temp directory unavailable",
+            side,
+        )
+        return media_preview.sequence_error_payload(
+            "preview_write_failed",
+            "无法获取临时目录，无法写出预览文件",
+            start=0,
+            total=0,
+            run_id=run_id,
+        )
     try:
         return media_preview.build_image_sequence(
             frames,
@@ -258,41 +328,55 @@ class AdaptiveTileCompare:
                 preview_start, "preview_start", default=DEFAULT_PREVIEW_START
             )
         )
-        # 节点级输入容器契约校验（A 类）：在生成预览之前完成，无法识别时抛 ValueError。
+        # 节点级输入容器契约校验（A 类）：在生成预览与获取临时目录之前完成。
         _validate_side_container(image_a, "A")
         _validate_side_container(image_b, "B")
         start_offset = start_value - 1
-        temp_dir = folder_paths.get_temp_directory()
-        reporter = _build_progress_reporter(unique_id)
+        # run_id 早于临时目录获取生成：即使取目录失败，preview_write_failed payload
+        # 仍带完整 run_id。
         run_id = uuid.uuid4().hex[:12]
-
-        # A / B 两侧各自独立执行与错误边界（不共用 try），结果确定后统一组装 payload。
-        side_a = _build_side(
-            image_a, "a", fps_value, temp_dir, start_offset,
-            progress=(lambda done, total: reporter("a", done, total)) if reporter else None,
-            run_id=run_id,
-        )
-        side_b = _build_side(
-            image_b, "b", fps_value, temp_dir, start_offset,
-            progress=(lambda done, total: reporter("b", done, total)) if reporter else None,
-            run_id=run_id,
-        )
-
         try:
-            media_preview.cleanup_expired_sequences(temp_dir, keep_run_id=run_id)
+            temp_dir = folder_paths.get_temp_directory()
         except Exception as exc:
-            logger.warning("AdaptiveTile compare sequence cleanup failed: %s", exc)
-        try:
-            media_preview.enforce_sequence_capacity(temp_dir, keep_run_id=run_id)
-        except Exception as exc:
-            logger.warning("AdaptiveTile compare sequence capacity cleanup failed: %s", exc)
+            logger.warning("AdaptiveTile compare failed to get temp directory: %s", exc)
+            temp_dir = None
+        reporter = _build_progress_reporter(unique_id)
 
-        payload = {
-            "version": media_preview.MEDIA_PAYLOAD_VERSION,
-            "run_id": run_id,
-            "a": side_a,
-            "b": side_b,
-        }
+        # 生成期间登记进程内 active 保护；recent 登记必须在 active 释放前完成，
+        # 保证 active → recent 的保护交接连续（无空窗）。
+        with media_preview.protect_sequence_run(run_id):
+            # A / B 两侧各自独立执行与错误边界（不共用 try），结果确定后统一组装 payload。
+            side_a = _build_side(
+                image_a, "a", fps_value, temp_dir, start_offset,
+                progress=(lambda done, total: reporter("a", done, total)) if reporter else None,
+                run_id=run_id,
+            )
+            side_b = _build_side(
+                image_b, "b", fps_value, temp_dir, start_offset,
+                progress=(lambda done, total: reporter("b", done, total)) if reporter else None,
+                run_id=run_id,
+            )
+
+            if temp_dir is not None:
+                try:
+                    media_preview.cleanup_expired_sequences(temp_dir, keep_run_id=run_id)
+                except Exception as exc:
+                    logger.warning("AdaptiveTile compare sequence cleanup failed: %s", exc)
+                try:
+                    media_preview.enforce_sequence_capacity(temp_dir, keep_run_id=run_id)
+                except Exception as exc:
+                    logger.warning("AdaptiveTile compare sequence capacity cleanup failed: %s", exc)
+
+            payload = {
+                "version": media_preview.MEDIA_PAYLOAD_VERSION,
+                "run_id": run_id,
+                "a": side_a,
+                "b": side_b,
+            }
+            try:
+                media_preview.note_issued_sequence_group(run_id)
+            except Exception as exc:
+                logger.warning("AdaptiveTile compare note issued sequence failed: %s", exc)
         return {
             "ui": {UI_KEY: [payload]},
             "result": (_passthrough_output(image_a), _passthrough_output(image_b)),

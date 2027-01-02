@@ -6,6 +6,7 @@ import os
 import sys
 import types
 import unittest
+import unittest.mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -364,6 +365,66 @@ class TestImageColorMatch(unittest.TestCase):
         for bad in (float("nan"), float("inf"), float("-inf"), True, -0.1, 1.1, "abc"):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "strength"):
                 icm._image_color_match_core(image, ref, "mean_std", bad)
+
+
+@unittest.skipIf(torch is None, "需要 torch（ComfyUI 自带依赖）")
+class TestMpsCpuFloat64Fallback(unittest.TestCase):
+    """2.9.2 R1-5：强制走 MPS 的 CPU float64 分支，验证逻辑与数值路径一致。
+
+    注意：本测试是在 CPU 上 patch 分支开关，只证明回退分支逻辑与数值和常规路径
+    逐位一致，不等同于真实 MPS 硬件验证。
+    """
+
+    def setUp(self):
+        torch.manual_seed(17)
+        self.reference = _make_gradient(offset=0.05).flip(-1)
+
+    def _assert_branch_equal(self, source, strength=1.0):
+        expected = icm._histogram_match_frame(source, self.reference, strength)
+        with unittest.mock.patch.object(
+            icm, "_needs_cpu_float64", return_value=True
+        ):
+            actual = icm._histogram_match_frame(source, self.reference, strength)
+        self.assertEqual(actual.dtype, expected.dtype)
+        self.assertEqual(tuple(actual.shape), tuple(expected.shape))
+        self.assertTrue(torch.equal(actual, expected))
+
+    def test_branch_selector_only_true_for_mps_device(self):
+        self.assertFalse(icm._needs_cpu_float64(torch.device("cpu")))
+        self.assertFalse(icm._needs_cpu_float64("cpu"))
+        self.assertTrue(icm._needs_cpu_float64(torch.device("mps")))
+        self.assertTrue(icm._needs_cpu_float64("mps"))
+
+    def test_continuous_source_matches_device_path(self):
+        channels = []
+        for _ in range(3):
+            perm = torch.randperm(64 * 64)
+            channels.append(torch.linspace(0.0, 1.0, 64 * 64)[perm].reshape(64, 64))
+        source = torch.stack(channels, dim=-1).unsqueeze(0).float()
+        for strength in (1.0, 0.5):
+            with self.subTest(strength=strength):
+                self._assert_branch_equal(source, strength)
+
+    def test_constant_and_all_zero_sources_match_device_path(self):
+        self._assert_branch_equal(torch.full((1, 32, 32, 3), 0.5))
+        self._assert_branch_equal(torch.zeros((1, 32, 32, 3)))
+
+    def test_mixed_flat_background_matches_device_path(self):
+        source = torch.full((1, 64, 64, 3), 0.15)
+        yy, xx = torch.meshgrid(
+            torch.linspace(0.0, 1.0, 32), torch.linspace(0.0, 1.0, 32), indexing="ij",
+        )
+        region = torch.stack(
+            [0.4 + 0.4 * xx, 0.35 + 0.45 * yy, 0.4 + 0.3 * (xx + yy)], dim=-1
+        )
+        source[0, 16:48, 16:48, :] = region
+        self._assert_branch_equal(source)
+
+    def test_single_pixel_and_batch_multichannel_match_device_path(self):
+        self._assert_branch_equal(torch.full((1, 1, 1, 3), 0.25))
+        torch.manual_seed(23)
+        batch = torch.rand((2, 32, 48, 4))
+        self._assert_branch_equal(batch, 0.5)
 
 
 if __name__ == "__main__":

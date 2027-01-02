@@ -974,5 +974,100 @@ class TestPixelRegression(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "chunk_rows"):
             at._validate_merge_accumulation(canvas, weights, 45, 37, chunk_rows=0)
 
+@unittest.skipIf(torch is None, "需要 torch（ComfyUI 自带依赖）")
+class TestMergeDtypeAndWeightsCompat(unittest.TestCase):
+    """2.9.2 R1-5 / R1-6：CPU float64 权重曲线、dtype 守卫与原地归一化等价性。"""
+
+    def test_axis_blend_weights_matches_cpu_float64_reference(self):
+        import math
+
+        devices = ["cpu"]
+        if torch.cuda.is_available():
+            devices.append("cuda")
+        for length in (64, 256, 1024):
+            t = torch.linspace(0.0, 1.0, length, device="cpu", dtype=torch.float64)
+            cases = {
+                (True, True): torch.sin(math.pi * t),
+                (True, False): torch.sin(0.5 * math.pi * t),
+                (False, True): torch.sin(0.5 * math.pi * (1.0 - t)),
+            }
+            for (low, high), expected64 in cases.items():
+                for device in devices:
+                    for dtype in (torch.float32, torch.float64):
+                        with self.subTest(
+                            length=length, low=low, high=high,
+                            device=device, dtype=dtype,
+                        ):
+                            weights = at._axis_blend_weights(
+                                length, low, high, device, dtype
+                            )
+                            self.assertEqual(weights.device.type, torch.device(device).type)
+                            self.assertEqual(weights.dtype, dtype)
+                            expected = expected64.to(dtype)
+                            self.assertTrue(torch.equal(weights.cpu(), expected))
+                            if device == "cuda":
+                                self.assertTrue(weights.is_cuda)
+
+        for device in devices:
+            for dtype in (torch.float32, torch.float64):
+                ones = at._axis_blend_weights(8, False, False, device, dtype)
+                self.assertEqual(ones.dtype, dtype)
+                self.assertTrue(torch.equal(ones, torch.ones(8, dtype=dtype, device=device)))
+
+    def test_validate_accum_dtype_rejects_only_mps_float64(self):
+        at._validate_accum_dtype(torch.device("cpu"), torch.float64)
+        at._validate_accum_dtype(torch.device("cpu"), torch.float32)
+        at._validate_accum_dtype(torch.device("mps"), torch.float32)
+        if torch.cuda.is_available():
+            at._validate_accum_dtype(torch.device("cuda"), torch.float64)
+        with self.assertRaisesRegex(ValueError, "MPS"):
+            at._validate_accum_dtype(torch.device("mps"), torch.float64)
+
+    def test_inplace_normalization_bit_exact_with_independent_reference(self):
+        """参考值来自独立张量的非原地表达式，验证原地 div_ 与旧写法逐位一致。"""
+        torch.manual_seed(31)
+        for accum_dtype in (torch.float32, torch.float64):
+            for output_dtype in (
+                torch.float16, torch.bfloat16, torch.float32, torch.float64
+            ):
+                with self.subTest(accum=accum_dtype, output=output_dtype):
+                    base_canvas = (
+                        torch.rand((2, 24, 32, 3), dtype=accum_dtype) * 4.0 + 0.25
+                    )
+                    base_weights = (
+                        torch.rand((2, 24, 32, 1), dtype=accum_dtype) * 3.0 + 0.5
+                    )
+                    # 独立张量：参考路径与待测路径互不影响。
+                    canvas_ref = base_canvas.clone()
+                    weights_ref = base_weights.clone()
+                    canvas_test = base_canvas.clone()
+                    weights_test = base_weights.clone()
+                    reference = (canvas_ref / weights_ref).to(output_dtype)
+                    canvas_test.div_(weights_test)
+                    actual = (
+                        canvas_test
+                        if canvas_test.dtype == output_dtype
+                        else canvas_test.to(output_dtype)
+                    )
+                    self.assertEqual(actual.dtype, output_dtype)
+                    self.assertTrue(torch.equal(actual, reference))
+                    # 参考张量未被原地操作修改，确保比较对象独立。
+                    self.assertTrue(torch.equal(canvas_ref, base_canvas))
+                    self.assertTrue(torch.equal(weights_ref, base_weights))
+
+    def test_merge_preserves_float_input_dtypes(self):
+        for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            with self.subTest(dtype=dtype):
+                image = _gradient(64, 48).to(dtype)
+                tiles, tile_info, _ = _split(image)
+                merged, _ = _merge(tiles, tile_info, "sine", 1.0)
+                self.assertEqual(merged.dtype, dtype)
+                self.assertEqual(tuple(merged.shape), tuple(image.shape))
+                self.assertTrue(torch.isfinite(merged).all())
+                self.assertLess(
+                    (merged.float() - image.float()).abs().max().item(), 3e-2
+                )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

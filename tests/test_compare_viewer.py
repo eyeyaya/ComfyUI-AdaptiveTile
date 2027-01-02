@@ -2254,5 +2254,244 @@ class TestVideoCompareFrontendContract(unittest.TestCase):
             self.assertIn(token, self.source)
 
 
+@unittest.skipIf(cv is None, "需要 numpy / Pillow（ComfyUI 自带依赖）")
+class TestCompareViewerErrorBoundaries(unittest.TestCase):
+    """2.9.2 R1-3 / R1-4：单侧错误隔离、输入校验优先级与保护交接顺序。"""
+
+    def setUp(self):
+        self.node = cv.AdaptiveTileCompare()
+        cv.media_preview.reset_sequence_cleanup_throttle()
+        for name in os.listdir(TEMP_DIR):
+            if name.startswith("adaptive_compare_"):
+                path = os.path.join(TEMP_DIR, name)
+                if os.path.isfile(path):
+                    os.remove(path)
+
+    def tearDown(self):
+        cv.media_preview.reset_sequence_cleanup_throttle()
+
+    def _payload(self, result):
+        return result["ui"][cv.UI_KEY][0]
+
+    def _frame(self):
+        return np.full((4, 4, 3), 0.5, dtype=np.float32)
+
+    def _nested(self, depth, leaf):
+        """构造最内层容器深度为 depth 的嵌套（根深度 0，共 depth+1 层容器）。"""
+        value = leaf
+        for _ in range(depth + 1):
+            value = [value]
+        return value
+
+    def test_cycle_and_depth_errors_are_side_isolated(self):
+        frame = self._frame()
+
+        self_ref = []
+        self_ref.append(self_ref)
+        indirect_a = []
+        indirect_b = [indirect_a]
+        indirect_a.append(indirect_b)
+        tuple_list = []
+        tuple_list.append((tuple_list,))
+
+        for bad in (self_ref, indirect_a, tuple_list):
+            with self.subTest(kind=type(bad).__name__):
+                result = self.node.compare(image_a=bad, image_b=frame)
+                payload = self._payload(result)
+                side = payload["a"]
+                self.assertEqual(side["kind"], "error")
+                self.assertEqual(side["code"], "preview_failed")
+                self.assertIn("循环引用", side["message"])
+                self.assertEqual(side["run_id"], payload["run_id"])
+                self.assertEqual(payload["b"]["kind"], "image")
+                self.assertEqual(payload["b"]["frame_count"], 1)
+                self.assertIs(result["result"][1][0], frame)
+                self.assertEqual(len(result["result"][0]), len(bad))
+
+        # DAG 复用同一子容器（非循环）应正常展平为两帧。
+        shared = [frame]
+        dag = [shared, shared]
+        result_dag = self.node.compare(image_a=dag)
+        payload_dag = self._payload(result_dag)
+        self.assertEqual(payload_dag["a"]["kind"], "image")
+        self.assertEqual(payload_dag["a"]["frame_count"], 2)
+        self.assertEqual(len(result_dag["result"][0]), 2)
+        self.assertIs(result_dag["result"][0][0], shared)
+
+        # 深度边界：63 / 64 允许，65 拒绝（根 0，每进入一层容器 +1）。
+        for depth in (63, 64):
+            with self.subTest(depth=depth):
+                result = self.node.compare(image_a=self._nested(depth, frame))
+                side = self._payload(result)["a"]
+                self.assertEqual(side["kind"], "image")
+                self.assertEqual(side["frame_count"], 1)
+        result_deep = self.node.compare(
+            image_a=self._nested(65, frame), image_b=frame
+        )
+        payload_deep = self._payload(result_deep)
+        self.assertEqual(payload_deep["a"]["code"], "preview_failed")
+        self.assertIn("过深", payload_deep["a"]["message"])
+        self.assertEqual(payload_deep["b"]["kind"], "image")
+
+        # list / tuple 混合嵌套采用同一深度口径。
+        mixed = frame
+        for index in range(66):
+            mixed = [mixed] if index % 2 == 0 else (mixed,)
+        result_mixed = self.node.compare(image_a=mixed)
+        self.assertEqual(self._payload(result_mixed)["a"]["code"], "preview_failed")
+
+    def test_recursion_error_and_other_value_errors_are_classified(self):
+        frame = self._frame()
+
+        class RecursiveList(list):
+            """首次迭代（规范化）抛 RecursionError；透传浅拷贝可正常迭代。"""
+
+            def __init__(self, items):
+                super().__init__(items)
+                self.fired = False
+
+            def __iter__(self):
+                if not self.fired:
+                    self.fired = True
+                    raise RecursionError("simulated recursion")
+                return super().__iter__()
+
+        result = self.node.compare(image_a=RecursiveList([frame]), image_b=frame)
+        payload = self._payload(result)
+        self.assertEqual(payload["a"]["code"], "preview_failed")
+        self.assertIn("过深", payload["a"]["message"])
+        self.assertEqual(payload["b"]["kind"], "image")
+
+        class WeirdValueErrorList(list):
+            def __init__(self, items):
+                super().__init__(items)
+                self.fired = False
+
+            def __iter__(self):
+                if not self.fired:
+                    self.fired = True
+                    raise ValueError("weird boom")
+                return super().__iter__()
+
+        with self.assertLogs(cv.logger, level="WARNING") as logs:
+            result2 = self.node.compare(
+                image_a=WeirdValueErrorList([frame]), image_b=frame
+            )
+        payload2 = self._payload(result2)
+        self.assertEqual(payload2["a"]["code"], "preview_failed")
+        self.assertIn("预览输入解析失败", payload2["a"]["message"])
+        self.assertIn("weird boom", payload2["a"]["message"])
+        self.assertNotIn("循环引用", payload2["a"]["message"])
+        self.assertNotIn("过深", payload2["a"]["message"])
+        self.assertTrue(any("weird boom" in line for line in logs.output))
+        self.assertEqual(payload2["b"]["kind"], "image")
+
+    def test_temp_dir_failure_only_affects_non_empty_side(self):
+        frame = self._frame()
+        with unittest.mock.patch.object(
+            cv.folder_paths, "get_temp_directory",
+            side_effect=RuntimeError("secret /private/path boom"),
+        ), unittest.mock.patch.object(
+            cv.media_preview, "build_image_sequence"
+        ) as build_mock, unittest.mock.patch.object(
+            cv.media_preview, "cleanup_expired_sequences"
+        ) as cleanup, unittest.mock.patch.object(
+            cv.media_preview, "enforce_sequence_capacity"
+        ) as enforce, self.assertLogs(cv.logger, level="WARNING") as logs:
+            result = self.node.compare(image_a=frame, image_b=None)
+        payload = self._payload(result)
+        side = payload["a"]
+        self.assertEqual(side["kind"], "error")
+        self.assertEqual(side["code"], "preview_write_failed")
+        self.assertEqual(side["run_id"], payload["run_id"])
+        self.assertRegex(payload["run_id"], r"^[0-9a-f]{12}$")
+        self.assertNotIn("secret", side["message"])
+        self.assertNotIn("/private/path", side["message"])
+        self.assertEqual(payload["b"], {"kind": "empty"})
+        self.assertIs(result["result"][0][0], frame)
+        self.assertEqual(result["result"][1], [None])
+        build_mock.assert_not_called()
+        cleanup.assert_not_called()
+        enforce.assert_not_called()
+        self.assertTrue(any("secret" in line for line in logs.output))
+
+    def test_a_class_validation_precedes_temp_dir_access(self):
+        with unittest.mock.patch.object(
+            cv.folder_paths, "get_temp_directory",
+            side_effect=AssertionError("must not be called"),
+        ) as get_temp:
+            with self.assertRaisesRegex(ValueError, "IMAGE 输入必须是"):
+                self.node.compare(image_a="not-image", image_b=None)
+            with self.assertRaisesRegex(ValueError, "IMAGE 输入必须是"):
+                self.node.compare(image_a=None, image_b="not-image")
+        get_temp.assert_not_called()
+
+    def test_top_level_dtype_validation_and_list_frame_classification(self):
+        for dtype in (object, str, complex):
+            with self.subTest(dtype=str(dtype)):
+                with self.assertRaisesRegex(ValueError, "IMAGE 输入必须是"):
+                    self.node.compare(image_a=np.zeros((1, 4, 4, 3), dtype=dtype))
+        for dtype in (np.float32, np.float64, np.uint8):
+            with self.subTest(dtype=str(dtype)):
+                frame = np.full((1, 4, 4, 3), 0.5, dtype=dtype)
+                result = self.node.compare(image_a=frame)
+                self.assertEqual(self._payload(result)["a"]["kind"], "image")
+        # 列表内 object 帧不提前按 A 类拒绝，由帧级校验映射单侧 preview_frame_invalid。
+        bad_frame = np.zeros((4, 4, 3), dtype=object)
+        result = self.node.compare(image_a=[bad_frame], image_b=self._frame())
+        payload = self._payload(result)
+        self.assertEqual(payload["a"]["code"], "preview_frame_invalid")
+        self.assertEqual(payload["b"]["kind"], "image")
+
+    def test_pseudo_tensor_errors_map_to_frame_invalid(self):
+        class PseudoTensor:
+            shape = (4, 4, 3)
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                raise RuntimeError("cpu boom")
+
+        result = self.node.compare(image_a=PseudoTensor())
+        payload = self._payload(result)
+        self.assertEqual(payload["a"]["code"], "preview_frame_invalid")
+        self.assertIn("无法读取帧数据", payload["a"]["message"])
+        self.assertEqual(payload["a"]["run_id"], payload["run_id"])
+
+    def test_note_issued_happens_while_run_is_active(self):
+        frame = self._frame()
+        holder = {}
+        real_note = cv.media_preview.note_issued_sequence_group
+
+        def spy_note(group_id, *, now=None):
+            real_note(group_id, now=now)
+            active, recent = cv.media_preview._sequence_protection_snapshot(
+                time.time(), include_recent=True
+            )
+            holder["group_id"] = group_id
+            holder["active"] = active
+            holder["recent"] = recent
+
+        with unittest.mock.patch.object(
+            cv.media_preview, "cleanup_expired_sequences", return_value=0
+        ), unittest.mock.patch.object(
+            cv.media_preview, "enforce_sequence_capacity",
+            return_value={"removed_groups": 0},
+        ), unittest.mock.patch.object(
+            cv.media_preview, "note_issued_sequence_group", side_effect=spy_note
+        ):
+            result = self.node.compare(image_a=frame)
+        payload = self._payload(result)
+        self.assertEqual(payload["a"]["kind"], "image")
+        self.assertEqual(holder["group_id"], payload["run_id"])
+        self.assertIn(payload["run_id"], holder["active"])
+        self.assertIn(payload["run_id"], holder["recent"])
+        active_after, _ = cv.media_preview._sequence_protection_snapshot(
+            time.time(), include_recent=True
+        )
+        self.assertNotIn(payload["run_id"], active_after)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

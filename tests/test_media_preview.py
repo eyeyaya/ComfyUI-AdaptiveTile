@@ -5,9 +5,12 @@
 import gc
 import importlib.util
 import os
+import pathlib
 import shutil
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import unittest.mock
 import weakref
@@ -2588,6 +2591,409 @@ class TestBuildWindowMediaStream(unittest.TestCase):
         self.assertEqual(payload["kind"], "error")
         self.assertEqual(payload["code"], "encoder_missing")
         self.assertEqual(payload["message"], "Video preview unavailable")
+        self.assertEqual(os.listdir(self.temp_dir), [])
+
+
+class TestTempDirBoundary(unittest.TestCase):
+    """2.9.2 R1-1：_validate_temp_dir 统一入口与回滚目录符号链接边界。"""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp(prefix="atc_tempdir_guard_")
+        mp.reset_sequence_cleanup_throttle()
+        self.other_files = []
+
+    def tearDown(self):
+        mp.reset_sequence_cleanup_throttle()
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+        for path in self.other_files:
+            shutil.rmtree(path, ignore_errors=True)
+
+    def _touch(self, path, content=b"x"):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(content)
+        return path
+
+    def test_validate_temp_dir_semantics(self):
+        sub = os.path.join(self.temp_dir, "sub")
+        os.mkdir(sub)
+        expected = os.path.abspath(self.temp_dir)
+        # str 与 PathLike 均可，返回 abspath 规范化路径。
+        self.assertEqual(mp._validate_temp_dir(self.temp_dir), expected)
+        self.assertEqual(mp._validate_temp_dir(pathlib.Path(self.temp_dir)), expected)
+        self.assertEqual(
+            mp._validate_temp_dir(os.path.join(sub, "..")), expected
+        )
+        # 各类失败返回 None 且不抛出。
+        regular_file = self._touch(os.path.join(self.temp_dir, "file.txt"))
+        missing = os.path.join(self.temp_dir, "missing")
+        for bad in (
+            None,
+            "",
+            b"/tmp",
+            missing,
+            regular_file,
+            obj_bad_path_like := __import__("pathlib").PurePath("x"),
+        ):
+            with self.subTest(bad=repr(bad)):
+                if bad == obj_bad_path_like:
+                    # 相对路径不存在也返回 None（不创建、不回退）。
+                    self.assertIsNone(mp._validate_temp_dir(bad))
+                else:
+                    self.assertIsNone(mp._validate_temp_dir(bad))
+        with unittest.mock.patch.object(
+            mp.os, "lstat", side_effect=PermissionError("denied")
+        ):
+            self.assertIsNone(mp._validate_temp_dir(self.temp_dir))
+
+    def test_cleanup_group_rejects_symlink_temp_dir(self):
+        outer = tempfile.mkdtemp(prefix="atc_rollback_outer_")
+        self.other_files.append(outer)
+        target = self._touch(
+            os.path.join(outer, "adaptive_compare_abcdef012345_a_0001.png"),
+            b"secret",
+        )
+        link_dir = os.path.join(self.temp_dir, "link_to_outer")
+        try:
+            os.symlink(outer, link_dir, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("当前环境无法创建目录符号链接")
+        with self.assertLogs(mp.logger, level="WARNING") as logs:
+            mp._cleanup_sequence_group(link_dir, "abcdef012345", "a")
+        self.assertTrue(os.path.isfile(target))
+        self.assertTrue(any("rejected" in line for line in logs.output))
+
+    def test_cleanup_group_invalid_paths_warn_and_keep_files(self):
+        run_id = "abcdef012345"
+        target = self._touch(
+            os.path.join(self.temp_dir, f"adaptive_compare_{run_id}_a_0001.png")
+        )
+        regular_file = self._touch(os.path.join(self.temp_dir, "plain.bin"))
+        for bad in (None, "", os.path.join(self.temp_dir, "missing"), regular_file):
+            with self.subTest(bad=repr(bad)):
+                with self.assertLogs(mp.logger, level="WARNING") as logs:
+                    mp._cleanup_sequence_group(bad, run_id, "a")
+                self.assertTrue(any("rejected" in line for line in logs.output))
+        self.assertTrue(os.path.isfile(target))
+
+
+class TestSequenceProtection(unittest.TestCase):
+    """2.9.2 R1-2：active / recent 保护、TTL 不看 recent、精确 keep 与共享组。"""
+
+    NOW = 1_800_000_000.0
+    G1 = "aaaaaaaaaaa1"
+    G2 = "aaaaaaaaaaa2"
+    G3 = "ccccccccccc3"
+    G4 = "ddddddddddd4"
+    G5 = "eeeeeeeeeee5"
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp(prefix="atc_protection_test_")
+        mp.reset_sequence_cleanup_throttle()
+        self.old = self.NOW - 3600
+
+    def tearDown(self):
+        mp.reset_sequence_cleanup_throttle()
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _touch(self, name, mtime, size=10):
+        path = os.path.join(self.temp_dir, name)
+        with open(path, "wb") as handle:
+            handle.write(b"x" * size)
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def _names(self):
+        return set(os.listdir(self.temp_dir))
+
+    def _capacity(self, now=None, max_groups=1, **kwargs):
+        return mp.enforce_sequence_capacity(
+            self.temp_dir,
+            now=self.NOW if now is None else now,
+            max_total_bytes=0,
+            max_run_groups=max_groups,
+            min_group_age_seconds=0,
+            **kwargs,
+        )
+
+    def test_active_protects_from_ttl_and_capacity_until_exit(self):
+        a = f"adaptive_compare_{self.G1}_a_0001.png"
+        b = f"adaptive_compare_{self.G2}_a_0001.png"
+        self._touch(a, self.NOW - mp.SEQUENCE_TTL_SECONDS - 100)
+        self._touch(b, self.NOW - mp.SEQUENCE_TTL_SECONDS - 50)
+        with mp.protect_sequence_run(self.G1):
+            # TTL 跳过 active run，只删另一过期组。
+            self.assertEqual(mp.cleanup_expired_sequences(self.temp_dir, now=self.NOW), 1)
+            self.assertEqual(self._names(), {a})
+        mp.reset_sequence_cleanup_throttle()
+        self.assertEqual(mp.cleanup_expired_sequences(self.temp_dir, now=self.NOW), 1)
+        self.assertEqual(self._names(), set())
+
+        # 容量治理：active 组跳过，其他旧组照常淘汰。
+        self._touch(a, self.old - 300)
+        self._touch(b, self.old - 200)
+        c = f"adaptive_compare_{self.G3}_a_0001.png"
+        self._touch(c, self.old - 100)  # 最新组
+        with mp.protect_sequence_run(self.G1):
+            stats = self._capacity()
+            self.assertEqual(stats["removed_groups"], 1)
+            self.assertEqual(self._names(), {a, c})
+        mp.reset_sequence_cleanup_throttle()
+        stats2 = self._capacity()
+        self.assertEqual(stats2["removed_groups"], 1)
+        self.assertEqual(self._names(), {c})
+
+    def test_nested_count_and_exception_path_release(self):
+        a = f"adaptive_compare_{self.G1}_a_0001.png"
+        b = f"adaptive_compare_{self.G2}_a_0001.png"
+        c = f"adaptive_compare_{self.G3}_a_0001.png"
+        self._touch(a, self.old - 300)
+        self._touch(b, self.old - 200)
+        self._touch(c, self.old - 100)
+        with self.assertRaises(RuntimeError):
+            with mp.protect_sequence_run(self.G1):
+                with mp.protect_sequence_run(self.G1):
+                    pass
+                # 内层退出后仍在保护中：不删除 G1，删除 G2。
+                stats = self._capacity()
+                self.assertEqual(stats["removed_groups"], 1)
+                self.assertEqual(self._names(), {a, c})
+                raise RuntimeError("boom")
+        # 异常路径也释放计数。
+        mp.reset_sequence_cleanup_throttle()
+        stats2 = self._capacity()
+        self.assertEqual(stats2["removed_groups"], 1)
+        self.assertEqual(self._names(), {c})
+
+    def test_invalid_group_ids_are_transparent(self):
+        for bad in (None, "", "123", "ABCDEF012345", 123, "g" * 12):
+            with self.subTest(bad=repr(bad)):
+                with mp.protect_sequence_run(bad):
+                    active, recent = mp._sequence_protection_snapshot(
+                        self.NOW, include_recent=True
+                    )
+                    self.assertEqual(active, frozenset())
+                    self.assertEqual(recent, frozenset())
+                mp.note_issued_sequence_group(bad, now=self.NOW)
+                _, recent2 = mp._sequence_protection_snapshot(
+                    self.NOW, include_recent=True
+                )
+                self.assertEqual(recent2, frozenset())
+
+    def test_recent_keeps_four_moves_to_end_and_evicts_oldest(self):
+        names = {}
+        for index, run_id in enumerate(
+            (self.G1, self.G2, self.G3, self.G4, self.G5)
+        ):
+            name = f"adaptive_compare_{run_id}_a_0001.png"
+            names[run_id] = name
+            self._touch(name, self.old - 500 + index * 10)
+        # 依次登记 G1..G4，再刷新 G1（应移到队尾），再登记 G5 淘汰 G2。
+        for run_id in (self.G1, self.G2, self.G3, self.G4):
+            mp.note_issued_sequence_group(run_id, now=self.NOW - 20)
+        mp.note_issued_sequence_group(self.G1, now=self.NOW - 10)
+        mp.note_issued_sequence_group(self.G5, now=self.NOW - 10)
+        stats = self._capacity()
+        self.assertEqual(stats["removed_groups"], 1)
+        self.assertNotIn(names[self.G2], self._names())
+        for run_id in (self.G1, self.G3, self.G4, self.G5):
+            self.assertIn(names[run_id], self._names())
+
+    def test_ttl_ignores_recent_identity(self):
+        run_id = self.G1
+        name = f"adaptive_compare_{run_id}_a_0001.png"
+        self._touch(name, self.NOW - mp.SEQUENCE_TTL_SECONDS - 100)
+        mp.note_issued_sequence_group(run_id, now=self.NOW - 10)
+        _, recent = mp._sequence_protection_snapshot(self.NOW, include_recent=True)
+        self.assertIn(run_id, recent)
+        self.assertEqual(mp.cleanup_expired_sequences(self.temp_dir, now=self.NOW), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.temp_dir, name)))
+
+    def test_recent_window_boundary_and_clock_rollback(self):
+        b = f"adaptive_compare_{self.G2}_a_0001.png"
+        c = f"adaptive_compare_{self.G3}_a_0001.png"
+        self._touch(b, self.old - 200)
+        self._touch(c, self.old - 100)
+        # 边界：age == 600 仍在保护窗口内。
+        mp.note_issued_sequence_group(self.G2, now=self.NOW - 600)
+        self.assertEqual(self._capacity()["removed_groups"], 0)
+        self.assertEqual(self._names(), {b, c})
+        # 超过窗口 1 秒后不再保护，并清理过期登记（先重置节流以立即扫描）。
+        mp.reset_sequence_cleanup_throttle()
+        stats = self._capacity(now=self.NOW + 1)
+        self.assertEqual(stats["removed_groups"], 1)
+        self.assertEqual(self._names(), {c})
+
+        # 时钟回拨（发出时间晚于当前 now）视为不受保护。
+        os.remove(os.path.join(self.temp_dir, c))
+        d = f"adaptive_compare_{self.G4}_a_0001.png"
+        e = f"adaptive_compare_{self.G5}_a_0001.png"
+        self._touch(d, self.old - 200)
+        self._touch(e, self.old - 100)
+        mp.note_issued_sequence_group(self.G4, now=self.NOW + 50)
+        mp.reset_sequence_cleanup_throttle()
+        stats2 = self._capacity()
+        self.assertEqual(stats2["removed_groups"], 1)
+        self.assertNotIn(d, self._names())
+        self.assertIn(e, self._names())
+
+    def test_reset_clears_recent_registrations(self):
+        b = f"adaptive_compare_{self.G2}_a_0001.png"
+        c = f"adaptive_compare_{self.G3}_a_0001.png"
+        self._touch(b, self.old - 200)
+        self._touch(c, self.old - 100)
+        mp.note_issued_sequence_group(self.G2, now=self.NOW - 10)
+        self.assertEqual(self._capacity()["removed_groups"], 0)
+        mp.reset_sequence_cleanup_throttle()
+        stats = self._capacity()
+        self.assertEqual(stats["removed_groups"], 1)
+        self.assertNotIn(b, self._names())
+
+    def test_keep_run_id_matches_exact_group_not_prefix(self):
+        keep = self.G1
+        other = self.G2  # 与 keep 前 11 位相同，仅末位不同
+        newest = self.G3
+        self._touch(f"adaptive_compare_{keep}_a_0001.png", self.old - 300)
+        self._touch(f"adaptive_compare_{other}_a_0001.png", self.old - 200)
+        self._touch(f"adaptive_compare_{newest}_a_0001.png", self.old - 100)
+        stats = self._capacity(keep_run_id=keep)
+        self.assertEqual(stats["removed_groups"], 1)
+        self.assertEqual(
+            self._names(),
+            {
+                f"adaptive_compare_{keep}_a_0001.png",
+                f"adaptive_compare_{newest}_a_0001.png",
+            },
+        )
+
+    def test_video_shared_group_counts_once_and_keep_protects_both_sides(self):
+        run_id = self.G1
+        shared = [
+            f"adaptive_compare_a_{run_id}.mp4",
+            f"adaptive_compare_b_{run_id}.mp4",
+            f"adaptive_compare_a_01_{run_id}.png",
+            f"adaptive_compare_b_01_{run_id}.png",
+        ]
+        for name in shared:
+            self._touch(name, self.old - 300)
+        self._touch(f"adaptive_compare_{self.G2}_a_0001.png", self.old - 100)
+        kept = self._capacity(keep_run_id=run_id)
+        self.assertEqual(kept["removed_groups"], 0)
+        self.assertEqual(kept["remaining_groups"], 2)
+        self.assertTrue(set(shared).issubset(self._names()))
+        mp.reset_sequence_cleanup_throttle()
+        removed = self._capacity()
+        self.assertEqual(removed["removed_groups"], 1)
+        self.assertEqual(removed["removed_files"], 4)
+        self.assertEqual(
+            self._names(), {f"adaptive_compare_{self.G2}_a_0001.png"}
+        )
+
+    def test_multithread_capacity_respects_active_protection(self):
+        a = f"adaptive_compare_{self.G1}_a_0001.png"
+        b = f"adaptive_compare_{self.G2}_a_0001.png"
+        self._touch(a, self.old - 200)
+        self._touch(b, self.old - 100)
+        entered = threading.Event()
+        release = threading.Event()
+        errors = []
+
+        def holder():
+            try:
+                with mp.protect_sequence_run(self.G1):
+                    entered.set()
+                    release.wait(5.0)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        thread = threading.Thread(target=holder, daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(5.0))
+            stats = self._capacity()
+            self.assertEqual(stats["removed_groups"], 0)
+            self.assertEqual(self._names(), {a, b})
+        finally:
+            release.set()
+            thread.join(5.0)
+        self.assertEqual(errors, [])
+        mp.reset_sequence_cleanup_throttle()
+        stats2 = self._capacity()
+        self.assertEqual(stats2["removed_groups"], 1)
+        self.assertEqual(self._names(), {b})
+
+
+class TestFrameConversionHardening(unittest.TestCase):
+    """2.9.2 R1-4：Tensor 转换异常归入 PreviewFrameError；零尺寸帧在 shape 阶段拒绝。"""
+
+    class _StageFailTensor:
+        shape = (4, 4, 3)
+
+        def __init__(self, stage):
+            self.stage = stage
+
+        def detach(self):
+            if self.stage == "detach":
+                raise RuntimeError("detach boom")
+            return self
+
+        def cpu(self):
+            if self.stage == "cpu":
+                raise RuntimeError("cpu boom")
+            return self
+
+        def float(self):
+            if self.stage == "float":
+                raise RuntimeError("float boom")
+            return self
+
+        def numpy(self):
+            if self.stage == "numpy":
+                raise RuntimeError("numpy boom")
+            return np.zeros((4, 4, 3), dtype=np.float32)
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp(prefix="atc_frame_hardening_")
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_frame_to_uint8_wraps_all_tensor_conversion_stages(self):
+        for stage in ("detach", "cpu", "float", "numpy"):
+            with self.subTest(stage=stage):
+                with self.assertRaisesRegex(mp.PreviewFrameError, "无法读取帧数据"):
+                    mp.frame_to_uint8(self._StageFailTensor(stage))
+
+    def test_build_image_sequence_maps_pseudo_tensor_to_frame_invalid(self):
+        fake = self._StageFailTensor("cpu")
+        payload = mp.build_image_sequence(
+            [fake], "a", 24, temp_dir=self.temp_dir, run_id="abcdef012345"
+        )
+        self.assertEqual(payload["kind"], "error")
+        self.assertEqual(payload["code"], "preview_frame_invalid")
+        self.assertIn("无法读取帧数据", payload["message"])
+        self.assertEqual(os.listdir(self.temp_dir), [])
+
+    def test_inspect_container_rejects_zero_sizes_and_keeps_empty_batch(self):
+        for shape in ((1, 0, 8, 3), (1, 8, 0, 3), (0, 8, 3), (8, 0, 3)):
+            with self.subTest(shape=shape):
+                with self.assertRaisesRegex(mp.PreviewFrameError, "尺寸必须为正"):
+                    mp._inspect_container(np.zeros(shape, dtype=np.float32))
+        image, count, ndim, width, height = mp._inspect_container(
+            np.zeros((0, 8, 8, 3), dtype=np.float32)
+        )
+        self.assertEqual((count, ndim, width, height), (0, 4, 8, 8))
+
+    def test_build_image_sequence_zero_size_frame_maps_frame_invalid(self):
+        payload = mp.build_image_sequence(
+            [np.zeros((1, 0, 8, 3), dtype=np.float32)],
+            "a",
+            24,
+            temp_dir=self.temp_dir,
+            run_id="abcdef012345",
+        )
+        self.assertEqual(payload["code"], "preview_frame_invalid")
+        self.assertIn("尺寸必须为正", payload["message"])
         self.assertEqual(os.listdir(self.temp_dir), [])
 
 

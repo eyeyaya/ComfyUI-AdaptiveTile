@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import types
 import unittest
 import unittest.mock
@@ -638,7 +639,7 @@ class TestVideoCompareBackend(unittest.TestCase):
         self.assertIn(("A", "iter_close"), video.events)
         self.assertIn(("A", "close"), video.events)
 
-    def test_sequence_capacity_enforced_with_none_keep_run_id(self):
+    def test_sequence_capacity_enforced_with_shared_run_id(self):
         video = FakeVideo(_make_frames(2, 8, 8), 12)
         with unittest.mock.patch.object(
             mp, "encode_rgb24_sequence", side_effect=mp.EncoderUnavailable("no encoder")
@@ -651,8 +652,55 @@ class TestVideoCompareBackend(unittest.TestCase):
             result = self.node.compare(video_a=[video])
         self.assertIs(result["result"][0][0], video)
         self.assertNotIn("run_id", self._payload(result))
-        cleanup.assert_called_once_with(TEMP_DIR, keep_run_id=None)
-        enforce.assert_called_once_with(TEMP_DIR, keep_run_id=None)
+        run_id = cleanup.call_args.kwargs["keep_run_id"]
+        self.assertRegex(run_id, r"^[0-9a-f]{12}$")
+        cleanup.assert_called_once_with(TEMP_DIR, keep_run_id=run_id)
+        enforce.assert_called_once_with(TEMP_DIR, keep_run_id=run_id)
+
+    def test_shared_run_id_passed_to_both_sides_and_noted_while_active(self):
+        video_a = FakeVideo(_make_frames(1, 8, 8), 12, name="A")
+        video_b = FakeVideo(_make_frames(1, 8, 8), 12, name="B")
+        seen = {}
+
+        def fake_side_preview(video, side, preview_start, temp_dir=None,
+                              progress=None, *, crf=None, run_id=None):
+            seen[side] = run_id
+            return {"kind": "empty"}
+
+        snapshot_holder = {}
+        real_note = mp.note_issued_sequence_group
+
+        def spy_note(group_id, *, now=None):
+            real_note(group_id, now=now)
+            active, recent = mp._sequence_protection_snapshot(
+                time.time(), include_recent=True
+            )
+            snapshot_holder["active"] = active
+            snapshot_holder["recent"] = recent
+            snapshot_holder["group_id"] = group_id
+
+        with unittest.mock.patch.object(
+            vcv.video_preview, "build_video_side_preview", side_effect=fake_side_preview
+        ), unittest.mock.patch.object(
+            mp, "cleanup_expired_sequences", return_value=0
+        ), unittest.mock.patch.object(
+            mp, "enforce_sequence_capacity", return_value={"removed_groups": 0}
+        ), unittest.mock.patch.object(
+            mp, "note_issued_sequence_group", side_effect=spy_note
+        ):
+            result = self.node.compare(video_a=[video_a], video_b=[video_b])
+        self.assertNotIn("run_id", self._payload(result))
+        self.assertRegex(seen["a"], r"^[0-9a-f]{12}$")
+        self.assertEqual(seen["a"], seen["b"])
+        # note 在 active 保护上下文内调用：此时快照仍包含该组 active，且已登记 recent。
+        self.assertEqual(snapshot_holder["group_id"], seen["a"])
+        self.assertIn(seen["a"], snapshot_holder["active"])
+        self.assertIn(seen["a"], snapshot_holder["recent"])
+        # 退出上下文后保护释放。
+        active_after, _ = mp._sequence_protection_snapshot(
+            time.time(), include_recent=True
+        )
+        self.assertNotIn(seen["a"], active_after)
 
     def test_sequence_capacity_exception_does_not_affect_result(self):
         video = FakeVideo(_make_frames(2, 8, 8), 12)
@@ -3500,9 +3548,10 @@ class TestPhase23VideoIntegration(unittest.TestCase):
         signature = inspect.signature(vp.build_video_side_preview)
         self.assertEqual(
             list(signature.parameters),
-            ["video", "side", "preview_start", "temp_dir", "progress", "crf"],
+            ["video", "side", "preview_start", "temp_dir", "progress", "crf", "run_id"],
         )
         self.assertEqual(signature.parameters["crf"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertEqual(signature.parameters["run_id"].kind, inspect.Parameter.KEYWORD_ONLY)
         for name in (
             "read_video_metadata",
             "decode_preview_window",
@@ -3961,6 +4010,95 @@ class TestPhase23RealComfyBackend(unittest.TestCase):
         self.assertIn("CreateVideo", payload["a"]["message"])
         self.assertEqual(payload["b"]["kind"], "video")
         self.assertEqual(payload["b"]["frame_count"], 8)
+
+
+@unittest.skipIf(vcv is None or np is None, f"需要 numpy / Pillow（{LOAD_ERROR}）")
+class TestVideoSharedRunIdContract(unittest.TestCase):
+    """2.9.2：VIDEO 共享执行级 run_id 的文件命名、校验与透传契约。"""
+
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp(prefix="atc_video_runid_")
+        self.run_id = "abcdef012345"
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def _frame(self):
+        return np.full((4, 6, 3), 128, dtype=np.uint8)
+
+    def _call(self, frames, side="a", run_id=None, temp_dir=None, total=None):
+        total = len(frames) if total is None else total
+        return mp.build_window_media_stream(
+            iter(frames),
+            side,
+            12,
+            total=total,
+            total_frames_exact=True,
+            start=0,
+            width=6,
+            height=4,
+            expected_frame_count=total,
+            temp_dir=self.temp_dir if temp_dir is None else temp_dir,
+            run_id=run_id,
+        )
+
+    def test_single_frame_png_uses_shared_run_id(self):
+        payload = self._call([self._frame()], side="a", run_id=self.run_id)
+        self.assertEqual(payload["kind"], "image")
+        self.assertEqual(payload["filename"], f"adaptive_compare_a_{self.run_id}.png")
+        self.assertTrue(os.path.isfile(os.path.join(self.temp_dir, payload["filename"])))
+
+    def test_fallback_png_uses_shared_run_id(self):
+        with unittest.mock.patch.object(
+            mp, "encode_rgb24_sequence",
+            side_effect=mp.EncoderUnavailable("no encoder"),
+        ):
+            payload = self._call(
+                [self._frame(), self._frame()], side="b", run_id=self.run_id
+            )
+        self.assertEqual(payload["kind"], "image")
+        self.assertEqual(payload["fallback"]["code"], "encoder_missing")
+        self.assertEqual(
+            payload["filename"], f"adaptive_compare_b_01_{self.run_id}.png"
+        )
+
+    def test_invalid_run_id_or_side_rejected_before_consuming_frames(self):
+        consumed = []
+
+        def frames():
+            consumed.append(True)
+            yield self._frame()
+
+        with self.assertRaisesRegex(ValueError, "run_id"):
+            self._call(frames(), run_id="NOTHEX", total=1)
+        with self.assertRaisesRegex(ValueError, "side"):
+            self._call(frames(), side="c", run_id=self.run_id, total=1)
+        self.assertEqual(consumed, [])
+
+    def test_omitted_run_id_is_random_12hex(self):
+        payload = self._call([self._frame()])
+        matched = re.fullmatch(r"adaptive_compare_a_([0-9a-f]{12})\.png", payload["filename"])
+        self.assertIsNotNone(matched, payload["filename"])
+
+    def test_video_side_preview_forwards_run_id(self):
+        video = FakeVideo(_make_frames(2, 8, 8), 12)
+        previous = vp.ADAPTER_REGISTRY.get(FakeVideo, _MISSING)
+        vp.register_video_adapter(FakeVideo, FakeVideoAdapter)
+        try:
+            with unittest.mock.patch.object(
+                mp, "build_window_media_stream",
+                side_effect=RuntimeError("stop-after-capture"),
+            ) as stream_mock:
+                with self.assertRaises(RuntimeError):
+                    vp.build_video_side_preview(
+                        video, "a", 1, temp_dir=self.temp_dir, run_id=self.run_id
+                    )
+            self.assertEqual(stream_mock.call_args.kwargs["run_id"], self.run_id)
+        finally:
+            if previous is _MISSING:
+                vp.ADAPTER_REGISTRY.pop(FakeVideo, None)
+            else:
+                vp.ADAPTER_REGISTRY[FakeVideo] = previous
 
 
 if __name__ == "__main__":
